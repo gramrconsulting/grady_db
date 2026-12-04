@@ -436,12 +436,14 @@ fn bump(count: &Cell<usize>) {
     count.set(count.get() + 1);
 }
 
-/// Runs a traversal terminal against the emulator, counting its storage calls in `calls`.
+/// Runs a traversal terminal against the emulator, counting its storage calls in `calls`; a
+/// terminal that takes a property key gets it after the traversal and a `;`.
 macro_rules! run {
-    ($terminal:path, $traversal:expr, $client:expr, $calls:expr) => {{
+    ($terminal:path, $traversal:expr $(; $key:expr)?, $client:expr, $calls:expr) => {{
         let (client, calls): (&Client, &Calls) = ($client, $calls);
         $terminal(
             $traversal,
+            $($key,)?
             |k| {
                 bump(&calls.edges);
                 query_edges(client, TABLE, k)
@@ -1165,11 +1167,7 @@ async fn sensors_of_a_node_ordered_by_name_are_limited() {
         .out(label("has_sensor"))
         .order(key("name"), Order::Asc)
         .limit(3);
-    let found = run!(traversal::vertices, &first, client, &calls);
-    let found: Vec<Value> = found
-        .iter()
-        .map(|v| v.properties[&key("name")].clone())
-        .collect();
+    let found = run!(traversal::values, &first; &key("name"), client, &calls);
 
     // After order, the result order is specified: no sorting here.
     assert_eq!(found, expected);
