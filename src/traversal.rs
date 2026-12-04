@@ -31,11 +31,66 @@ enum Start {
     Has(PropertyKey, Value),
 }
 
+/// What a traversal is made of: a plain step, or a bounded repeat of plain steps.
+/// A repeat holds only [`Step`]s, so repeats cannot nest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stage {
+    Step(Step),
+    Repeat { body: Vec<Step>, times: usize },
+}
+
 /// A traversal, built step by step and run with [`ids`] or [`vertices`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Traversal {
     start: Start,
-    steps: Vec<Step>,
+    stages: Vec<Stage>,
+}
+
+/// The steps a [`Traversal::repeat`] applies each round. It has no `repeat` of its own,
+/// so a body cannot hold another repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Body(Vec<Step>);
+
+impl Body {
+    /// Moves along outgoing edges of `label`, or of every label for `None`.
+    pub fn out(self, label: impl Into<Option<Label>>) -> Self {
+        self.then(Step::Out(label.into()))
+    }
+
+    /// Moves along incoming edges of `label`, or of every label for `None`.
+    pub fn in_(self, label: impl Into<Option<Label>>) -> Self {
+        self.then(Step::In(label.into()))
+    }
+
+    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
+    pub fn both(self, label: impl Into<Option<Label>>) -> Self {
+        self.then(Step::Both(label.into()))
+    }
+
+    /// Keeps one traverser at each vertex.
+    pub fn dedup(self) -> Self {
+        self.then(Step::Dedup)
+    }
+
+    /// Keeps `n` traversers, unspecified which.
+    pub fn limit(self, n: usize) -> Self {
+        self.then(Step::Limit(n))
+    }
+
+    /// Keeps vertices with this label.
+    pub fn has_label(self, label: Label) -> Self {
+        self.then(Step::HasLabel(label))
+    }
+
+    /// Keeps vertices whose property `key` equals `value`; a vertex without the key is dropped.
+    pub fn has(self, key: PropertyKey, value: Value) -> Self {
+        self.then(Step::Has(key, value))
+    }
+
+    fn then(mut self, step: Step) -> Self {
+        self.0.push(step);
+        self
+    }
 }
 
 impl Traversal {
@@ -43,7 +98,7 @@ impl Traversal {
     pub fn v(ids: impl IntoIterator<Item = VertexId>) -> Self {
         Self {
             start: Start::Ids(ids.into_iter().collect()),
-            steps: Vec::new(),
+            stages: Vec::new(),
         }
     }
 
@@ -61,12 +116,21 @@ impl Traversal {
         }
         Ok(Self {
             start: Start::Has(key, value),
-            steps: Vec::new(),
+            stages: Vec::new(),
         })
     }
 
     fn then(mut self, step: Step) -> Self {
-        self.steps.push(step);
+        self.stages.push(Stage::Step(step));
+        self
+    }
+
+    /// Applies the body `times` times, each to the traversers the last round left; the result
+    /// is what the last round leaves. `times` is mandatory: 0 changes nothing, and the repeat
+    /// stops early once no traverser is left.
+    pub fn repeat(mut self, body: impl FnOnce(Body) -> Body, times: usize) -> Self {
+        let body = body(Body(Vec::new())).0;
+        self.stages.push(Stage::Repeat { body, times });
         self
     }
 
@@ -198,6 +262,52 @@ where
         .collect())
 }
 
+/// One step applied to a frontier.
+async fn apply<Q, QF, G, GF>(
+    step: &Step,
+    mut frontier: Vec<VertexId>,
+    query_prefix_fn: &Q,
+    get_vertex_fn: &G,
+    cache: &mut Cache,
+) -> Result<Vec<VertexId>, GraphError>
+where
+    Q: Fn(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    G: Fn(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+{
+    Ok(match step {
+        Step::Out(label) => {
+            expand(frontier, &[Direction::Out], label.as_ref(), query_prefix_fn).await?
+        }
+        Step::In(label) => {
+            expand(frontier, &[Direction::In], label.as_ref(), query_prefix_fn).await?
+        }
+        Step::Both(label) => {
+            let directions = [Direction::Out, Direction::In];
+            expand(frontier, &directions, label.as_ref(), query_prefix_fn).await?
+        }
+        Step::Dedup => {
+            let mut seen = HashSet::new();
+            frontier
+                .into_iter()
+                .filter(|id| seen.insert(id.clone()))
+                .collect()
+        }
+        Step::Limit(n) => {
+            frontier.truncate(*n);
+            frontier
+        }
+        Step::HasLabel(label) => {
+            filter(frontier, cache, get_vertex_fn, |v| v.label == *label).await?
+        }
+        Step::Has(key, value) => {
+            let keep = |v: &Vertex| v.properties.get(key) == Some(value);
+            filter(frontier, cache, get_vertex_fn, keep).await?
+        }
+    })
+}
+
 async fn run<Q, QF, G, GF>(
     traversal: &Traversal,
     query_prefix_fn: &Q,
@@ -226,37 +336,23 @@ where
             .map(|k| vertex_from_index_key(&k).ok_or(GraphError::CorruptKey(k)))
             .collect::<Result<_, _>>()?,
     };
-    for step in &traversal.steps {
-        frontier = match step {
-            Step::Out(label) => {
-                expand(frontier, &[Direction::Out], label.as_ref(), query_prefix_fn).await?
+    for stage in &traversal.stages {
+        match stage {
+            Stage::Step(step) => {
+                frontier = apply(step, frontier, query_prefix_fn, get_vertex_fn, cache).await?;
             }
-            Step::In(label) => {
-                expand(frontier, &[Direction::In], label.as_ref(), query_prefix_fn).await?
+            Stage::Repeat { body, times } => {
+                for _ in 0..*times {
+                    if frontier.is_empty() {
+                        break;
+                    }
+                    for step in body {
+                        frontier =
+                            apply(step, frontier, query_prefix_fn, get_vertex_fn, cache).await?;
+                    }
+                }
             }
-            Step::Both(label) => {
-                let directions = [Direction::Out, Direction::In];
-                expand(frontier, &directions, label.as_ref(), query_prefix_fn).await?
-            }
-            Step::Dedup => {
-                let mut seen = HashSet::new();
-                frontier
-                    .into_iter()
-                    .filter(|id| seen.insert(id.clone()))
-                    .collect()
-            }
-            Step::Limit(n) => {
-                frontier.truncate(*n);
-                frontier
-            }
-            Step::HasLabel(label) => {
-                filter(frontier, cache, get_vertex_fn, |v| v.label == *label).await?
-            }
-            Step::Has(key, value) => {
-                let keep = |v: &Vertex| v.properties.get(key) == Some(value);
-                filter(frontier, cache, get_vertex_fn, keep).await?
-            }
-        };
+        }
     }
     Ok(frontier)
 }
@@ -735,5 +831,98 @@ mod tests {
             .out(label("knows"))
             .has(age(), Value::Int(30));
         assert_eq!(store.ids(friends).await, vec!["bob"]);
+    }
+    fn knows() -> Label {
+        label("knows")
+    }
+
+    /// Given alice knows bob and carol, who both know dave, when out(knows) is repeated n times,
+    /// then the traversers are those after exactly n hops: 0 leaves alice, 1 bob and carol,
+    /// 2 dave twice (once per path), 3 nobody (dave knows no one).
+    #[tokio::test]
+    async fn repeat_applies_the_body_exactly_n_times() {
+        let store = Store::new();
+        let hops = |n| start(&["alice"]).repeat(|b| b.out(knows()), n);
+        assert_eq!(store.ids(hops(0)).await, vec!["alice"]);
+        assert_eq!(store.ids(hops(1)).await, vec!["bob", "carol"]);
+        assert_eq!(store.ids(hops(2)).await, vec!["dave", "dave"]);
+        assert_eq!(store.ids(hops(3)).await, Vec::<String>::new());
+    }
+
+    /// Given times is 0, then the traversers are unchanged and nothing but the start is read.
+    #[tokio::test]
+    async fn repeat_zero_times_makes_no_storage_calls_beyond_the_start() {
+        let store = Store::new();
+        store
+            .ids(start(&["alice"]).repeat(|b| b.out(knows()), 0))
+            .await;
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 0));
+    }
+
+    /// Given dave knows no one, when the repeat is bounded far beyond that, then it stops
+    /// once the frontier is empty: the same calls for 3 rounds and for 50.
+    #[tokio::test]
+    async fn repeat_stops_early_on_an_empty_frontier() {
+        let store = Store::new();
+        let hops = |n| start(&["alice"]).repeat(|b| b.out(knows()), n);
+        store.ids(hops(3)).await;
+        // one read for alice; queries for alice, bob and carol, then dave
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 4));
+
+        let store = Store::new();
+        store.ids(hops(50)).await;
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 4));
+    }
+
+    /// Two rounds from alice: one read for the start, one query for alice, one each for bob
+    /// and carol; dave holds two traversers at the end but is never queried.
+    #[tokio::test]
+    async fn a_two_round_repeat_costs_one_query_per_distinct_vertex_and_round() {
+        let store = Store::new();
+        store
+            .ids(start(&["alice"]).repeat(|b| b.out(knows()), 2))
+            .await;
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+    }
+
+    /// Given eve knows herself, when out(knows) is repeated 3 times, then the bound ends it:
+    /// she is the one traverser after every round, and each round queries her once.
+    #[tokio::test]
+    async fn repeat_over_a_cycle_ends_at_the_bound() {
+        let store = Store::new();
+        assert_eq!(
+            store
+                .ids(start(&["eve"]).repeat(|b| b.out(knows()), 3))
+                .await,
+            vec!["eve"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+    }
+
+    /// Given a body of in_(knows) then has_label(person), when repeated twice from dave,
+    /// then round 1 finds bob and carol and round 2 alice once per path; every vertex is
+    /// read once: dave, bob, carol, alice (4 reads), and queried for in_ once per round and
+    /// vertex: dave, bob, carol (3 queries).
+    #[tokio::test]
+    async fn a_body_may_have_several_steps() {
+        let store = Store::new();
+        let up = start(&["dave"]).repeat(|b| b.in_(knows()).has_label(label("person")), 2);
+        assert_eq!(store.ids(up).await, vec!["alice", "alice"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (4, 3));
+    }
+
+    /// Given alice likes dave, who is known by bob and carol, who are known by alice,
+    /// when steps come before and after a repeat, then they run on its input and its output.
+    #[tokio::test]
+    async fn steps_run_before_and_after_a_repeat() {
+        let store = Store::new();
+        let traversal = start(&["alice"])
+            .out(label("likes"))
+            .repeat(|b| b.in_(knows()), 2);
+        assert_eq!(store.ids(traversal.clone()).await, vec!["alice", "alice"]);
+        assert_eq!(
+            store.ids(traversal.dedup().out(knows())).await,
+            vec!["bob", "carol"]
+        );
     }
 }
