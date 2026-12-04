@@ -5,8 +5,8 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    END, EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix, index_key,
-    range_key, vertex_key,
+    END, EdgeDelete, EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix,
+    index_key, range_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -34,6 +34,8 @@ pub enum GraphError {
     NotRangeIndexable(Predicate),
     #[error("edge {0:?} already exists")]
     EdgeExists(Edge),
+    #[error("edge {0:?} does not exist")]
+    EdgeMissing(Edge),
     #[error(
         "the text of range-indexed property {0:?} contains NUL, which ends a range index value"
     )]
@@ -135,19 +137,9 @@ where
     Fut: Future<Output = Result<(), StoreError>>,
 {
     let source = vertex_key(&edge.source);
-    let target = vertex_key(&edge.target);
-    // A self-loop counts twice in one update; DynamoDB refuses two operations on one item.
-    let degree = if source == target {
-        vec![(source.clone(), 2)]
-    } else {
-        vec![(source.clone(), 1), (target, 1)]
-    };
     let write = EdgeWrite {
-        put: [
-            edge_key(Direction::Out, edge),
-            edge_key(Direction::In, edge),
-        ],
-        degree,
+        put: edge_keys(edge),
+        degree: degree_changes(edge),
     };
     put_edge_fn(write).await.map_err(|e| match e {
         StoreError::AlreadyExists => GraphError::EdgeExists(edge.clone()),
@@ -155,6 +147,43 @@ where
         StoreError::Missing(_) => GraphError::VertexMissing(edge.target.clone()),
         e => storage(e),
     })
+}
+
+/// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
+/// write atomically: `StoreError::Missing` if a `delete` key is absent, writing nothing.
+pub async fn remove_edge<F, Fut>(edge: &Edge, delete_edge_fn: F) -> Result<(), GraphError>
+where
+    F: FnOnce(EdgeDelete) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
+    let delete = edge_keys(edge);
+    let write = EdgeDelete {
+        delete: delete.clone(),
+        degree: degree_changes(edge),
+    };
+    delete_edge_fn(write).await.map_err(|e| match e {
+        StoreError::Missing(key) if delete.contains(&key) => GraphError::EdgeMissing(edge.clone()),
+        e => storage(e),
+    })
+}
+
+fn edge_keys(edge: &Edge) -> [Key; 2] {
+    [
+        edge_key(Direction::Out, edge),
+        edge_key(Direction::In, edge),
+    ]
+}
+
+/// How much `edge` counts in each of its vertices' degrees.
+fn degree_changes(edge: &Edge) -> Vec<(Key, u64)> {
+    let source = vertex_key(&edge.source);
+    let target = vertex_key(&edge.target);
+    // A self-loop counts twice in one update; DynamoDB refuses two operations on one item.
+    if source == target {
+        vec![(source, 2)]
+    } else {
+        vec![(source, 1), (target, 1)]
+    }
 }
 
 /// `vertex`'s edges in `direction`, of one label or all. `query_prefix_fn` returns every
@@ -220,6 +249,24 @@ mod tests {
             Ok(())
         }
 
+        async fn delete_edge(&self, write: EdgeDelete) -> Result<(), StoreError> {
+            let mut items = self.0.borrow_mut();
+            if let Some(missing) = write.delete.iter().find(|k| !items.contains_key(k)) {
+                return Err(StoreError::Missing(missing.clone()));
+            }
+            let vertex = |k| matches!(items.get(k), Some(Some(_)));
+            if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
+                return Err(StoreError::Missing(missing.clone()));
+            }
+            for (k, n) in write.degree {
+                items.get_mut(&k).unwrap().as_mut().unwrap().degree -= n;
+            }
+            for k in write.delete {
+                items.remove(&k);
+            }
+            Ok(())
+        }
+
         async fn query_prefix(&self, prefix: Key) -> Result<Vec<Key>, StoreError> {
             let items = self.0.borrow();
             Ok(items
@@ -264,6 +311,13 @@ mod tests {
 
         async fn add(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
             add_edge(&edge(source, label, target), |write| self.put_edge(write)).await
+        }
+
+        async fn remove(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
+            remove_edge(&edge(source, label, target), |write| {
+                self.delete_edge(write)
+            })
+            .await
         }
 
         async fn edges(
@@ -617,6 +671,50 @@ mod tests {
             store.vertex("alice").await,
             Some(vertex("alice", "person", &[]))
         );
+    }
+
+    /// Given alice knows bob, likes bob and knows alice, when knows bob and the loop are removed,
+    /// then only likes bob is left, from both ends, and alice and bob count 1 edge item each.
+    #[tokio::test]
+    async fn a_removed_edge_is_gone_from_both_ends_and_both_degrees() {
+        let store = people();
+        for (source, label, target) in [
+            ("alice", "knows", "bob"),
+            ("alice", "likes", "bob"),
+            ("alice", "knows", "alice"),
+        ] {
+            store.add(source, label, target).await.unwrap();
+        }
+
+        store.remove("alice", "knows", "bob").await.unwrap();
+        store.remove("alice", "knows", "alice").await.unwrap();
+
+        let likes = vec![edge("alice", "likes", "bob")];
+        assert_eq!(store.edges(Direction::Out, "alice", None).await, likes);
+        assert_eq!(store.edges(Direction::In, "bob", None).await, likes);
+        assert_eq!(store.edges(Direction::In, "alice", None).await, []);
+        assert_eq!([store.degree("alice"), store.degree("bob")], [1, 1]);
+    }
+
+    /// Given alice knows bob, when bob knows alice, alice likes bob or alice knows zed is
+    /// removed, then each is refused naming that edge, and nothing changes.
+    #[tokio::test]
+    async fn removing_an_edge_that_does_not_exist_is_refused() {
+        let store = people();
+        store.add("alice", "knows", "bob").await.unwrap();
+        let before = store.0.borrow().clone();
+
+        for (source, label, target) in [
+            ("bob", "knows", "alice"),
+            ("alice", "likes", "bob"),
+            ("alice", "knows", "zed"),
+        ] {
+            assert_eq!(
+                store.remove(source, label, target).await,
+                Err(GraphError::EdgeMissing(edge(source, label, target)))
+            );
+        }
+        assert_eq!(*store.0.borrow(), before);
     }
 
     #[tokio::test]

@@ -34,6 +34,14 @@ pub struct EdgeWrite {
     pub degree: Vec<(Key, u64)>,
 }
 
+/// One atomic write: both `delete` keys exist and go, and each `degree` vertex's degree
+/// drops by the count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeDelete {
+    pub delete: [Key; 2],
+    pub degree: Vec<(Key, u64)>,
+}
+
 /// One atomic write: the vertex item is new, and its index items go in with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexWrite {

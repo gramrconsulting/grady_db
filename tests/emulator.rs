@@ -14,10 +14,12 @@ use graph_ddb::domain::{
     Direction, Edge, IndexKind, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
-    get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix, query_range,
+    delete_edge, get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix, query_range,
 };
 use graph_ddb::keys::{EdgeWrite, Key, edge_key, range_key, vertex_key};
-use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
+use graph_ddb::logic::{
+    GraphError, StoreError, add_edge, add_vertex, edges, get_vertex, remove_edge,
+};
 use graph_ddb::traversal::{Traversal, ids, vertices};
 
 /// A client that can only reach a local emulator, and a fresh table for one test.
@@ -351,6 +353,38 @@ async fn a_vertex_counts_its_edge_items() {
         read_v(&client, &table, "alice").await,
         Some(vertex("alice", "person", &[]))
     );
+}
+
+/// Given alice knows bob and alice knows alice in DynamoDB, when both are removed, then
+/// neither end sees them, both degrees are back to 0, and removing one again is refused.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_removed_edge_is_gone_from_both_ends() {
+    let (client, table) = people("remove-edge").await;
+    let knows = edge("alice", "knows", "bob");
+    let selfie = edge("alice", "knows", "alice");
+    let remove = async |e: &Edge| remove_edge(e, |w| delete_edge(&client, &table, w)).await;
+    for e in [&knows, &selfie] {
+        add(&client, &table, e).await.unwrap();
+    }
+
+    remove(&knows).await.unwrap();
+    remove(&selfie).await.unwrap();
+
+    assert_eq!(
+        read(&client, &table, Direction::Out, "alice", None).await,
+        vec![]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "bob", None).await,
+        vec![]
+    );
+    let degree = async |id| {
+        let record = db_get_vertex(&client, &table, vertex_key(&v(id))).await;
+        record.unwrap().unwrap().degree
+    };
+    assert_eq!([degree("alice").await, degree("bob").await], [0, 0]);
+    assert_eq!(remove(&knows).await, Err(GraphError::EdgeMissing(knows)));
 }
 
 /// Given a vertex whose out-edges exceed one 1 MB query page, when they are read,

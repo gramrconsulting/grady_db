@@ -6,10 +6,12 @@ use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{AttributeValue, CancellationReason, Put, TransactWriteItem, Update};
+use aws_sdk_dynamodb::types::{
+    AttributeValue, CancellationReason, Delete, Put, TransactWriteItem, Update,
+};
 
 use crate::domain::Value;
-use crate::keys::{EdgeWrite, Key, KeyRange, Record, VertexWrite};
+use crate::keys::{EdgeDelete, EdgeWrite, Key, KeyRange, Record, VertexWrite};
 use crate::logic::StoreError;
 
 fn other<E: std::error::Error>(e: E) -> StoreError {
@@ -77,6 +79,38 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
             StoreError::Missing(write.degree[i].0.clone())
         }
         Refusal::Condition(_) => StoreError::AlreadyExists,
+        Refusal::Store(e) => e,
+    })
+}
+
+/// Applies an edge delete in one transaction. Nothing is written when it is refused:
+/// `Missing` naming the first absent `delete` key, else the first absent `degree` key.
+pub async fn delete_edge(
+    client: &Client,
+    table: &str,
+    write: EdgeDelete,
+) -> Result<(), StoreError> {
+    let mut items = Vec::new();
+    for key in &write.delete {
+        let delete = Delete::builder()
+            .table_name(table)
+            .set_key(Some(key_item(key.clone())))
+            .condition_expression("attribute_exists(pk)")
+            .build()
+            .map_err(other)?;
+        items.push(TransactWriteItem::builder().delete(delete).build());
+    }
+    for (key, n) in &write.degree {
+        items.push(add_degree(table, key, -(*n as i64))?);
+    }
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(i) => {
+            let key = write
+                .delete
+                .get(i)
+                .unwrap_or_else(|| &write.degree[i - 2].0);
+            StoreError::Missing(key.clone())
+        }
         Refusal::Store(e) => e,
     })
 }
