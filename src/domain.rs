@@ -225,12 +225,13 @@ pub enum Order {
 }
 
 /// A set of edge labels: every label, some labels, or the labels starting with a prefix, less
-/// any excluded. Built from a [`Label`] (that one) or `None` (every label) too. A hop follows
+/// any excluded or not kept by `only`. Built from a [`Label`] (that one) or `None` (every label) too. A hop follows
 /// these labels; a tree declares its edges with them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Labels {
     pub(crate) select: Select,
     pub(crate) except: BTreeSet<Label>,
+    pub(crate) only: Option<BTreeSet<Label>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +265,19 @@ impl Labels {
         self
     }
 
+    /// Only these labels kept: the same queries, the other edges dropped in memory (for
+    /// `any_of`, the others are not queried). `Labels::all().only(labels)` is one query per
+    /// vertex and direction however many labels: cheaper than `any_of` where a vertex has few
+    /// edges in that direction.
+    pub fn only(mut self, labels: impl IntoIterator<Item = Label>) -> Self {
+        let labels: BTreeSet<Label> = labels.into_iter().collect();
+        self.only = Some(match self.only {
+            Some(kept) => kept.intersection(&labels).cloned().collect(),
+            None => labels,
+        });
+        self
+    }
+
     /// Whether `label` is one of the set.
     pub fn contains(&self, label: &Label) -> bool {
         let selected = match &self.select {
@@ -271,13 +285,15 @@ impl Labels {
             Select::AnyOf(labels) => labels.contains(label),
             Select::Prefix(prefix) => label.as_str().starts_with(prefix.as_str()),
         };
-        selected && !self.except.contains(label)
+        let kept = self.only.as_ref().is_none_or(|only| only.contains(label));
+        selected && kept && !self.except.contains(label)
     }
 
     fn selecting(select: Select) -> Self {
         Self {
             select,
             except: BTreeSet::new(),
+            only: None,
         }
     }
 }
@@ -633,8 +649,8 @@ mod tests {
     }
 
     /// Given has_site, has_, has, hasx and knows, then every label is in `all`, a set holds its
-    /// members, a prefix the labels starting with it (itself included), and `except` takes
-    /// labels out of each.
+    /// members, a prefix the labels starting with it (itself included), `except` takes
+    /// labels out of each and `only` keeps just its labels (two `only` keep what both list).
     #[test]
     fn a_label_set_contains_its_labels_less_the_excepted() {
         let l = |s: &str| Label::parse(s).unwrap();
@@ -657,6 +673,16 @@ mod tests {
             ),
             (Labels::from(None), [true, true, true, true, true]),
             (Labels::from(l("hasx")), [false, false, false, true, false]),
+            (
+                Labels::all().only([l("has"), l("knows")]),
+                [false, false, true, false, true],
+            ),
+            (
+                has()
+                    .only([l("has_site"), l("knows")])
+                    .only([l("has_site"), l("has")]),
+                [true, false, false, false, false],
+            ),
         ];
         for (set, expected) in cases {
             assert_eq!(

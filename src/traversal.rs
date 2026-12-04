@@ -52,15 +52,11 @@ impl Labels {
     fn prefixes(&self, direction: Direction, vertex: &VertexId) -> Vec<Key> {
         match &self.select {
             Select::All => vec![edge_prefix(direction, vertex, None)],
-            Select::AnyOf(labels) => (labels.difference(&self.except))
+            Select::AnyOf(labels) => (labels.iter().filter(|label| self.contains(label)))
                 .map(|label| edge_prefix(direction, vertex, Some(label)))
                 .collect(),
             Select::Prefix(prefix) => vec![edge_label_prefix(direction, vertex, prefix)],
         }
-    }
-
-    fn admits(&self, label: &Label) -> bool {
-        !self.except.contains(label)
     }
 }
 
@@ -1072,7 +1068,7 @@ where
     // Distinct labels have disjoint prefixes, so no edge is found twice.
     let mut found: HashMap<(&VertexId, usize), Vec<EdgeWithProperties>> = HashMap::new();
     for (lookup, edges) in queried {
-        let admitted = edges.into_iter().filter(|e| labels.admits(&e.edge.label));
+        let admitted = edges.into_iter().filter(|e| labels.contains(&e.edge.label));
         found.entry(lookup).or_default().extend(admitted);
     }
     let traversers = frontier.iter().flat_map(|(vertex, path)| {
@@ -6161,5 +6157,24 @@ mod tests {
             .where_(|e| e.out_v().has_id([v("carol")]));
         assert_eq!(store.edge_names(from_carol).await, vec!["carol knows dave"]);
         assert_eq!((store.gets.get(), store.queries.get()), (0, 4));
+    }
+
+    /// Given ivy has_site jon, has_ kim, has lou and hasx lou, when ivy's edges are kept to
+    /// has_site, has and hasx after one query of all labels, then they reach jon, lou and lou
+    /// in 1 query (any_of takes 3); any_of has and hasx only hasx queries hasx alone.
+    #[tokio::test]
+    async fn only_keeps_a_label_set_from_one_query() {
+        let store = Store::new();
+        let three = || ["has_site", "has", "hasx"].map(label);
+        let one_query = unchecked(&["ivy"]).out(Labels::all().only(three()));
+        assert_eq!(store.ids(one_query).await, vec!["jon", "lou", "lou"]);
+        assert_eq!(store.queries.get(), 1);
+        let per_label = unchecked(&["ivy"]).out(Labels::any_of(three()));
+        assert_eq!(store.ids(per_label).await, vec!["jon", "lou", "lou"]);
+        assert_eq!(store.queries.get(), 4);
+        let narrowed = Labels::any_of([label("has"), label("hasx")]).only([label("hasx")]);
+        let hasx = unchecked(&["ivy"]).out_e(narrowed);
+        assert_eq!(store.edge_names(hasx).await, vec!["ivy hasx lou"]);
+        assert_eq!(store.queries.get(), 5);
     }
 }
