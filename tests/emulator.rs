@@ -416,3 +416,70 @@ async fn a_traversal_runs_against_dynamodb() {
         vec![v("alice"), v("dave")]
     );
 }
+
+/// Given alice and carol are 42 and bob is 30 in DynamoDB, with age and name indexed,
+/// when traversals start from the index, then it finds them by value, a refused duplicate
+/// leaves no index item, and steps follow on.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_traversal_starts_from_the_value_index() {
+    let (client, table) = fresh_table("value-index").await;
+    let indexed: std::collections::BTreeSet<PropertyKey> = ["age", "name"]
+        .iter()
+        .map(|k| PropertyKey::parse(k).unwrap())
+        .collect();
+    let person = |id: &str, age, name: &str| {
+        vertex(
+            id,
+            "person",
+            &[("age", Value::Int(age)), ("name", Value::Str(name.into()))],
+        )
+    };
+    for p in [
+        person("alice", 42, "Alice"),
+        person("bob", 30, "Bob #1"),
+        person("carol", 42, "Carol"),
+    ] {
+        add_indexed(&client, &table, &p, &["age", "name"])
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        add_indexed(
+            &client,
+            &table,
+            &person("alice", 30, "Imposter"),
+            &["age", "name"]
+        )
+        .await,
+        Err(GraphError::VertexExists(v("alice")))
+    );
+    add(&client, &table, &edge("alice", "knows", "bob"))
+        .await
+        .unwrap();
+
+    let key = |k: &str| PropertyKey::parse(k).unwrap();
+    let aged = |age| Traversal::v_has(&indexed, key("age"), Value::Int(age)).unwrap();
+    assert_eq!(
+        run_ids(&client, &table, &aged(42)).await,
+        vec![v("alice"), v("carol")]
+    );
+    assert_eq!(run_ids(&client, &table, &aged(30)).await, vec![v("bob")]);
+    assert_eq!(run_ids(&client, &table, &aged(7)).await, vec![]);
+
+    let named =
+        |name: &str| Traversal::v_has(&indexed, key("name"), Value::Str(name.into())).unwrap();
+    assert_eq!(
+        run_ids(&client, &table, &named("Bob #1")).await,
+        vec![v("bob")]
+    );
+    assert_eq!(run_ids(&client, &table, &named("Imposter")).await, vec![]);
+
+    let friends = aged(42).out(Label::parse("knows").unwrap());
+    let query = |k| query_prefix(&client, &table, k);
+    let get = |k| db_get_vertex(&client, &table, k);
+    assert_eq!(
+        vertices(&friends, query, get).await.unwrap(),
+        vec![person("bob", 30, "Bob #1")]
+    );
+}
