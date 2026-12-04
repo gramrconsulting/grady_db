@@ -45,6 +45,14 @@ pub struct EdgeWrite {
     pub degree: Vec<(Key, u64)>,
 }
 
+/// One atomic write: both `keys` exist, and on each the properties in `changes` are set
+/// (`Some`) or removed (`None`) one by one; other properties stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeUpdate {
+    pub keys: [Key; 2],
+    pub changes: BTreeMap<String, Option<Value>>,
+}
+
 /// One atomic write: both `delete` keys exist and go, and each `degree` vertex's degree
 /// drops by the count.
 #[derive(Debug, Clone, PartialEq, Eq)]

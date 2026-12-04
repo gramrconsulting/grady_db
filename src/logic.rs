@@ -8,8 +8,8 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    END, EdgeDelete, EdgeItem, EdgeWrite, Key, Record, VertexDelete, VertexUpdate, VertexWrite,
-    edge_from_key, edge_key, edge_prefix, index_key, range_key, vertex_key,
+    END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, Record, VertexDelete, VertexUpdate,
+    VertexWrite, edge_from_key, edge_key, edge_prefix, index_key, range_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -317,6 +317,32 @@ where
     })
 }
 
+/// Sets (`Some`) or removes (`None`) properties of `edge` on both its items. There is no read:
+/// each property is written on its own, so concurrent updates of different properties all
+/// survive. `update_edge_fn` must apply the write atomically: `StoreError::Missing` if a key
+/// is absent, writing nothing. Vertex degrees and revisions are untouched.
+pub async fn update_edge<F, Fut>(
+    edge: &Edge,
+    changes: &BTreeMap<PropertyKey, Option<Value>>,
+    update_edge_fn: F,
+) -> Result<(), GraphError>
+where
+    F: FnOnce(EdgeUpdate) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
+    let keys = edge_keys(edge);
+    let write = EdgeUpdate {
+        keys: keys.clone(),
+        changes: (changes.iter())
+            .map(|(k, value)| (k.as_str().to_owned(), value.clone()))
+            .collect(),
+    };
+    update_edge_fn(write).await.map_err(|e| match e {
+        StoreError::Missing(key) if keys.contains(&key) => GraphError::EdgeMissing(edge.clone()),
+        e => storage(e),
+    })
+}
+
 fn edge_keys(edge: &Edge) -> [Key; 2] {
     [
         edge_key(Direction::Out, edge),
@@ -494,6 +520,26 @@ mod tests {
             Ok(())
         }
 
+        async fn update_edge(&self, write: EdgeUpdate) -> Result<(), StoreError> {
+            let mut items = self.0.borrow_mut();
+            let edge = |k| matches!(items.get(k), Some(Item::Edge(_)));
+            if let Some(missing) = write.keys.iter().find(|k| !edge(k)) {
+                return Err(StoreError::Missing(missing.clone()));
+            }
+            for k in &write.keys {
+                let Some(Item::Edge(properties)) = items.get_mut(k) else {
+                    unreachable!("checked above")
+                };
+                for (name, value) in &write.changes {
+                    match value {
+                        Some(value) => properties.insert(name.clone(), value.clone()),
+                        None => properties.remove(name),
+                    };
+                }
+            }
+            Ok(())
+        }
+
         async fn delete_edge(&self, write: EdgeDelete) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
             if let Some(missing) = write.delete.iter().find(|k| !items.contains_key(k)) {
@@ -620,6 +666,17 @@ mod tests {
         ) -> Result<(), GraphError> {
             let e = edge(source, label, target);
             add_edge(&e, &props(properties), |write| self.put_edge(write)).await
+        }
+
+        async fn update_e(
+            &self,
+            source: &str,
+            label: &str,
+            target: &str,
+            changes: &[(&str, Option<Value>)],
+        ) -> Result<(), GraphError> {
+            let e = edge(source, label, target);
+            update_edge(&e, &changes_of(changes), |w| self.update_edge(w)).await
         }
 
         async fn remove(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
@@ -1172,6 +1229,102 @@ mod tests {
         assert_eq!(stored_on(&store, "V#bob", "I#knows#alice"), expected);
     }
 
+    /// Given alice knows bob (since 2020, close true), when since becomes 2021, weight 3 is set
+    /// and close is removed, then both ends see since 2021 and weight 3, and neither vertex's
+    /// degree or revision moves.
+    #[tokio::test]
+    async fn an_edge_update_sets_overwrites_and_removes_on_both_ends() {
+        let store = people();
+        let given = [("since", Value::Int(2020)), ("close", Value::Bool(true))];
+        store
+            .add_with("alice", "knows", "bob", &given)
+            .await
+            .unwrap();
+        let records = || {
+            let mut items = store.0.borrow_mut();
+            ["alice", "bob"].map(|id| record(items.get_mut(&vertex_key(&v(id)))).clone())
+        };
+        let before = records();
+
+        let changes = [
+            ("since", Some(Value::Int(2021))),
+            ("weight", Some(Value::Int(3))),
+            ("close", None),
+        ];
+        store
+            .update_e("alice", "knows", "bob", &changes)
+            .await
+            .unwrap();
+
+        let now = [("since", Value::Int(2021)), ("weight", Value::Int(3))];
+        let expected = [with(edge("alice", "knows", "bob"), &now)];
+        assert_eq!(
+            store.edges_with(Direction::Out, "alice", None).await,
+            expected
+        );
+        assert_eq!(store.edges_with(Direction::In, "bob", None).await, expected);
+        assert_eq!(records(), before);
+    }
+
+    /// Given alice knows bob since 2020, when two updates are prepared from that same state,
+    /// one setting weight 3 and one setting close true, and both are applied, then the edge
+    /// keeps since and has both new properties: neither update overwrote the other.
+    #[tokio::test]
+    async fn updates_of_different_edge_properties_both_survive() {
+        let store = people();
+        let since = [("since", Value::Int(2020))];
+        store
+            .add_with("alice", "knows", "bob", &since)
+            .await
+            .unwrap();
+        let e = edge("alice", "knows", "bob");
+        let prepared = RefCell::new(Vec::new());
+        for change in [
+            ("weight", Some(Value::Int(3))),
+            ("close", Some(Value::Bool(true))),
+        ] {
+            update_edge(&e, &changes_of(&[change]), |w| async {
+                prepared.borrow_mut().push(w);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        for write in prepared.into_inner() {
+            store.update_edge(write).await.unwrap();
+        }
+
+        let all = [
+            ("since", Value::Int(2020)),
+            ("weight", Value::Int(3)),
+            ("close", Value::Bool(true)),
+        ];
+        assert_eq!(
+            store.edges_with(Direction::In, "bob", None).await,
+            [with(e, &all)]
+        );
+    }
+
+    /// Given alice knows bob, when bob knows alice or alice knows zed is updated, then each is
+    /// refused naming that edge, and nothing is written.
+    #[tokio::test]
+    async fn updating_a_missing_edge_is_refused() {
+        let store = people();
+        store.add("alice", "knows", "bob").await.unwrap();
+        let before = store.0.borrow().clone();
+
+        for (source, target) in [("bob", "alice"), ("alice", "zed")] {
+            assert_eq!(
+                store
+                    .update_e(source, "knows", target, &[("weight", Some(Value::Int(3)))])
+                    .await,
+                Err(GraphError::EdgeMissing(edge(source, "knows", target)))
+            );
+        }
+        assert_eq!(*store.0.borrow(), before);
+    }
+
     /// Given alice (age 42, name Al) and bob (age 30), with name equality-indexed and age
     /// range-indexed, when alice becomes 50 and Alice, then the index finds her by the new
     /// values only, and bob is still found by his.
@@ -1558,6 +1711,10 @@ mod tests {
         );
         assert_eq!(
             remove_edge(&e, |_| conflict()).await,
+            Err(GraphError::Conflict)
+        );
+        assert_eq!(
+            update_edge(&e, &BTreeMap::new(), |_| conflict()).await,
             Err(GraphError::Conflict)
         );
     }
