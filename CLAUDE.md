@@ -22,9 +22,9 @@ Record decisions here as they are made. The query language surface, vertex items
   - In-edge: `pk = V#<target>`, `sk = I#<label>#<source>`. Target-first, so `in()` works with or without a label.
   - `#` is not allowed in vertex ids or labels, and a label prefix ends with `#`, so `knows` never matches `knowsx`.
   - No GSI for the reverse edge. Value indexes and counts are declared, not automatic; their layout is still open.
-- **Provisional (Claude's choice, not yet confirmed by the user):**
-  - Adding an edge that already exists is refused with `EdgeExists`; it is not an idempotent upsert.
-  - `add_edge` does not check that the two vertices exist. There are no vertex items yet.
+- **Duplicate edge:** adding an edge that already exists is refused with `EdgeExists`; it is not an idempotent upsert.
+- **Vertices:** a vertex has an id, a label and properties. `add_edge` requires both vertices to exist, checked in the same transaction as the edge pair.
+- **Table management:** creating the table is not part of the library API; tests create their own.
 - **Open:** `VertexId` and `Label` have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key at 2,048.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
