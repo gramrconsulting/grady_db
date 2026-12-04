@@ -11,8 +11,8 @@ use aws_sdk_dynamodb::types::{
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 use graph_ddb::domain::{Direction, Edge, Label, PropertyKey, Value, Vertex, VertexId};
-use graph_ddb::dynamodb::{get_vertex as db_get_vertex, put_pair, put_vertex, query_prefix};
-use graph_ddb::keys::{Key, edge_key};
+use graph_ddb::dynamodb::{get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix};
+use graph_ddb::keys::{EdgeWrite, Key, edge_key};
 use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
 
 /// A client that can only reach a local emulator, and a fresh table for one test.
@@ -94,7 +94,7 @@ fn edge(source: &str, label: &str, target: &str) -> Edge {
 }
 
 async fn add(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
-    add_edge(e, |pair| put_pair(client, table, pair)).await
+    add_edge(e, |write| put_edge(client, table, write)).await
 }
 
 async fn read(
@@ -125,6 +125,17 @@ fn vertex(id: &str, label: &str, properties: &[(&str, Value)]) -> Vertex {
 
 async fn add_v(client: &Client, table: &str, vertex: &Vertex) -> Result<(), GraphError> {
     add_vertex(vertex, |k, r| put_vertex(client, table, k, r)).await
+}
+
+/// A fresh table holding the vertices alice, bob and carol.
+async fn people(test: &str) -> (Client, String) {
+    let (client, table) = fresh_table(test).await;
+    for id in ["alice", "bob", "carol"] {
+        add_v(&client, &table, &vertex(id, "person", &[]))
+            .await
+            .unwrap();
+    }
+    (client, table)
 }
 
 async fn read_v(client: &Client, table: &str, id: &str) -> Option<Vertex> {
@@ -163,7 +174,7 @@ async fn a_vertex_is_stored_once_and_read_back() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn edges_are_stored_and_read_from_both_ends() {
-    let (client, table) = fresh_table("both-ends").await;
+    let (client, table) = people("both-ends").await;
     let knows = edge("alice", "knows", "bob");
     let knowsx = edge("alice", "knowsx", "carol");
     add(&client, &table, &knows).await.unwrap();
@@ -195,7 +206,7 @@ async fn edges_are_stored_and_read_from_both_ends() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn an_existing_edge_is_refused() {
-    let (client, table) = fresh_table("duplicate").await;
+    let (client, table) = people("duplicate").await;
     let e = edge("alice", "knows", "bob");
     add(&client, &table, &e).await.unwrap();
 
@@ -217,20 +228,73 @@ async fn a_refused_pair_writes_neither_item() {
         pk: "V#unrelated".into(),
         sk: "O#x#y".into(),
     };
-    put_pair(&client, &table, [other, in_key]).await.unwrap();
+    let write = |put| EdgeWrite {
+        put,
+        must_exist: vec![],
+    };
+    put_edge(&client, &table, write([other, in_key]))
+        .await
+        .unwrap();
 
+    let pair = [edge_key(Direction::Out, &e), edge_key(Direction::In, &e)];
     assert_eq!(
-        put_pair(
-            &client,
-            &table,
-            [edge_key(Direction::Out, &e), edge_key(Direction::In, &e)]
-        )
-        .await,
+        put_edge(&client, &table, write(pair)).await,
         Err(StoreError::AlreadyExists)
     );
     assert_eq!(
         read(&client, &table, Direction::Out, "alice", None).await,
         vec![]
+    );
+}
+
+/// Given bob exists and zed does not, when an edge from or to zed is added,
+/// then it is refused naming zed, and neither edge item is written.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn an_edge_needs_both_its_vertices() {
+    let (client, table) = people("needs-vertices").await;
+
+    assert_eq!(
+        add(&client, &table, &edge("zed", "knows", "bob")).await,
+        Err(GraphError::VertexMissing(v("zed")))
+    );
+    assert_eq!(
+        add(&client, &table, &edge("bob", "knows", "zed")).await,
+        Err(GraphError::VertexMissing(v("zed")))
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "bob", None).await,
+        vec![]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::Out, "bob", None).await,
+        vec![]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::Out, "zed", None).await,
+        vec![]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "zed", None).await,
+        vec![]
+    );
+}
+
+/// Given alice exists, when alice knows alice is added, then it is readable in both directions.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_may_have_an_edge_to_itself() {
+    let (client, table) = people("self-loop").await;
+    let e = edge("alice", "knows", "alice");
+    add(&client, &table, &e).await.unwrap();
+
+    assert_eq!(
+        read(&client, &table, Direction::Out, "alice", None).await,
+        vec![e.clone()]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "alice", None).await,
+        vec![e]
     );
 }
 

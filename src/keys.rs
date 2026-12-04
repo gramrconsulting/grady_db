@@ -22,6 +22,13 @@ pub struct Record {
     pub properties: BTreeMap<String, Value>,
 }
 
+/// One atomic write: both `put` keys are new, and every `must_exist` key is present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeWrite {
+    pub put: [Key; 2],
+    pub must_exist: Vec<Key>,
+}
+
 pub fn vertex_key(vertex: &VertexId) -> Key {
     Key {
         pk: partition(vertex),

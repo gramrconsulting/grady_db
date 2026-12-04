@@ -1,13 +1,15 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
 use crate::domain::{Direction, Edge, Label, PropertyKey, Vertex, VertexId};
-use crate::keys::{Key, Record, edge_from_key, edge_key, edge_prefix, vertex_key};
+use crate::keys::{EdgeWrite, Key, Record, edge_from_key, edge_key, edge_prefix, vertex_key};
 
 /// What a storage closure can report.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
     #[error("an item with that key already exists")]
     AlreadyExists,
+    #[error("required item {0:?} does not exist")]
+    Missing(Key),
     #[error("storage: {0}")]
     Other(String),
 }
@@ -18,6 +20,8 @@ pub enum GraphError {
     VertexExists(VertexId),
     #[error("the stored item of vertex {0:?} is not a valid vertex")]
     CorruptVertex(VertexId),
+    #[error("vertex {0:?} does not exist")]
+    VertexMissing(VertexId),
     #[error("edge {0:?} already exists")]
     EdgeExists(Edge),
     #[error("item {0:?} is not a valid edge key")]
@@ -80,19 +84,33 @@ where
     }))
 }
 
-/// Adds `edge`. `put_pair_fn` must write both keys atomically and fail with
-/// `StoreError::AlreadyExists`, writing nothing, if either exists.
-pub async fn add_edge<F, Fut>(edge: &Edge, put_pair_fn: F) -> Result<(), GraphError>
+/// Adds `edge` between two existing vertices. `put_edge_fn` must apply the write atomically:
+/// `StoreError::Missing` if a `must_exist` key is absent, else `StoreError::AlreadyExists`
+/// if a `put` key exists; nothing is written in either case.
+pub async fn add_edge<F, Fut>(edge: &Edge, put_edge_fn: F) -> Result<(), GraphError>
 where
-    F: FnOnce([Key; 2]) -> Fut,
+    F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
-    let pair = [
-        edge_key(Direction::Out, edge),
-        edge_key(Direction::In, edge),
-    ];
-    put_pair_fn(pair).await.map_err(|e| match e {
+    let source = vertex_key(&edge.source);
+    let target = vertex_key(&edge.target);
+    // A self-loop names one vertex; DynamoDB refuses two operations on one item in a transaction.
+    let must_exist = if source == target {
+        vec![source.clone()]
+    } else {
+        vec![source.clone(), target]
+    };
+    let write = EdgeWrite {
+        put: [
+            edge_key(Direction::Out, edge),
+            edge_key(Direction::In, edge),
+        ],
+        must_exist,
+    };
+    put_edge_fn(write).await.map_err(|e| match e {
         StoreError::AlreadyExists => GraphError::EdgeExists(edge.clone()),
+        StoreError::Missing(key) if key == source => GraphError::VertexMissing(edge.source.clone()),
+        StoreError::Missing(_) => GraphError::VertexMissing(edge.target.clone()),
         e => storage(e),
     })
 }
@@ -143,12 +161,15 @@ mod tests {
             Ok(self.0.borrow().get(&key).cloned().flatten())
         }
 
-        async fn put_pair(&self, pair: [Key; 2]) -> Result<(), StoreError> {
+        async fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
-            if pair.iter().any(|k| items.contains_key(k)) {
+            if let Some(missing) = write.must_exist.iter().find(|k| !items.contains_key(k)) {
+                return Err(StoreError::Missing(missing.clone()));
+            }
+            if write.put.iter().any(|k| items.contains_key(k)) {
                 return Err(StoreError::AlreadyExists);
             }
-            items.extend(pair.map(|k| (k, None)));
+            items.extend(write.put.map(|k| (k, None)));
             Ok(())
         }
 
@@ -170,7 +191,7 @@ mod tests {
         }
 
         async fn add(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
-            add_edge(&edge(source, label, target), |pair| self.put_pair(pair)).await
+            add_edge(&edge(source, label, target), |write| self.put_edge(write)).await
         }
 
         async fn edges(
@@ -265,6 +286,22 @@ mod tests {
         }
     }
 
+    /// A store holding the vertices alice, bob, carol and dave.
+    fn people() -> Store {
+        let store = Store::default();
+        for id in ["alice", "bob", "carol", "dave"] {
+            let record = Record {
+                label: "person".into(),
+                properties: BTreeMap::new(),
+            };
+            store
+                .0
+                .borrow_mut()
+                .insert(vertex_key(&v(id)), Some(record));
+        }
+        store
+    }
+
     fn edge(source: &str, label: &str, target: &str) -> Edge {
         Edge {
             source: v(source),
@@ -277,7 +314,7 @@ mod tests {
     /// and only in its own direction.
     #[tokio::test]
     async fn an_edge_is_readable_from_both_ends() {
-        let store = Store::default();
+        let store = people();
         store.add("alice", "knows", "bob").await.unwrap();
 
         let e = vec![edge("alice", "knows", "bob")];
@@ -290,7 +327,7 @@ mod tests {
     /// Given edges of labels knows and knowsx, when knows is asked for, then knowsx is not returned.
     #[tokio::test]
     async fn a_label_filter_matches_the_whole_label() {
-        let store = Store::default();
+        let store = people();
         store.add("alice", "knows", "bob").await.unwrap();
         store.add("alice", "knowsx", "carol").await.unwrap();
 
@@ -303,7 +340,7 @@ mod tests {
     /// Given edges of two labels into bob, when in-edges are asked without a label, then both come back.
     #[tokio::test]
     async fn in_edges_without_a_label_cover_every_label() {
-        let store = Store::default();
+        let store = people();
         store.add("alice", "knows", "bob").await.unwrap();
         store.add("carol", "likes", "bob").await.unwrap();
         store.add("bob", "likes", "dave").await.unwrap();
@@ -317,7 +354,7 @@ mod tests {
     /// Given alice knows bob, when the same edge is added again, then it is refused and nothing changes.
     #[tokio::test]
     async fn adding_an_existing_edge_is_refused() {
-        let store = Store::default();
+        let store = people();
         store.add("alice", "knows", "bob").await.unwrap();
         let before = store.0.borrow().clone();
 
@@ -331,11 +368,47 @@ mod tests {
     /// Given alice knows bob, when alice likes bob is added, then both edges exist.
     #[tokio::test]
     async fn the_same_pair_may_be_joined_by_different_labels() {
-        let store = Store::default();
+        let store = people();
         store.add("alice", "knows", "bob").await.unwrap();
         store.add("alice", "likes", "bob").await.unwrap();
 
         assert_eq!(store.edges(Direction::Out, "alice", None).await.len(), 2);
+    }
+
+    /// Given bob exists and zed does not, when an edge from or to zed is added,
+    /// then it is refused naming zed, and nothing is written.
+    #[tokio::test]
+    async fn an_edge_needs_both_its_vertices() {
+        let store = people();
+        let before = store.0.borrow().clone();
+
+        assert_eq!(
+            store.add("zed", "knows", "bob").await,
+            Err(GraphError::VertexMissing(v("zed")))
+        );
+        assert_eq!(
+            store.add("bob", "knows", "zed").await,
+            Err(GraphError::VertexMissing(v("zed")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given alice exists, when alice knows alice is added, then her vertex is checked once
+    /// and the edge is readable in both directions.
+    #[tokio::test]
+    async fn a_vertex_may_have_an_edge_to_itself() {
+        let store = people();
+        let loop_edge = edge("alice", "knows", "alice");
+        add_edge(&loop_edge, |write| {
+            assert_eq!(write.must_exist, [vertex_key(&v("alice"))]);
+            store.put_edge(write)
+        })
+        .await
+        .unwrap();
+
+        let expected = vec![loop_edge];
+        assert_eq!(store.edges(Direction::Out, "alice", None).await, expected);
+        assert_eq!(store.edges(Direction::In, "alice", None).await, expected);
     }
 
     #[tokio::test]

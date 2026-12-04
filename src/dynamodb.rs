@@ -3,34 +3,61 @@
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
+use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem};
 
 use crate::domain::Value;
-use crate::keys::{Key, Record};
+use crate::keys::{EdgeWrite, Key, Record};
 use crate::logic::StoreError;
 
 fn other<E: std::error::Error>(e: E) -> StoreError {
     StoreError::Other(DisplayErrorContext(e).to_string())
 }
 
-/// Writes both keys in one transaction; `AlreadyExists`, with nothing written, if either exists.
-pub async fn put_pair(client: &Client, table: &str, pair: [Key; 2]) -> Result<(), StoreError> {
+/// Applies an edge write in one transaction. Nothing is written when it is refused:
+/// `Missing` if a `must_exist` key is absent, else `AlreadyExists` if a `put` key exists.
+pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<(), StoreError> {
+    let key_of = |key: &Key| {
+        [
+            ("pk".to_owned(), AttributeValue::S(key.pk.clone())),
+            ("sk".to_owned(), AttributeValue::S(key.sk.clone())),
+        ]
+    };
     let mut request = client.transact_write_items();
-    for key in pair {
+    for key in &write.put {
         let put = Put::builder()
             .table_name(table)
-            .item("pk", AttributeValue::S(key.pk))
-            .item("sk", AttributeValue::S(key.sk))
+            .set_item(Some(key_of(key).into()))
             .condition_expression("attribute_not_exists(pk)")
             .build()
             .map_err(other)?;
         request = request.transact_items(TransactWriteItem::builder().put(put).build());
     }
+    for key in &write.must_exist {
+        let check = ConditionCheck::builder()
+            .table_name(table)
+            .set_key(Some(key_of(key).into()))
+            .condition_expression("attribute_exists(pk)")
+            .build()
+            .map_err(other)?;
+        request =
+            request.transact_items(TransactWriteItem::builder().condition_check(check).build());
+    }
     request.send().await.map(|_| ()).map_err(|e| {
         let e = e.into_service_error();
-        let exists = matches!(&e, TransactWriteItemsError::TransactionCanceledException(c)
-            if c.cancellation_reasons().iter().any(|r| r.code() == Some("ConditionalCheckFailed")));
-        if exists {
+        let TransactWriteItemsError::TransactionCanceledException(cancelled) = &e else {
+            return other(e);
+        };
+        // One reason per operation, in request order: the puts, then the checks.
+        let failed: Vec<bool> = cancelled
+            .cancellation_reasons()
+            .iter()
+            .map(|r| r.code() == Some("ConditionalCheckFailed"))
+            .collect();
+        let puts = write.put.len();
+        let missing = (write.must_exist.iter().zip(failed.iter().skip(puts))).find(|(_, f)| **f);
+        if let Some((key, _)) = missing {
+            StoreError::Missing(key.clone())
+        } else if failed.iter().take(puts).any(|f| *f) {
             StoreError::AlreadyExists
         } else {
             other(e)
