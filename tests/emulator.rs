@@ -12,7 +12,8 @@ use aws_sdk_dynamodb::types::{
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 use graph_ddb::domain::{
-    Direction, Edge, IndexKind, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId,
+    Direction, Edge, IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex,
+    VertexId,
 };
 use graph_ddb::dynamodb::{
     delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, put_edge,
@@ -106,7 +107,10 @@ fn edge(source: &str, label: &str, target: &str) -> Edge {
 }
 
 async fn add(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
-    add_edge(e, |write| put_edge(client, table, write)).await
+    add_edge(e, &Properties::new(), |write| {
+        put_edge(client, table, write)
+    })
+    .await
 }
 
 /// A vertex's edges, sorted: result order is unspecified.
@@ -268,6 +272,7 @@ async fn a_refused_pair_writes_neither_item() {
     };
     let write = |put| EdgeWrite {
         put,
+        properties: BTreeMap::new(),
         degree: vec![],
     };
     put_edge(&client, &table, write([other, in_key]))

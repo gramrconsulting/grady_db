@@ -269,10 +269,15 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
     Ok(())
 }
 
-/// Adds `edge` between two existing vertices, counting it in their degrees. `put_edge_fn` must
-/// apply the write atomically: `StoreError::Missing` if a `degree` key is absent, else `StoreError::AlreadyExists`
+/// Adds `edge` with `properties` between two existing vertices, counting it in their degrees.
+/// Both edge items carry the properties. `put_edge_fn` must apply the write atomically:
+/// `StoreError::Missing` if a `degree` key is absent, else `StoreError::AlreadyExists`
 /// if a `put` key exists; nothing is written in either case.
-pub async fn add_edge<F, Fut>(edge: &Edge, put_edge_fn: F) -> Result<(), GraphError>
+pub async fn add_edge<F, Fut>(
+    edge: &Edge,
+    properties: &Properties,
+    put_edge_fn: F,
+) -> Result<(), GraphError>
 where
     F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
@@ -280,6 +285,7 @@ where
     let source = vertex_key(&edge.source);
     let write = EdgeWrite {
         put: edge_keys(edge),
+        properties: stored(properties),
         degree: degree_changes(edge),
     };
     put_edge_fn(write).await.map_err(|e| match e {
@@ -372,7 +378,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Item {
         Vertex(Record),
-        Edge,
+        Edge(BTreeMap<String, Value>),
         Index,
     }
 
@@ -450,7 +456,7 @@ mod tests {
             for (k, n) in write.degree {
                 record(items.get_mut(&k)).degree += n;
             }
-            items.extend(write.put.map(|k| (k, Item::Edge)));
+            items.extend(write.put.map(|k| (k, Item::Edge(write.properties.clone()))));
             Ok(())
         }
 
@@ -552,7 +558,18 @@ mod tests {
         }
 
         async fn add(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
-            add_edge(&edge(source, label, target), |write| self.put_edge(write)).await
+            self.add_with(source, label, target, &[]).await
+        }
+
+        async fn add_with(
+            &self,
+            source: &str,
+            label: &str,
+            target: &str,
+            properties: &[(&str, Value)],
+        ) -> Result<(), GraphError> {
+            let e = edge(source, label, target);
+            add_edge(&e, &props(properties), |write| self.put_edge(write)).await
         }
 
         async fn remove(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
@@ -590,6 +607,13 @@ mod tests {
 
     fn v(id: &str) -> VertexId {
         VertexId::parse(id).unwrap()
+    }
+
+    fn props(properties: &[(&str, Value)]) -> Properties {
+        properties
+            .iter()
+            .map(|(k, value)| (key(k), value.clone()))
+            .collect()
     }
 
     fn vertex(id: &str, label: &str, properties: &[(&str, Value)]) -> Vertex {
@@ -903,7 +927,7 @@ mod tests {
     async fn a_vertex_may_have_an_edge_to_itself() {
         let store = people();
         let loop_edge = edge("alice", "knows", "alice");
-        add_edge(&loop_edge, |write| {
+        add_edge(&loop_edge, &Properties::new(), |write| {
             assert_eq!(write.degree, [(vertex_key(&v("alice")), 2)]);
             store.put_edge(write)
         })
@@ -979,6 +1003,62 @@ mod tests {
             );
         }
         assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// The properties stored on the item at `pk`, `sk`, which must be an edge item.
+    fn stored_on(store: &Store, pk: &str, sk: &str) -> BTreeMap<String, Value> {
+        let key = Key {
+            pk: pk.into(),
+            sk: sk.into(),
+        };
+        match store.0.borrow().get(&key) {
+            Some(Item::Edge(properties)) => properties.clone(),
+            other => panic!("not an edge item: {other:?}"),
+        }
+    }
+
+    /// Given alice and bob, when alice knows bob is added with since 2020 and close true,
+    /// then the out-edge and the in-edge item both carry both properties.
+    #[tokio::test]
+    async fn both_edge_items_carry_the_properties() {
+        let store = people();
+        let given = [("since", Value::Int(2020)), ("close", Value::Bool(true))];
+        store
+            .add_with("alice", "knows", "bob", &given)
+            .await
+            .unwrap();
+
+        let expected = BTreeMap::from([
+            ("close".to_owned(), Value::Bool(true)),
+            ("since".to_owned(), Value::Int(2020)),
+        ]);
+        assert_eq!(stored_on(&store, "V#alice", "O#knows#bob"), expected);
+        assert_eq!(stored_on(&store, "V#bob", "I#knows#alice"), expected);
+    }
+
+    /// Given alice knows bob since 2020, when it is added again since 1999, or an edge with
+    /// properties to the missing zed is added, then both are refused and no property is written.
+    #[tokio::test]
+    async fn a_refused_edge_leaves_no_properties_behind() {
+        let store = people();
+        let since = |year| [("since", Value::Int(year))];
+        store
+            .add_with("alice", "knows", "bob", &since(2020))
+            .await
+            .unwrap();
+        let before = store.0.borrow().clone();
+
+        assert_eq!(
+            store.add_with("alice", "knows", "bob", &since(1999)).await,
+            Err(GraphError::EdgeExists(edge("alice", "knows", "bob")))
+        );
+        assert_eq!(
+            store.add_with("alice", "knows", "zed", &since(1999)).await,
+            Err(GraphError::VertexMissing(v("zed")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+        let expected = BTreeMap::from([("since".to_owned(), Value::Int(2020))]);
+        assert_eq!(stored_on(&store, "V#bob", "I#knows#alice"), expected);
     }
 
     /// Given alice (age 42, name Al) and bob (age 30), with name equality-indexed and age
@@ -1344,7 +1424,7 @@ mod tests {
             Err(GraphError::Conflict)
         );
         assert_eq!(
-            add_edge(&e, |_| conflict()).await,
+            add_edge(&e, &Properties::new(), |_| conflict()).await,
             Err(GraphError::Conflict)
         );
         assert_eq!(
@@ -1355,9 +1435,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_storage_failure_is_passed_on() {
-        let failed = add_edge(&edge("alice", "knows", "bob"), |_| async {
-            Err(StoreError::Other("throttled".into()))
-        })
+        let failed = add_edge(
+            &edge("alice", "knows", "bob"),
+            &Properties::new(),
+            |_| async { Err(StoreError::Other("throttled".into())) },
+        )
         .await;
         assert_eq!(failed, Err(GraphError::Storage("throttled".into())));
 

@@ -29,11 +29,12 @@ pub struct Record {
     pub revision: u64,
 }
 
-/// One atomic write: both `put` keys are new, and each `degree` vertex exists and its
-/// degree grows by the count.
+/// One atomic write: both `put` keys are new and each carries `properties`, and each `degree`
+/// vertex exists and its degree grows by the count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeWrite {
     pub put: [Key; 2],
+    pub properties: BTreeMap<String, Value>,
     pub degree: Vec<(Key, u64)>,
 }
 

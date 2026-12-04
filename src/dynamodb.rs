@@ -78,9 +78,11 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
         items.push(add_degree(table, key, *n as i64)?);
     }
     for key in &write.put {
+        let mut item = key_item(key.clone());
+        item.insert("props".into(), props_attr(write.properties.clone()));
         let put = Put::builder()
             .table_name(table)
-            .set_item(Some(key_item(key.clone())))
+            .set_item(Some(item))
             .condition_expression("attribute_not_exists(pk)")
             .build()
             .map_err(other)?;
