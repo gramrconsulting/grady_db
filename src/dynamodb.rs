@@ -13,7 +13,8 @@ use aws_sdk_dynamodb::types::{
 
 use crate::domain::Value;
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate,
+    VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -93,6 +94,60 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
             StoreError::Missing(write.degree[i].0.clone())
         }
         Refusal::Condition(..) => StoreError::AlreadyExists,
+        Refusal::Store(e) => e,
+    })
+}
+
+/// Applies an edge update in one transaction: each change is its own `SET` or `REMOVE` on
+/// `props`, so other properties are left alone. Nothing is written when it is refused:
+/// `Missing` naming the first absent key.
+// shortcut: all changes go in one update expression, which DynamoDB caps at 4 KB; very large
+// change sets fail as a storage error. Split them when that is needed.
+pub async fn update_edge(
+    client: &Client,
+    table: &str,
+    write: EdgeUpdate,
+) -> Result<(), StoreError> {
+    let (mut set, mut remove) = (Vec::new(), Vec::new());
+    let (mut names, mut values) = (HashMap::new(), HashMap::new());
+    // Placeholders, since a property key may be a reserved word or hold any character.
+    for (i, (key, value)) in write.changes.into_iter().enumerate() {
+        names.insert(format!("#p{i}"), key);
+        match value {
+            Some(value) => {
+                values.insert(format!(":p{i}"), to_attr(value));
+                set.push(format!("props.#p{i} = :p{i}"));
+            }
+            None => remove.push(format!("props.#p{i}")),
+        }
+    }
+    let mut expression = Vec::new();
+    if !set.is_empty() {
+        expression.push(format!("SET {}", set.join(", ")));
+    }
+    if !remove.is_empty() {
+        expression.push(format!("REMOVE {}", remove.join(", ")));
+    }
+    // No changes still checks that the edge exists.
+    let expression = match expression.join(" ") {
+        e if e.is_empty() => "SET props = props".to_owned(),
+        e => e,
+    };
+    let mut items = Vec::new();
+    for key in &write.keys {
+        let update = Update::builder()
+            .table_name(table)
+            .set_key(Some(key_item(key.clone())))
+            .update_expression(&expression)
+            .condition_expression("attribute_exists(pk)")
+            .set_expression_attribute_names((!names.is_empty()).then(|| names.clone()))
+            .set_expression_attribute_values((!values.is_empty()).then(|| values.clone()))
+            .build()
+            .map_err(other)?;
+        items.push(TransactWriteItem::builder().update(update).build());
+    }
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(i, _) => StoreError::Missing(write.keys[i].clone()),
         Refusal::Store(e) => e,
     })
 }

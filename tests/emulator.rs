@@ -17,14 +17,15 @@ use graph_ddb::domain::{
 };
 use graph_ddb::dynamodb::{
     delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, put_edge,
-    put_vertex, query_edges, query_prefix, query_range, update_vertex as db_update_vertex,
+    put_vertex, query_edges, query_prefix, query_range, update_edge as db_update_edge,
+    update_vertex as db_update_vertex,
 };
 use graph_ddb::keys::{
     EdgeWrite, Key, VertexDelete, VertexUpdate, edge_key, range_key, vertex_key,
 };
 use graph_ddb::logic::{
     GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
-    update_vertex,
+    update_edge, update_vertex,
 };
 use graph_ddb::traversal::{Traversal, ids, vertices};
 
@@ -303,6 +304,70 @@ async fn edge_properties_are_read_from_both_ends() {
     assert_eq!(
         read_props(&client, &table, Direction::In, "carol", None).await,
         vec![likes]
+    );
+}
+
+/// Given alice knows bob (since 2020, close true) in DynamoDB, when since becomes 2021, weight 3
+/// is set and close removed, then both ends see since 2021 and weight 3, the vertices' degrees
+/// and revisions stay; an empty update passes, and updating a missing edge is refused.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn an_edge_update_sets_overwrites_and_removes_on_both_ends() {
+    let (client, table) = people("update-edge").await;
+    let knows = edge("alice", "knows", "bob");
+    let given = props(&[("since", Value::Int(2020)), ("close", Value::Bool(true))]);
+    add_with(&client, &table, &knows, &given).await.unwrap();
+    let update = async |e: &Edge, changes: &[(&str, Option<Value>)]| {
+        let changes: BTreeMap<_, _> = changes
+            .iter()
+            .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+            .collect();
+        update_edge(e, &changes, |w| db_update_edge(&client, &table, w)).await
+    };
+    let records = async || {
+        let mut found = Vec::new();
+        for id in ["alice", "bob"] {
+            let record = db_get_vertex(&client, &table, vertex_key(&v(id))).await;
+            let record = record.unwrap().unwrap();
+            found.push((record.degree, record.revision));
+        }
+        found
+    };
+    let before = records().await;
+
+    let changes = [
+        ("since", Some(Value::Int(2021))),
+        ("weight", Some(Value::Int(3))),
+        ("close", None),
+    ];
+    update(&knows, &changes).await.unwrap();
+    update(&knows, &[]).await.unwrap();
+
+    let expected = vec![EdgeWithProperties {
+        edge: knows.clone(),
+        properties: props(&[("since", Value::Int(2021)), ("weight", Value::Int(3))]),
+    }];
+    assert_eq!(
+        read_props(&client, &table, Direction::Out, "alice", None).await,
+        expected
+    );
+    assert_eq!(
+        read_props(&client, &table, Direction::In, "bob", None).await,
+        expected
+    );
+    assert_eq!(records().await, before);
+    let missing = edge("bob", "knows", "alice");
+    assert_eq!(
+        update(&missing, &[("weight", Some(Value::Int(1)))]).await,
+        Err(GraphError::EdgeMissing(missing.clone()))
+    );
+    assert_eq!(
+        update(&missing, &[]).await,
+        Err(GraphError::EdgeMissing(missing))
+    );
+    assert_eq!(
+        read_props(&client, &table, Direction::Out, "bob", None).await,
+        vec![]
     );
 }
 
