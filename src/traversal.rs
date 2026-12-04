@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-use crate::domain::{Direction, Label, Vertex, VertexId};
+use crate::domain::{Direction, Label, PropertyKey, Value, Vertex, VertexId};
 use crate::keys::{Key, Record};
 use crate::logic::{GraphError, StoreError, edges, get_vertex};
 
@@ -22,6 +22,8 @@ enum Step {
     Both(Option<Label>),
     Dedup,
     Limit(usize),
+    HasLabel(Label),
+    Has(PropertyKey, Value),
 }
 
 /// A traversal, built step by step and run with [`ids`].
@@ -68,6 +70,16 @@ impl Traversal {
     /// Keeps the first `n` traversers. Steps before it still read everything they match.
     pub fn limit(self, n: usize) -> Self {
         self.then(Step::Limit(n))
+    }
+
+    /// Keeps vertices with this label.
+    pub fn has_label(self, label: Label) -> Self {
+        self.then(Step::HasLabel(label))
+    }
+
+    /// Keeps vertices whose property `key` equals `value`; a vertex without the key is dropped.
+    pub fn has(self, key: PropertyKey, value: Value) -> Self {
+        self.then(Step::Has(key, value))
     }
 }
 
@@ -145,6 +157,24 @@ where
         .collect())
 }
 
+/// The traversers whose vertex satisfies `keep`.
+async fn filter<G, GF>(
+    frontier: Vec<VertexId>,
+    cache: &mut Cache,
+    get_vertex_fn: &G,
+    keep: impl Fn(&Vertex) -> bool,
+) -> Result<Vec<VertexId>, GraphError>
+where
+    G: Fn(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+{
+    load(cache, &frontier, get_vertex_fn).await?;
+    Ok(frontier
+        .into_iter()
+        .filter(|id| cache[id].as_ref().is_some_and(&keep))
+        .collect())
+}
+
 async fn run<Q, QF, G, GF>(
     traversal: &Traversal,
     query_prefix_fn: &Q,
@@ -187,6 +217,13 @@ where
                 frontier.truncate(*n);
                 frontier
             }
+            Step::HasLabel(label) => {
+                filter(frontier, cache, get_vertex_fn, |v| v.label == *label).await?
+            }
+            Step::Has(key, value) => {
+                let keep = |v: &Vertex| v.properties.get(key) == Some(value);
+                filter(frontier, cache, get_vertex_fn, keep).await?
+            }
         };
     }
     Ok(frontier)
@@ -221,7 +258,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::BTreeMap;
 
-    use crate::domain::{Edge, Value};
+    use crate::domain::Edge;
     use crate::keys::{edge_key, vertex_key};
 
     /// The fixture graph, counting storage calls.
@@ -458,5 +495,69 @@ mod tests {
             store.ids(start(&["alice"]).out(None).limit(9)).await,
             vec!["bob", "carol", "dave"]
         );
+    }
+
+    fn age() -> PropertyKey {
+        PropertyKey::parse("age").unwrap()
+    }
+
+    /// Given alice's neighbours are two people and a robot, when has_label is applied,
+    /// then only that label remains.
+    #[tokio::test]
+    async fn has_label_keeps_vertices_of_that_label() {
+        let store = Store::new();
+        let neighbours = start(&["alice"]).out(None);
+        assert_eq!(
+            store
+                .ids(neighbours.clone().has_label(label("person")))
+                .await,
+            vec!["bob", "carol"]
+        );
+        assert_eq!(
+            store.ids(neighbours.has_label(label("robot"))).await,
+            vec!["dave"]
+        );
+    }
+
+    /// Given bob is 30, carol is 42 and dave has no age, when has(age, ..) is applied,
+    /// then only an equal value of the same type matches, and dave never does.
+    #[tokio::test]
+    async fn has_keeps_vertices_whose_property_equals_the_value() {
+        let store = Store::new();
+        let neighbours = start(&["alice"]).out(None);
+        assert_eq!(
+            store
+                .ids(neighbours.clone().has(age(), Value::Int(42)))
+                .await,
+            vec!["carol"]
+        );
+        assert_eq!(
+            store
+                .ids(neighbours.clone().has(age(), Value::Int(30)))
+                .await,
+            vec!["bob"]
+        );
+        assert_eq!(
+            store
+                .ids(neighbours.clone().has(age(), Value::Str("42".into())))
+                .await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store.ids(neighbours.has(age(), Value::Int(7))).await,
+            Vec::<String>::new()
+        );
+    }
+
+    /// Two filters over alice's three neighbours: alice and each neighbour are read once.
+    #[tokio::test]
+    async fn a_vertex_is_read_once_per_run_however_many_filters_look_at_it() {
+        let store = Store::new();
+        let filtered = start(&["alice"])
+            .out(None)
+            .has_label(label("person"))
+            .has(age(), Value::Int(42));
+        assert_eq!(store.ids(filtered).await, vec!["carol"]);
+        assert_eq!(store.gets.get(), 4);
     }
 }
