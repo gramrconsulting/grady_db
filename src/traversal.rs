@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-use crate::domain::{Direction, Indexes, Label, PropertyKey, Value, Vertex, VertexId};
+use crate::domain::{Direction, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId};
 use crate::keys::{Key, Record, index_prefix, vertex_from_index_key};
 use crate::logic::{GraphError, StoreError, edges, get_vertex, storage};
 
@@ -23,6 +23,7 @@ enum Step {
     Limit(usize),
     HasLabel(Label),
     Has(PropertyKey, Value),
+    HasWhere(PropertyKey, Predicate),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +90,11 @@ impl Body {
     /// Keeps vertices whose property `key` equals `value`; a vertex without the key is dropped.
     pub fn has(self, key: PropertyKey, value: Value) -> Self {
         self.then(Step::Has(key, value))
+    }
+
+    /// Keeps vertices whose property `key` satisfies `predicate`; a vertex without the key is dropped.
+    pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
+        self.then(Step::HasWhere(key, predicate))
     }
 
     fn then(mut self, step: Step) -> Self {
@@ -177,6 +183,12 @@ impl Traversal {
     /// Keeps vertices whose property `key` equals `value`; a vertex without the key is dropped.
     pub fn has(self, key: PropertyKey, value: Value) -> Self {
         self.then(Step::Has(key, value))
+    }
+
+    /// Keeps vertices whose property `key` satisfies `predicate`; a vertex without the key is
+    /// dropped, also for `Neq`.
+    pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
+        self.then(Step::HasWhere(key, predicate))
     }
 }
 
@@ -313,6 +325,10 @@ where
         }
         Step::Has(key, value) => {
             let keep = |v: &Vertex| v.properties.get(key) == Some(value);
+            filter(frontier, cache, get_vertex_fn, keep).await?
+        }
+        Step::HasWhere(key, predicate) => {
+            let keep = |v: &Vertex| v.properties.get(key).is_some_and(|x| predicate.test(x));
             filter(frontier, cache, get_vertex_fn, keep).await?
         }
     })
@@ -1003,5 +1019,117 @@ mod tests {
         let store = Store::new();
         let reached = start(&["alice"]).repeat_emit(|b| b.out(None), 2).dedup();
         assert_eq!(store.ids(reached).await, vec!["bob", "carol", "dave"]);
+    }
+    /// A store filled through `add_vertex` with `indexes`, so the write and read sides must agree.
+    ///
+    /// x29, x30 and x31 have ages 29, 30, 31 and names "a", "a#", "a#b"; y has the text "30"
+    /// as age and the name "ab"; z has no properties.
+    async fn boundary_people(indexes: &Indexes) -> Store {
+        let mut store = Store::new();
+        let items = std::cell::RefCell::new(BTreeMap::new());
+        let people = [
+            ("x29", Some(Value::Int(29)), Some("a")),
+            ("x30", Some(Value::Int(30)), Some("a#")),
+            ("x31", Some(Value::Int(31)), Some("a#b")),
+            ("y", Some(Value::Str("30".into())), Some("ab")),
+            ("z", None, None),
+        ];
+        for (id, years, name) in people {
+            let mut properties = crate::domain::Properties::new();
+            if let Some(years) = years {
+                properties.insert(age(), years);
+            }
+            if let Some(name) = name {
+                properties.insert(name_key(), Value::Str(name.into()));
+            }
+            let vertex = Vertex {
+                id: v(id),
+                label: label("person"),
+                properties,
+            };
+            let put = |write: crate::keys::VertexWrite| async {
+                let mut items = items.borrow_mut();
+                items.insert(write.key, Some(write.record));
+                items.extend(write.index.into_iter().map(|k| (k, None)));
+                Ok(())
+            };
+            crate::logic::add_vertex(&vertex, indexes, put)
+                .await
+                .unwrap();
+        }
+        store.items = items.into_inner();
+        store
+    }
+
+    fn name_key() -> PropertyKey {
+        PropertyKey::parse("name").unwrap()
+    }
+
+    const EVERYONE: [&str; 5] = ["x29", "x30", "x31", "y", "z"];
+
+    /// Each predicate at its bound (30 for age, "a#" for name), with the people of
+    /// [`boundary_people`] it keeps, worked out by hand. y's age is text, so no age predicate
+    /// keeps it; z has neither property, so none keeps z.
+    fn boundary_cases() -> Vec<(PropertyKey, Predicate, Vec<&'static str>)> {
+        use Predicate::*;
+        let int = Value::Int;
+        let s = |x: &str| Value::Str(x.into());
+        vec![
+            (age(), Eq(int(30)), vec!["x30"]),
+            (age(), Neq(int(30)), vec!["x29", "x31"]),
+            (age(), Gt(int(30)), vec!["x31"]),
+            (age(), Gte(int(30)), vec!["x30", "x31"]),
+            (age(), Lt(int(30)), vec!["x29"]),
+            (age(), Lte(int(30)), vec!["x29", "x30"]),
+            (age(), Between(int(30), int(31)), vec!["x30"]),
+            (age(), Between(int(29), int(31)), vec!["x29", "x30"]),
+            (age(), Between(int(31), int(30)), vec![]),
+            (name_key(), Eq(s("a#")), vec!["x30"]),
+            (name_key(), Neq(s("a#")), vec!["x29", "x31", "y"]),
+            (name_key(), Gt(s("a#")), vec!["x31", "y"]),
+            (name_key(), Gte(s("a#")), vec!["x30", "x31", "y"]),
+            (name_key(), Lt(s("a#")), vec!["x29"]),
+            (name_key(), Lte(s("a#")), vec!["x29", "x30"]),
+            (name_key(), Between(s("a#"), s("ab")), vec!["x30", "x31"]),
+            (name_key(), Between(s("a"), s("a#b")), vec!["x29", "x30"]),
+        ]
+    }
+
+    /// Given the boundary people, when has_where filters them by each predicate,
+    /// then exactly the hand-worked people remain.
+    #[tokio::test]
+    async fn has_where_keeps_vertices_satisfying_the_predicate_at_its_bounds() {
+        let store = boundary_people(&Indexes::new()).await;
+        for (key, predicate, expected) in boundary_cases() {
+            let traversal = start(&EVERYONE).has_where(key, predicate.clone());
+            assert_eq!(store.ids(traversal).await, expected, "{predicate:?}");
+        }
+    }
+
+    /// Given y's age is the text "30", when it is compared with the integer 30 or 29,
+    /// then no predicate keeps y, neq included; z, without an age, is never kept.
+    #[tokio::test]
+    async fn has_where_drops_other_types_and_missing_properties() {
+        use Predicate::*;
+        let store = boundary_people(&Indexes::new()).await;
+        for predicate in [Neq(Value::Int(29)), Gt(Value::Int(0)), Lt(Value::Int(99))] {
+            let traversal = start(&["y", "z"]).has_where(age(), predicate);
+            assert_eq!(store.ids(traversal).await, Vec::<String>::new());
+        }
+        let text = start(&["y", "z"]).has_where(age(), Eq(Value::Str("30".into())));
+        assert_eq!(store.ids(text).await, vec!["y"]);
+    }
+
+    /// Given alice knows bob (30) and carol (42), who know dave (no age), when a repeat body
+    /// keeps people aged 30 or more, then round 1 keeps bob and carol and round 2 drops dave.
+    #[tokio::test]
+    async fn has_where_runs_inside_a_repeat_body() {
+        let store = Store::new();
+        let grown = |b: Body| {
+            b.out(knows())
+                .has_where(age(), Predicate::Gte(Value::Int(30)))
+        };
+        let traversal = start(&["alice"]).repeat_emit(grown, 2);
+        assert_eq!(store.ids(traversal).await, vec!["bob", "carol"]);
     }
 }
