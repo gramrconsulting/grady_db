@@ -27,7 +27,7 @@ use graph_ddb::logic::{
     GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
     update_edge, update_vertex,
 };
-use graph_ddb::traversal::{Traversal, ids, vertices};
+use graph_ddb::traversal::{self, Traversal, ids, vertices};
 
 /// A client that can only reach a local emulator, and a fresh table for one test.
 async fn fresh_table(test: &str) -> (Client, String) {
@@ -840,6 +840,62 @@ async fn a_traversal_runs_against_dynamodb() {
     assert_eq!(
         run_ids(&client, &table, &back).await,
         vec![v("alice"), v("dave")]
+    );
+}
+
+/// Given alice knows bob since 2019 and carol since 2021 (close), and bob knows carol with no
+/// properties, in DynamoDB, when edge steps run, then edge filters, the edges terminal with
+/// properties, in_v and other_v work end to end.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn an_edge_traversal_runs_against_dynamodb() {
+    let (client, table) = people("edge-traversal").await;
+    let since = |year| ("since", Value::Int(year));
+    let to_carol = EdgeWithProperties {
+        edge: edge("alice", "knows", "carol"),
+        properties: props(&[since(2021), ("close", Value::Bool(true))]),
+    };
+    add_with(
+        &client,
+        &table,
+        &edge("alice", "knows", "bob"),
+        &props(&[since(2019)]),
+    )
+    .await
+    .unwrap();
+    add_with(&client, &table, &to_carol.edge, &to_carol.properties)
+        .await
+        .unwrap();
+    add(&client, &table, &edge("bob", "knows", "carol"))
+        .await
+        .unwrap();
+    let key = |k: &str| PropertyKey::parse(k).unwrap();
+    let knows = || Label::parse("knows").unwrap();
+    let edges = |k| query_edges(&client, &table, k);
+    let get = |k| db_get_vertex(&client, &table, k);
+    let query = |k| query_prefix(&client, &table, k);
+    let range = |r| query_range(&client, &table, r);
+
+    let recent = Traversal::v([v("alice")])
+        .out_e(knows())
+        .has_where(key("since"), Predicate::Gte(Value::Int(2020)));
+    assert_eq!(
+        traversal::edges(&recent, edges, get, query, range)
+            .await
+            .unwrap(),
+        vec![to_carol]
+    );
+
+    let close = Traversal::v([v("alice")])
+        .out_e(knows())
+        .has(key("close"), Value::Bool(true))
+        .in_v();
+    assert_eq!(run_ids(&client, &table, &close).await, vec![v("carol")]);
+
+    let around_bob = Traversal::v([v("bob")]).both_e(None).other_v();
+    assert_eq!(
+        run_ids(&client, &table, &around_bob).await,
+        vec![v("alice"), v("carol")]
     );
 }
 
