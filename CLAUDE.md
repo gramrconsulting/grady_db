@@ -12,12 +12,13 @@ Research and open questions: `reports/Graph index design on DynamoDB.md` (notes 
 
 ## Design decisions
 
-Record decisions here as they are made. The query language surface, vertex items, value indexes and counts are still open.
+Record decisions here as they are made. The query language surface, value indexes, counts, updates and deletes are still open.
 
 - **Deployment:** the library must work from both short-lived callers (Lambda, no warm cache) and long-lived processes. Nothing may depend on a warm cache or a background process.
 - **No transactor:** no single serial writer as in Datomic. Writers are independent and use DynamoDB's own conditional writes and transactions where atomicity is needed.
 - **Edge identity:** no parallel edges. An edge is identified by (source, label, target); there is no separate edge id.
 - **Index layout (candidate B in the report):** each edge is two base-table items, always written in one DynamoDB transaction.
+  - Vertex: `pk = V#<id>`, `sk = V`, attributes `label` (string) and `props` (map).
   - Out-edge: `pk = V#<source>`, `sk = O#<label>#<target>`.
   - In-edge: `pk = V#<target>`, `sk = I#<label>#<source>`. Target-first, so `in()` works with or without a label.
   - `#` is not allowed in vertex ids or labels, and a label prefix ends with `#`, so `knows` never matches `knowsx`.
@@ -30,10 +31,10 @@ Record decisions here as they are made. The query language surface, vertex items
 
 ## Architecture
 
-- `domain`: `VertexId`, `Label`, `Edge`, `Direction`. Built only through `parse`.
+- `domain`: `VertexId`, `Label`, `PropertyKey`, `Value` (string, integer or bool; no floats yet), `Vertex`, `Edge`, `Direction`. Ids, labels and keys are built only through `parse`.
 - `keys`: the item key layout above, as pure functions (encode, prefix, decode).
-- `logic`: graph operations (`add_edge`, `edges`). Storage comes in as closures over `Key`s; unit tests pass an in-memory set.
-- `dynamodb`: the adapter (`create_table`, `put_pair`, `query_prefix`), the only module that names the AWS SDK. Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
+- `logic`: graph operations (`add_vertex`, `get_vertex`, `add_edge`, `edges`). Storage comes in as closures over `Key`s; unit tests pass an in-memory map.
+- `dynamodb`: the adapter (`put_vertex`, `get_vertex`, `put_edge`, `query_prefix`), the only module that names the AWS SDK. `put_edge` is one transaction: two puts plus an existence check per vertex (one for a self-loop). Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
 
 ## Commands
 
