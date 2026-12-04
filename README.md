@@ -364,6 +364,7 @@ The handle is a thin layer. Underneath, `logic` (the writes) and `traversal` (th
 
 ```rust
 use graph_ddb::domain::{Label, VertexId};
+use graph_ddb::keys::Read;
 use graph_ddb::memory::Memory;
 use graph_ddb::traversal::{self, Traversal};
 
@@ -374,7 +375,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let found = traversal::ids(
         &t,
         |prefix| (s.query_edges)(prefix),
-        |keys| (s.get_vertices)(keys),
+        |keys| (s.get_vertices)((keys, Read::Eventual)),
         |keys| (s.get_edges)(keys),
         |prefix| (s.query_prefix)(prefix),
         |range| (s.query_range)(range),

@@ -496,7 +496,7 @@ async fn import() -> Imported {
                     bump(&writes.calls);
                     let read = |keys| {
                         bump(&writes.reads);
-                        get_vertices(client, TABLE, keys)
+                        get_vertices(client, TABLE, keys, keys::Read::Strong)
                     };
                     let size = Cell::new((0, 0, 0));
                     let write = |w: keys::EdgeWrite| {

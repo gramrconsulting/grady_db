@@ -18,8 +18,8 @@ use aws_sdk_dynamodb::types::{
 use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record,
-    VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
+    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Read,
+    Record, VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -33,7 +33,7 @@ const THROTTLING: [&str; 5] = [
 ];
 
 /// This adapter as the storage of a graph handle: each operation calls the function of the
-/// same name here, on `table`.
+/// same name here, on `table`; vertex reads read as the handle asks.
 pub fn storage(client: Client, table: impl Into<String>) -> Storage {
     let table: Arc<str> = table.into().into();
     macro_rules! port {
@@ -44,14 +44,21 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
                 Box::pin(async move { $operation(&client, &table, input).await })
             }
         }};
+        (read $operation:ident) => {{
+            let (client, table) = (client.clone(), table.clone());
+            move |(input, read)| -> Stored<_> {
+                let (client, table) = (client.clone(), table.clone());
+                Box::pin(async move { $operation(&client, &table, input, read).await })
+            }
+        }};
     }
     Storage::builder()
         .query_edges(port!(query_edges))
-        .get_vertices(port!(get_vertices))
+        .get_vertices(port!(read get_vertices))
         .get_edges(port!(get_edges))
         .query_prefix(port!(query_prefix))
         .query_range(port!(query_range))
-        .get_vertex(port!(get_vertex))
+        .get_vertex(port!(read get_vertex))
         .put_vertex(port!(put_vertex))
         .update_vertex(port!(update_vertex))
         .delete_vertex(port!(delete_vertex))
@@ -630,12 +637,14 @@ pub async fn get_vertex(
     client: &Client,
     table: &str,
     key: Key,
+    read: Read,
 ) -> Result<Option<Record>, StoreError> {
     let out = client
         .get_item()
         .table_name(table)
         .key("pk", AttributeValue::S(key.pk))
         .key("sk", AttributeValue::S(key.sk))
+        .consistent_read(read == Read::Strong)
         .send()
         .await
         .map_err(other)?;
@@ -675,13 +684,14 @@ const BATCH_ATTEMPTS: u32 = 5;
 const BATCH_BACKOFF: Duration = Duration::from_millis(50);
 
 /// The vertex items at `keys` that exist, each with its key: one BatchGetItem (at most 100
-/// distinct keys), eventually consistent, with keys DynamoDB leaves unprocessed requested again.
+/// distinct keys), as fresh as `read` asks, with keys DynamoDB leaves unprocessed requested again.
 pub async fn get_vertices(
     client: &Client,
     table: &str,
     keys: Vec<Key>,
+    read: Read,
 ) -> Result<Vec<(Key, Record)>, StoreError> {
-    let items = batch_get(client, table, keys).await?;
+    let items = batch_get(client, table, keys, read).await?;
     items
         .iter()
         .map(|item| Ok((key_of(item)?, record_of(item)?)))
@@ -695,17 +705,23 @@ pub async fn get_edges(
     table: &str,
     keys: Vec<Key>,
 ) -> Result<Vec<EdgeItem>, StoreError> {
-    let items = batch_get(client, table, keys).await?;
+    let items = batch_get(client, table, keys, Read::Eventual).await?;
     items.iter().map(edge_item_of).collect()
 }
 
 /// The items at `keys` that exist, read as `until_processed` describes.
-async fn batch_get(client: &Client, table: &str, keys: Vec<Key>) -> Result<Vec<Item>, StoreError> {
+async fn batch_get(
+    client: &Client,
+    table: &str,
+    keys: Vec<Key>,
+    read: Read,
+) -> Result<Vec<Item>, StoreError> {
     let sleep = (client.config().sleep_impl())
         .ok_or_else(|| StoreError::Other("the client has no sleep implementation".into()))?;
     let request = |keys: Vec<Item>| async move {
         let wanted = KeysAndAttributes::builder()
             .set_keys(Some(keys))
+            .consistent_read(read == Read::Strong)
             .build()
             .map_err(other)?;
         let request = client.batch_get_item().request_items(table, wanted);

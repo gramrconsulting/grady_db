@@ -25,6 +25,16 @@ pub struct Key {
     pub sk: String,
 }
 
+/// How fresh a read must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Read {
+    /// May miss a write that succeeded a moment ago: enough for queries.
+    Eventual,
+    /// Sees every write that succeeded before it, at twice the read units in DynamoDB: for
+    /// the reads a conditional write is computed from.
+    Strong,
+}
+
 /// The attributes of a vertex item as stored: not yet validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {

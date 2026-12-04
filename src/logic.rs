@@ -135,7 +135,8 @@ where
 }
 
 /// Sets (`Some`) or removes (`None`) properties of vertex `id`; its label stays. Reads the vertex
-/// with `get_vertex_fn`, then `update_vertex_fn` must apply the write atomically, writing nothing
+/// with `get_vertex_fn`, strongly consistent (a stale read refuses a vertex just added as
+/// missing), then `update_vertex_fn` must apply the write atomically, writing nothing
 /// and failing with `StoreError::Missing` if the vertex is gone or `StoreError::Conflict` if its
 /// revision moved on since the read. Only properties whose value changes get new index items.
 ///
@@ -200,7 +201,8 @@ where
     })
 }
 
-/// Deletes vertex `id` and its index items. Reads the vertex with `get_vertex_fn`, then
+/// Deletes vertex `id` and its index items. Reads the vertex with `get_vertex_fn`, strongly
+/// consistent as in [`update_vertex`], then
 /// `delete_vertex_fn` must apply the delete atomically, writing nothing and failing with
 /// `StoreError::Missing` if the vertex is gone, `StoreError::Conflict` if its revision moved on,
 /// else `StoreError::HasEdges` if it counts edge items. Edges are not removed with it: more than
@@ -335,7 +337,8 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
 /// is written in any case.
 ///
 /// An edge of a tree that `trees` declares attaches its child end under its parent end there,
-/// in the same transaction: first both vertices are read with `get_vertices_fn` (only then).
+/// in the same transaction: first both vertices are read with `get_vertices_fn` (only then),
+/// strongly consistent: a stale read refuses what it does not see yet.
 /// The child must have no parent ([`GraphError::TreeParentExists`]) and no children
 /// ([`GraphError::TreeHasChildren`]) in that tree, and differ from the parent
 /// ([`GraphError::TreeLoop`], refused before any storage call). The write holds only if what
@@ -389,7 +392,8 @@ where
 ///
 /// An edge of a tree that `trees` declares, through which its child end hangs under its parent
 /// end there, detaches the child in the same transaction: first the child is read with
-/// `get_vertices_fn` (only then). Only a leaf is detached ([`GraphError::TreeHasChildren`]);
+/// `get_vertices_fn` (only then), strongly consistent: a stale read that does not show the
+/// child attached yet removes the edge and leaves the child in the tree. Only a leaf is detached ([`GraphError::TreeHasChildren`]);
 /// its ancestors and closure items go and the parent counts one child less. The write holds
 /// only if what was read still holds, else [`GraphError::Conflict`]: read again and retry.
 pub async fn remove_edge<G, GF, F, Fut>(

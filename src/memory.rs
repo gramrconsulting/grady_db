@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record, VertexDelete,
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Read, Record, VertexDelete,
     VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
 /// Items by key, shared by every clone. Applies each write whole under one lock with the
-/// conditions the DynamoDB adapter checks, and refuses batch reads DynamoDB refuses.
+/// conditions the DynamoDB adapter checks, and refuses batch reads DynamoDB refuses. Every read
+/// sees every earlier write, so `Read::Eventual` reads as `Read::Strong`.
 // shortcut: one lock for all items and no paging, so it scales to test graphs only; use the
 // emulator for anything bigger.
 #[derive(Debug, Clone, Default)]
@@ -76,7 +77,7 @@ impl Memory {
         Ok(under(&items, &prefix).filter_map(edge).collect())
     }
 
-    fn get_vertices(&self, keys: Vec<Key>) -> Result<Vec<(Key, Record)>, StoreError> {
+    fn get_vertices(&self, (keys, _): (Vec<Key>, Read)) -> Result<Vec<(Key, Record)>, StoreError> {
         batch(&keys)?;
         let items = self.items();
         let vertex = |key: Key| match items.get(&key) {
@@ -114,7 +115,7 @@ impl Memory {
             .collect())
     }
 
-    fn get_vertex(&self, key: Key) -> Result<Option<Record>, StoreError> {
+    fn get_vertex(&self, (key, _): (Key, Read)) -> Result<Option<Record>, StoreError> {
         Ok(match self.items().get(&key) {
             Some(Item::Vertex(record)) => Some(record.clone()),
             _ => None,
@@ -312,7 +313,7 @@ mod tests {
         let mut found = ids(
             &traversal,
             |k| (s.query_edges)(k),
-            |keys| (s.get_vertices)(keys),
+            |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
             |r| (s.query_range)(r),
@@ -372,7 +373,7 @@ mod tests {
             target: v(target),
         };
         for (source, target) in [("root", "mid"), ("mid", "leaf")] {
-            let (get, put) = (|k| (s.get_vertices)(k), |w| (s.put_edge)(w));
+            let (get, put) = (|k| (s.get_vertices)((k, Read::Strong)), |w| (s.put_edge)(w));
             add_edge(&edge(source, target), &Properties::new(), &trees, get, put)
                 .await
                 .unwrap();
@@ -380,10 +381,16 @@ mod tests {
 
         let below = Traversal::v([v("root")]).descendants(tree, None);
         assert_eq!(found(&s, below).await, [v("leaf"), v("mid")]);
-        let (get, delete) = (|k| (s.get_vertex)(k), |w| (s.delete_vertex)(w));
+        let (get, delete) = (
+            |k| (s.get_vertex)((k, Read::Strong)),
+            |w| (s.delete_vertex)(w),
+        );
         let busy = delete_vertex(&v("mid"), &Indexes::new(), get, delete).await;
         assert_eq!(busy, Err(GraphError::VertexHasEdges(v("mid"))));
-        let (get, delete) = (|k| (s.get_vertices)(k), |w| (s.delete_edge)(w));
+        let (get, delete) = (
+            |k| (s.get_vertices)((k, Read::Strong)),
+            |w| (s.delete_edge)(w),
+        );
         let parent = remove_edge(&edge("root", "mid"), &trees, get, delete).await;
         assert_eq!(
             parent,
@@ -395,7 +402,10 @@ mod tests {
         remove_edge(&edge("mid", "leaf"), &trees, get, delete)
             .await
             .unwrap();
-        let (get, delete) = (|k| (s.get_vertex)(k), |w| (s.delete_vertex)(w));
+        let (get, delete) = (
+            |k| (s.get_vertex)((k, Read::Strong)),
+            |w| (s.delete_vertex)(w),
+        );
         delete_vertex(&v("leaf"), &Indexes::new(), get, delete)
             .await
             .unwrap();
@@ -413,11 +423,15 @@ mod tests {
             vec![key(1), key(1)],
         ];
         for keys in refused {
-            assert!((s.get_vertices)(keys.clone()).await.is_err());
+            assert!(
+                (s.get_vertices)((keys.clone(), Read::Eventual))
+                    .await
+                    .is_err()
+            );
             assert!((s.get_edges)(keys).await.is_err());
         }
         assert_eq!(
-            (s.get_vertices)((0..100).map(key).collect()).await,
+            (s.get_vertices)(((0..100).map(key).collect(), Read::Eventual)).await,
             Ok(Vec::new())
         );
     }

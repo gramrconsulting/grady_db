@@ -21,7 +21,7 @@ use graph_ddb::dynamodb::{
 };
 use graph_ddb::graph::{Graph, Query, gte};
 use graph_ddb::keys::{
-    EdgeItem, EdgeWrite, Key, Place, VertexDelete, VertexUpdate, closure_prefix, edge_key,
+    EdgeItem, EdgeWrite, Key, Place, Read, VertexDelete, VertexUpdate, closure_prefix, edge_key,
     range_key, vertex_key,
 };
 use graph_ddb::logic::{
@@ -146,7 +146,7 @@ async fn add_with(
     properties: &Properties,
 ) -> Result<(), GraphError> {
     unthrottled(async || {
-        let read = |keys| get_vertices(client, table, keys);
+        let read = |keys| get_vertices(client, table, keys, Read::Strong);
         let write = |w| put_edge(client, table, w);
         add_edge(e, properties, &Trees::new(), read, write).await
     })
@@ -193,7 +193,7 @@ fn props(properties: &[(&str, Value)]) -> Properties {
 /// The ids a traversal ends on, sorted: result order is unspecified.
 async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<VertexId> {
     let edges = |k| query_edges(client, table, k);
-    let get = |keys| get_vertices(client, table, keys);
+    let get = |keys| get_vertices(client, table, keys, Read::Strong);
     let query = |k| query_prefix(client, table, k);
     let range = |r| query_range(client, table, r);
     let edge_items = |keys| get_edges(client, table, keys);
@@ -244,7 +244,7 @@ async fn people(test: &str) -> (Client, String) {
 }
 
 async fn read_v(client: &Client, table: &str, id: &str) -> Option<Vertex> {
-    get_vertex(&v(id), |k| db_get_vertex(client, table, k))
+    get_vertex(&v(id), |k| db_get_vertex(client, table, k, Read::Strong))
         .await
         .unwrap()
 }
@@ -364,7 +364,7 @@ async fn an_edge_update_sets_overwrites_and_removes_on_both_ends() {
     let records = async || {
         let mut found = Vec::new();
         for id in ["alice", "bob"] {
-            let record = db_get_vertex(&client, &table, vertex_key(&v(id))).await;
+            let record = db_get_vertex(&client, &table, vertex_key(&v(id)), Read::Strong).await;
             let record = record.unwrap().unwrap();
             found.push((record.degree, record.revision));
         }
@@ -520,7 +520,7 @@ async fn a_vertex_counts_its_edge_items() {
         .unwrap();
 
     let degree = async |id| {
-        let record = db_get_vertex(&client, &table, vertex_key(&v(id))).await;
+        let record = db_get_vertex(&client, &table, vertex_key(&v(id)), Read::Strong).await;
         record.unwrap().unwrap().degree
     };
     assert_eq!([degree("alice").await, degree("bob").await], [3, 1]);
@@ -538,7 +538,7 @@ async fn a_removed_edge_is_gone_from_both_ends() {
     let (client, table) = people("remove-edge").await;
     let knows = edge("alice", "knows", "bob");
     let selfie = edge("alice", "knows", "alice");
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let remove = async |e: &Edge| {
         remove_edge(e, &Trees::new(), get, |w| delete_edge(&client, &table, w)).await
     };
@@ -558,7 +558,7 @@ async fn a_removed_edge_is_gone_from_both_ends() {
         vec![]
     );
     let degree = async |id| {
-        let record = db_get_vertex(&client, &table, vertex_key(&v(id))).await;
+        let record = db_get_vertex(&client, &table, vertex_key(&v(id)), Read::Strong).await;
         record.unwrap().unwrap().degree
     };
     assert_eq!([degree("alice").await, degree("bob").await], [0, 0]);
@@ -578,7 +578,7 @@ async fn update(
         .map(|(k, value)| (key(k), value.clone()))
         .collect();
     unthrottled(async || {
-        let get = |k| db_get_vertex(client, table, k);
+        let get = |k| db_get_vertex(client, table, k, Read::Strong);
         let write = |w| db_update_vertex(client, table, w);
         update_vertex(&v(id), &changes, indexes, get, write).await
     })
@@ -646,7 +646,7 @@ async fn an_update_moves_index_entries() {
         &[("age", Value::Int(50)), ("name", s("Alice"))],
     );
     assert_eq!(read_v(&client, &table, "alice").await, Some(expected));
-    let record = db_get_vertex(&client, &table, vertex_key(&v("alice"))).await;
+    let record = db_get_vertex(&client, &table, vertex_key(&v("alice")), Read::Strong).await;
     let record = record.unwrap().unwrap();
     assert_eq!((record.degree, record.revision), (1, 1));
 }
@@ -727,7 +727,7 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
     let knows = edge("alice", "knows", "bob");
     add(&client, &table, &knows).await.unwrap();
     let delete = async || {
-        let get = |k| db_get_vertex(&client, &table, k);
+        let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
         delete_vertex(&v("alice"), &indexes, get, |w| {
             db_delete_vertex(&client, &table, w)
         })
@@ -746,7 +746,7 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
         Err(StoreError::Conflict)
     );
 
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     remove_edge(&knows, &Trees::new(), get, |w| {
         delete_edge(&client, &table, w)
     })
@@ -852,7 +852,7 @@ async fn a_traversal_runs_against_dynamodb() {
     }
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let edge_items = |keys| get_edges(&client, &table, keys);
@@ -911,7 +911,7 @@ async fn an_edge_traversal_runs_against_dynamodb() {
         .unwrap();
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let edge_items = |keys| get_edges(&client, &table, keys);
@@ -998,7 +998,7 @@ async fn a_traversal_starts_from_the_value_index() {
 
     let friends = aged(42).out(Label::parse("knows").unwrap());
     let edges = |k| query_edges(&client, &table, k);
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let edge_items = |keys| get_edges(&client, &table, keys);
@@ -1088,7 +1088,7 @@ async fn label_prefixes_and_bounded_walks_run_against_dynamodb() {
     );
 
     let edges = |k| query_edges(&client, &table, k);
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let edge_items = |keys| get_edges(&client, &table, keys);
@@ -1141,7 +1141,7 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
     }
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let edge_items = |keys| get_edges(&client, &table, keys);
@@ -1328,7 +1328,9 @@ async fn a_batch_read_over_16_mb_returns_every_vertex() {
     }
 
     let keys = ids.iter().map(|id| vertex_key(&v(id))).collect();
-    let mut found = get_vertices(&client, &table, keys).await.unwrap();
+    let mut found = get_vertices(&client, &table, keys, Read::Strong)
+        .await
+        .unwrap();
     found.sort_by(|(a, _), (b, _)| a.cmp(b));
     let expected: Vec<Key> = ids.iter().map(|id| vertex_key(&v(id))).collect();
     assert_eq!(
@@ -1408,7 +1410,7 @@ async fn edge_hops_by_key_run_against_dynamodb() {
         queries.set(queries.get() + 1);
         query_edges(&client, &table, k)
     };
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let edge_items = |keys| {
         batches.set(batches.get() + 1);
         get_edges(&client, &table, keys)
@@ -1452,7 +1454,7 @@ async fn vertices_beyond_one_batch_are_all_read() {
 
     let all = Traversal::v(people.iter().map(|p| p.id.clone()));
     let edges = |k| query_edges(&client, &table, k);
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let edge_items = |keys| get_edges(&client, &table, keys);
@@ -1517,7 +1519,7 @@ async fn filters_unions_and_counts_run_against_dynamodb() {
     );
 
     let edges = |k| query_edges(&client, &table, k);
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let edge_items = |keys| get_edges(&client, &table, keys);
@@ -1584,7 +1586,7 @@ fn org_tree() -> Trees {
 
 async fn attach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
     unthrottled(async || {
-        let read = |keys| get_vertices(client, table, keys);
+        let read = |keys| get_vertices(client, table, keys, Read::Strong);
         let write = |w| put_edge(client, table, w);
         add_edge(e, &Properties::new(), &org_tree(), read, write).await
     })
@@ -1611,7 +1613,7 @@ async fn plant(test: &str) -> (Client, String) {
 
 /// The place in org stored on `id`'s vertex item: its ancestors and its child count.
 async fn place(client: &Client, table: &str, id: &str) -> Place {
-    let record = db_get_vertex(client, table, vertex_key(&v(id)))
+    let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong)
         .await
         .unwrap();
     record
@@ -1703,7 +1705,7 @@ async fn an_attach_is_refused_for_a_child_with_children_or_a_stale_read() {
         Err(GraphError::TreeHasChildren(org(), v("north")))
     );
 
-    let get = |keys| get_vertices(&client, &table, keys);
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let write = |w| async {
         attach(&client, &table, &edge("hall", "has_sensor", "m1"))
             .await
@@ -1745,7 +1747,7 @@ async fn an_attach_of_100_operations_is_written() {
 
 async fn detach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
     unthrottled(async || {
-        let read = |keys| get_vertices(client, table, keys);
+        let read = |keys| get_vertices(client, table, keys, Read::Strong);
         let write = |w| delete_edge(client, table, w);
         remove_edge(e, &org_tree(), read, write).await
     })
@@ -1795,7 +1797,7 @@ async fn detaching_a_leaf_removes_its_tree_state() {
     );
     detach(&client, &table, &elsewhere).await.unwrap();
     let delete = |k| db_delete_vertex(&client, &table, k);
-    let get = |k| db_get_vertex(&client, &table, k);
+    let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
     delete_vertex(&v("m1"), &Indexes::new(), get, delete)
         .await
         .unwrap();
@@ -1989,7 +1991,7 @@ async fn ids_with_key_characters_survive_every_operation() {
     detach(&client, &table, &edge("a#b", "has_sensor", odd))
         .await
         .unwrap();
-    let get = |k| db_get_vertex(&client, &table, k);
+    let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
     delete_vertex(&v(odd), &indexes, get, |w| {
         db_delete_vertex(&client, &table, w)
     })

@@ -13,8 +13,8 @@ use crate::domain::{
     Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate,
-    VertexWrite,
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Read, Record, VertexDelete,
+    VertexUpdate, VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
 use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
@@ -34,9 +34,11 @@ pub struct Storage {
     /// The edge items under a prefix, with their properties (`dynamodb::query_edges`).
     #[builder(setter(transform = |f: impl Fn(Key) -> Stored<Vec<EdgeItem>> + Send + Sync + 'static| Box::new(f) as Port<Key, Vec<EdgeItem>>))]
     pub query_edges: Port<Key, Vec<EdgeItem>>,
-    /// The vertex items at up to 100 distinct keys that exist (`dynamodb::get_vertices`).
-    #[builder(setter(transform = |f: impl Fn(Vec<Key>) -> Stored<Vec<(Key, Record)>> + Send + Sync + 'static| Box::new(f) as Port<Vec<Key>, Vec<(Key, Record)>>))]
-    pub get_vertices: Port<Vec<Key>, Vec<(Key, Record)>>,
+    /// The vertex items at up to 100 distinct keys that exist, read as fresh as asked: strongly
+    /// before a write, eventually in a query (`dynamodb::get_vertices`).
+    #[builder(setter(transform = |f: impl Fn((Vec<Key>, Read)) -> Stored<Vec<(Key, Record)>> + Send + Sync + 'static| Box::new(f) as Port<(Vec<Key>, Read), Vec<(Key, Record)>>))]
+    #[allow(clippy::type_complexity)]
+    pub get_vertices: Port<(Vec<Key>, Read), Vec<(Key, Record)>>,
     /// The edge items at up to 100 distinct keys that exist (`dynamodb::get_edges`).
     #[builder(setter(transform = |f: impl Fn(Vec<Key>) -> Stored<Vec<EdgeItem>> + Send + Sync + 'static| Box::new(f) as Port<Vec<Key>, Vec<EdgeItem>>))]
     pub get_edges: Port<Vec<Key>, Vec<EdgeItem>>,
@@ -46,9 +48,9 @@ pub struct Storage {
     /// The keys in a range: range-index starts (`dynamodb::query_range`).
     #[builder(setter(transform = |f: impl Fn(KeyRange) -> Stored<Vec<Key>> + Send + Sync + 'static| Box::new(f) as Port<KeyRange, Vec<Key>>))]
     pub query_range: Port<KeyRange, Vec<Key>>,
-    /// The vertex item at a key (`dynamodb::get_vertex`).
-    #[builder(setter(transform = |f: impl Fn(Key) -> Stored<Option<Record>> + Send + Sync + 'static| Box::new(f) as Port<Key, Option<Record>>))]
-    pub get_vertex: Port<Key, Option<Record>>,
+    /// The vertex item at a key, read as fresh as asked, as `get_vertices` (`dynamodb::get_vertex`).
+    #[builder(setter(transform = |f: impl Fn((Key, Read)) -> Stored<Option<Record>> + Send + Sync + 'static| Box::new(f) as Port<(Key, Read), Option<Record>>))]
+    pub get_vertex: Port<(Key, Read), Option<Record>>,
     /// Writes a new vertex and its index items (`dynamodb::put_vertex`).
     #[builder(setter(transform = |f: impl Fn(VertexWrite) -> Stored<()> + Send + Sync + 'static| Box::new(f) as Port<VertexWrite, ()>))]
     pub put_vertex: Port<VertexWrite, ()>,
@@ -273,7 +275,7 @@ impl Graph {
     /// The vertex with this id, if there is one, as [`logic::get_vertex`].
     pub async fn get_vertex(&self, id: impl Arg<VertexId>) -> Result<Option<Vertex>, GraphError> {
         let id = id.arg().map_err(GraphError::Invalid)?;
-        logic::get_vertex(&id, |k| (self.storage.get_vertex)(k)).await
+        logic::get_vertex(&id, |k| (self.storage.get_vertex)((k, Read::Eventual))).await
     }
 
     /// Sets (`Some`) or removes (`None`) vertex properties, as [`logic::update_vertex`] with
@@ -285,7 +287,7 @@ impl Graph {
     ) -> Result<(), GraphError> {
         let (id, changes) = (|| Ok((id.arg()?, keyed(changes)?)))().map_err(GraphError::Invalid)?;
         let (get, update) = (
-            |k| (self.storage.get_vertex)(k),
+            |k| (self.storage.get_vertex)((k, Read::Strong)),
             |w| (self.storage.update_vertex)(w),
         );
         logic::update_vertex(&id, &changes, &self.indexes, get, update).await
@@ -295,7 +297,7 @@ impl Graph {
     pub async fn delete_vertex(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
         let id = id.arg().map_err(GraphError::Invalid)?;
         let (get, delete) = (
-            |k| (self.storage.get_vertex)(k),
+            |k| (self.storage.get_vertex)((k, Read::Strong)),
             |w| (self.storage.delete_vertex)(w),
         );
         logic::delete_vertex(&id, &self.indexes, get, delete).await
@@ -313,7 +315,7 @@ impl Graph {
             (|| Ok((edge(source, label, target)?, keyed(properties)?)))()
                 .map_err(GraphError::Invalid)?;
         let (get, put) = (
-            |k| (self.storage.get_vertices)(k),
+            |k| (self.storage.get_vertices)((k, Read::Strong)),
             |w| (self.storage.put_edge)(w),
         );
         logic::add_edge(&edge, &properties, &self.trees, get, put).await
@@ -342,7 +344,7 @@ impl Graph {
     ) -> Result<(), GraphError> {
         let edge = edge(source, label, target).map_err(GraphError::Invalid)?;
         let (get, delete) = (
-            |k| (self.storage.get_vertices)(k),
+            |k| (self.storage.get_vertices)((k, Read::Strong)),
             |w| (self.storage.delete_edge)(w),
         );
         logic::remove_edge(&edge, &self.trees, get, delete).await
@@ -941,7 +943,7 @@ macro_rules! run {
             &traversal,
             $($key,)?
             |k| (s.query_edges)(k),
-            |keys| (s.get_vertices)(keys),
+            |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
             |r| (s.query_range)(r),
@@ -1102,7 +1104,7 @@ mod tests {
         let mut found = traversal::ids(
             traversal,
             |k| (s.query_edges)(k),
-            |keys| (s.get_vertices)(keys),
+            |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
             |r| (s.query_range)(r),
@@ -1175,6 +1177,86 @@ mod tests {
         assert!(matches!(gone, Err(GraphError::EdgeMissing(_))));
     }
 
+    /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a
+    /// replica that has not caught up yet.
+    fn lagging(live: &Memory, behind: &Memory) -> Storage {
+        let (s, old) = (live.storage(), behind.storage());
+        let (vertex, old_vertex) = (s.get_vertex, old.get_vertex);
+        let (vertices, old_vertices) = (s.get_vertices, old.get_vertices);
+        Storage {
+            get_vertex: Box::new(move |(k, read)| match read {
+                Read::Strong => vertex((k, read)),
+                Read::Eventual => old_vertex((k, read)),
+            }),
+            get_vertices: Box::new(move |(keys, read)| match read {
+                Read::Strong => vertices((keys, read)),
+                Read::Eventual => old_vertices((keys, read)),
+            }),
+            ..s
+        }
+    }
+
+    /// A handle over `storage` with the tree "org" over "has" edges.
+    fn org_over(storage: Storage) -> Graph {
+        let tree = Tree {
+            edges: Labels::from(Label::parse("has").unwrap()),
+            parent: Parent::Source,
+        };
+        let org = TreeName::parse("org").unwrap();
+        Graph::builder()
+            .storage(storage)
+            .trees(Trees::from([(org, tree)]))
+            .build()
+    }
+
+    /// Given hub has s1 in the tree "org", written a moment ago so that eventually consistent
+    /// reads still show hub and s1 unjoined, when the edge is removed through the handle, then
+    /// s1 is detached: it has no ancestors and hub no descendants.
+    #[tokio::test]
+    async fn a_tree_edge_written_a_moment_ago_is_detached() {
+        let (live, behind) = (Memory::new(), Memory::new());
+        let none: [(&str, Value); 0] = [];
+        for id in ["hub", "s1"] {
+            let old = org_over(behind.storage());
+            old.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+        let g = org_over(lagging(&live, &behind));
+        for id in ["hub", "s1"] {
+            g.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+        g.add_edge("hub", "has", "s1", none.clone()).await.unwrap();
+
+        g.remove_edge("hub", "has", "s1").await.unwrap();
+        let now = org_over(live.storage());
+        assert_eq!(now.v(["s1"]).ancestors("org").ids().await, Ok(vec![]));
+        let below = now.v(["hub"]).descendants("org", None).ids().await;
+        assert_eq!(below, Ok(vec![]));
+    }
+
+    /// Given a and b written a moment ago so that eventually consistent reads do not show them
+    /// yet, when a has b is added in the tree "org", a updated, the edge removed and b deleted
+    /// through the handle, then none is refused as missing: each reads strongly first.
+    #[tokio::test]
+    async fn writes_read_what_was_written_a_moment_ago() {
+        let live = Memory::new();
+        let g = org_over(lagging(&live, &Memory::new()));
+        let none: [(&str, Value); 0] = [];
+        for id in ["a", "b"] {
+            g.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+
+        g.add_edge("a", "has", "b", none.clone()).await.unwrap();
+        g.update_vertex("a", [("name", Some("A".into()))])
+            .await
+            .unwrap();
+        g.remove_edge("a", "has", "b").await.unwrap();
+        g.delete_vertex("b").await.unwrap();
+        let now = org_over(live.storage());
+        let a = now.get_vertex("a").await.unwrap().unwrap();
+        assert_eq!(a.properties, Properties::from([(key("name"), "A".into())]));
+        assert_eq!(now.get_vertex("b").await, Ok(None));
+    }
+
     /// Given a handle over counted storage, when writes get an empty id, a label or property
     /// key with '#', then each is refused naming the argument, and storage is never called.
     #[tokio::test]
@@ -1225,7 +1307,7 @@ mod tests {
                     &traversal,
                     $($key,)?
                     |k| (s.query_edges)(k),
-                    |keys| (s.get_vertices)(keys),
+                    |keys| (s.get_vertices)((keys, Read::Eventual)),
                     |keys| (s.get_edges)(keys),
                     |k| (s.query_prefix)(k),
                     |r| (s.query_range)(r),
