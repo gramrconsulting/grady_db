@@ -173,6 +173,8 @@ enum Ends {
     Last,
     /// The traversers after each round.
     Emit,
+    /// The start traversers and those after each round.
+    EmitFirst,
     /// After each round, the traversers whose vertex passes every filter; the others go on.
     Until(Vec<Step>),
 }
@@ -212,6 +214,12 @@ impl Repeat {
     /// Up to `rounds` applications; the result is the traversers after each, as a bag.
     pub fn emit(rounds: usize) -> Self {
         Self::ending(Ends::Emit, rounds)
+    }
+
+    /// Gremlin's `emit().repeat(body).times(rounds)`: like [`emit`](Self::emit), with the start
+    /// traversers in the result too.
+    pub fn emit_first(rounds: usize) -> Self {
+        Self::ending(Ends::EmitFirst, rounds)
     }
 
     /// Gremlin's `repeat(body).until(condition)`, bounded: after each round, the traversers whose
@@ -899,8 +907,11 @@ where
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
+    let mut found = match repeat.ends {
+        Ends::EmitFirst => start.clone(),
+        _ => Vec::new(),
+    };
     let mut current = start;
-    let mut found = Vec::new();
     for _ in 0..repeat.rounds {
         if current.is_empty() {
             break;
@@ -912,7 +923,7 @@ where
         current = frontier.vertices();
         match &repeat.ends {
             Ends::Last => {}
-            Ends::Emit => found.extend(current.iter().cloned()),
+            Ends::Emit | Ends::EmitFirst => found.extend(current.iter().cloned()),
             Ends::Until(condition) => {
                 load(cache, current.iter().map(|(id, _)| id), get_vertices_fn).await?;
                 let done = |(id, _): &(VertexId, Path)| {
@@ -927,7 +938,7 @@ where
     }
     Ok(match repeat.ends {
         Ends::Last => current,
-        Ends::Emit | Ends::Until(_) => found,
+        Ends::Emit | Ends::EmitFirst | Ends::Until(_) => found,
     })
 }
 
@@ -2045,6 +2056,36 @@ mod tests {
     ///
     /// x29, x30 and x31 have ages 29, 30, 31 and names "a", "a#", "a#b"; y has the text "30"
     /// as age and the name "ab"; z has no properties.
+    /// Given alice knows bob and carol, who both know dave, when out(knows) is repeated with emit
+    /// first, then alice comes back with every round's traversers and paths, at the calls of the
+    /// plain emit; with no round, alice alone and no call beyond her start read.
+    #[tokio::test]
+    async fn emit_first_adds_the_start_to_every_round() {
+        let hops = |n| start(&["alice"]).repeat_with(|b| b.out(knows()), Repeat::emit_first(n));
+        let store = Store::new();
+        assert_eq!(
+            store.ids(hops(2)).await,
+            vec!["alice", "bob", "carol", "dave", "dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+        assert_eq!(
+            store.paths(hops(2)).await,
+            vec![
+                "alice",
+                "alice > bob",
+                "alice > bob > dave",
+                "alice > carol",
+                "alice > carol > dave"
+            ]
+        );
+
+        let store = Store::new();
+        assert_eq!(store.ids(hops(0)).await, vec!["alice"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 0));
+        let looped = start(&["eve"]).repeat_with(|b| b.out(knows()), Repeat::emit_first(2));
+        assert_eq!(store.ids(looped).await, vec!["eve", "eve", "eve"]);
+    }
+
     fn robot() -> impl FnOnce(Until) -> Until {
         |c| c.has_label(label("robot"))
     }
