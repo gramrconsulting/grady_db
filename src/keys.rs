@@ -2,6 +2,7 @@
 //!
 //! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label` and `props`
 //! - Index:    pk = `P#<property key>#<S|I|B>#<value>`, sk = `V#<id>`, for declared property keys
+//! - Range:    pk = `R#<property key>#<S|I>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`
 
@@ -76,6 +77,42 @@ pub fn index_prefix(key: &PropertyKey, value: &Value) -> Key {
 pub fn vertex_from_index_key(key: &Key) -> Option<VertexId> {
     key.pk.strip_prefix("P#")?;
     VertexId::parse(key.sk.strip_prefix("V#")?).ok()
+}
+
+/// Ends the value in a range sort key. It sorts below every other character, so a value sorts
+/// before its extensions; indexed text may not contain it.
+pub const END: char = '\0';
+
+// shortcut: all vertices with one key and value type share a partition; bucket when it gets hot.
+fn range_partition(key: &PropertyKey, tag: char) -> String {
+    format!("R{SEP}{}{SEP}{tag}", key.as_str())
+}
+
+/// Type tag and order-preserving text of `value`: byte-wise order of the text is value order.
+/// `None` for a bool, which has no range index.
+fn ordered(value: &Value) -> Option<(char, String)> {
+    match value {
+        // Flipping the sign bit maps i64 order onto u64 order; fixed-width hex keeps it.
+        Value::Int(i) => Some(('I', format!("{:016x}", (*i as u64) ^ (1 << 63)))),
+        Value::Str(s) => Some(('S', s.clone())),
+        Value::Bool(_) => None,
+    }
+}
+
+/// The item that makes `vertex` findable by a range over `key`; `None` for a bool value.
+/// A text value must not contain [`END`].
+pub fn range_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Option<Key> {
+    let (tag, text) = ordered(value)?;
+    Some(Key {
+        pk: range_partition(key, tag),
+        sk: format!("{text}{END}{}", vertex.as_str()),
+    })
+}
+
+/// The vertex a range item points at; `None` if the key is not a range key.
+pub fn vertex_from_range_key(key: &Key) -> Option<VertexId> {
+    key.pk.strip_prefix("R#")?;
+    VertexId::parse(key.sk.split_once(END)?.1).ok()
 }
 
 fn tag(direction: Direction) -> char {
@@ -252,6 +289,82 @@ mod tests {
             None
         );
         assert_eq!(vertex_from_index_key(&key("P#age#I#42", "V#")), None);
+    }
+
+    /// Range items sorted by sort key, decoded back to their vertex ids.
+    fn ids_in_sort_key_order(items: &[(Value, &str)]) -> Vec<String> {
+        let mut keys: Vec<Key> = items
+            .iter()
+            .map(|(value, id)| range_key(&age(), value, &VertexId::parse(id).unwrap()).unwrap())
+            .collect();
+        keys.sort_by(|a, b| a.sk.cmp(&b.sk));
+        keys.iter()
+            .map(|k| vertex_from_range_key(k).unwrap().as_str().to_owned())
+            .collect()
+    }
+
+    /// Given integers in scrambled order, each on a vertex named after its rank,
+    /// when their range items are sorted by sort key, then the vertices come in value order.
+    #[test]
+    fn integer_range_keys_sort_numerically() {
+        let items = [
+            (Value::Int(256), "r7"),
+            (Value::Int(i64::MIN), "r0"),
+            (Value::Int(0), "r4"),
+            (Value::Int(i64::MAX), "r8"),
+            (Value::Int(-1), "r3"),
+            (Value::Int(255), "r6"),
+            (Value::Int(-256), "r2"),
+            (Value::Int(1), "r5"),
+            (Value::Int(i64::MIN + 1), "r1"),
+        ];
+        assert_eq!(
+            ids_in_sort_key_order(&items),
+            ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"]
+        );
+    }
+
+    /// Given strings that are prefixes of one another or contain `#`, on vertices whose ids
+    /// share prefixes and run against value order, when sorted by sort key,
+    /// then they come in byte-wise value order: "" < "a" < "a\u{1}" < "a#" < "a#b" < "ab" < "b" < "é".
+    #[test]
+    fn string_range_keys_sort_byte_wise() {
+        let s = |x: &str| Value::Str(x.into());
+        let items = [
+            (s("ab"), "v2"),
+            (s("a#"), "v4"),
+            (s("é"), "v"),
+            (s("a"), "v6"),
+            (s("a#b"), "v3"),
+            (s("b"), "v1"),
+            (s(""), "v7"),
+            (s("a\u{1}"), "v5"),
+        ];
+        assert_eq!(
+            ids_in_sort_key_order(&items),
+            ["v7", "v6", "v5", "v4", "v3", "v2", "v1", "v"]
+        );
+    }
+
+    #[test]
+    fn a_range_item_is_keyed_by_property_and_type_then_value_and_vertex() {
+        let alice = VertexId::parse("alice").unwrap();
+        assert_eq!(
+            range_key(&age(), &Value::Int(-1), &alice),
+            Some(key("R#age#I", "7fffffffffffffff\0alice"))
+        );
+        assert_eq!(
+            range_key(&age(), &Value::Str("a#".into()), &alice),
+            Some(key("R#age#S", "a#\0alice"))
+        );
+        assert_eq!(range_key(&age(), &Value::Bool(true), &alice), None);
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_range_key_points_at_no_vertex() {
+        assert_eq!(vertex_from_range_key(&key("P#age#I#42", "V#bob")), None);
+        assert_eq!(vertex_from_range_key(&key("R#age#S", "bob")), None);
+        assert_eq!(vertex_from_range_key(&key("R#age#S", "x\0")), None);
     }
 
     #[test]
