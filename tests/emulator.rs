@@ -16,7 +16,7 @@ use graph_ddb::domain::{
 use graph_ddb::dynamodb::{
     get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix, query_range,
 };
-use graph_ddb::keys::{EdgeWrite, Key, edge_key, range_key};
+use graph_ddb::keys::{EdgeWrite, Key, edge_key, range_key, vertex_key};
 use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
 use graph_ddb::traversal::{Traversal, ids, vertices};
 
@@ -261,7 +261,7 @@ async fn a_refused_pair_writes_neither_item() {
     };
     let write = |put| EdgeWrite {
         put,
-        must_exist: vec![],
+        degree: vec![],
     };
     put_edge(&client, &table, write([other, in_key]))
         .await
@@ -326,6 +326,30 @@ async fn a_vertex_may_have_an_edge_to_itself() {
     assert_eq!(
         read(&client, &table, Direction::In, "alice", None).await,
         vec![e]
+    );
+}
+
+/// Given alice knows bob and alice knows alice in DynamoDB, then alice counts 1 + 2 edge items
+/// and bob 1; the counter is not among her properties.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_counts_its_edge_items() {
+    let (client, table) = people("degree").await;
+    add(&client, &table, &edge("alice", "knows", "bob"))
+        .await
+        .unwrap();
+    add(&client, &table, &edge("alice", "knows", "alice"))
+        .await
+        .unwrap();
+
+    let degree = async |id| {
+        let record = db_get_vertex(&client, &table, vertex_key(&v(id))).await;
+        record.unwrap().unwrap().degree
+    };
+    assert_eq!([degree("alice").await, degree("bob").await], [3, 1]);
+    assert_eq!(
+        read_v(&client, &table, "alice").await,
+        Some(vertex("alice", "person", &[]))
     );
 }
 

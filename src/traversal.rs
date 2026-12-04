@@ -526,6 +526,7 @@ mod tests {
                         .map(|a| ("age".to_owned(), Value::Int(a)))
                         .into_iter()
                         .collect(),
+                    degree: 0,
                 };
                 items.insert(vertex_key(&v(id)), Some(record));
             }

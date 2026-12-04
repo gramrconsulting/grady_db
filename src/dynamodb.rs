@@ -6,7 +6,7 @@ use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem};
+use aws_sdk_dynamodb::types::{AttributeValue, CancellationReason, Put, TransactWriteItem, Update};
 
 use crate::domain::Value;
 use crate::keys::{EdgeWrite, Key, KeyRange, Record, VertexWrite};
@@ -16,55 +16,68 @@ fn other<E: std::error::Error>(e: E) -> StoreError {
     StoreError::Other(DisplayErrorContext(e).to_string())
 }
 
-/// Applies an edge write in one transaction. Nothing is written when it is refused:
-/// `Missing` if a `must_exist` key is absent, else `AlreadyExists` if a `put` key exists.
-pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<(), StoreError> {
-    let key_of = |key: &Key| {
-        [
-            ("pk".to_owned(), AttributeValue::S(key.pk.clone())),
-            ("sk".to_owned(), AttributeValue::S(key.sk.clone())),
-        ]
+/// Why a transaction was cancelled.
+enum Refusal {
+    /// The first operation, in request order, whose condition failed.
+    Condition(usize),
+    Store(StoreError),
+}
+
+async fn transact(client: &Client, items: Vec<TransactWriteItem>) -> Result<(), Refusal> {
+    let request = client
+        .transact_write_items()
+        .set_transact_items(Some(items));
+    let e = match request.send().await {
+        Ok(_) => return Ok(()),
+        Err(e) => e.into_service_error(),
     };
-    let mut request = client.transact_write_items();
+    if let TransactWriteItemsError::TransactionCanceledException(cancelled) = &e {
+        // One reason per operation, in request order.
+        let reasons = cancelled.cancellation_reasons();
+        let failed = |r: &&CancellationReason| r.code() == Some("ConditionalCheckFailed");
+        if let Some(i) = reasons.iter().position(|r| failed(&r)) {
+            return Err(Refusal::Condition(i));
+        }
+    }
+    Err(Refusal::Store(other(e)))
+}
+
+/// Adds `n` to the degree of the vertex at `key`, which must exist.
+fn add_degree(table: &str, key: &Key, n: i64) -> Result<TransactWriteItem, StoreError> {
+    let update = Update::builder()
+        .table_name(table)
+        .set_key(Some(key_item(key.clone())))
+        .update_expression("ADD degree :n")
+        .condition_expression("attribute_exists(pk)")
+        .expression_attribute_values(":n", AttributeValue::N(n.to_string()))
+        .build()
+        .map_err(other)?;
+    Ok(TransactWriteItem::builder().update(update).build())
+}
+
+/// Applies an edge write in one transaction. Nothing is written when it is refused:
+/// `Missing` if a `degree` key is absent, else `AlreadyExists` if a `put` key exists.
+pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<(), StoreError> {
+    // The degree updates go first, so a missing vertex is the first failure reported.
+    let mut items = Vec::new();
+    for (key, n) in &write.degree {
+        items.push(add_degree(table, key, *n as i64)?);
+    }
     for key in &write.put {
         let put = Put::builder()
             .table_name(table)
-            .set_item(Some(key_of(key).into()))
+            .set_item(Some(key_item(key.clone())))
             .condition_expression("attribute_not_exists(pk)")
             .build()
             .map_err(other)?;
-        request = request.transact_items(TransactWriteItem::builder().put(put).build());
+        items.push(TransactWriteItem::builder().put(put).build());
     }
-    for key in &write.must_exist {
-        let check = ConditionCheck::builder()
-            .table_name(table)
-            .set_key(Some(key_of(key).into()))
-            .condition_expression("attribute_exists(pk)")
-            .build()
-            .map_err(other)?;
-        request =
-            request.transact_items(TransactWriteItem::builder().condition_check(check).build());
-    }
-    request.send().await.map(|_| ()).map_err(|e| {
-        let e = e.into_service_error();
-        let TransactWriteItemsError::TransactionCanceledException(cancelled) = &e else {
-            return other(e);
-        };
-        // One reason per operation, in request order: the puts, then the checks.
-        let failed: Vec<bool> = cancelled
-            .cancellation_reasons()
-            .iter()
-            .map(|r| r.code() == Some("ConditionalCheckFailed"))
-            .collect();
-        let puts = write.put.len();
-        let missing = (write.must_exist.iter().zip(failed.iter().skip(puts))).find(|(_, f)| **f);
-        if let Some((key, _)) = missing {
-            StoreError::Missing(key.clone())
-        } else if failed.iter().take(puts).any(|f| *f) {
-            StoreError::AlreadyExists
-        } else {
-            other(e)
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(i) if i < write.degree.len() => {
+            StoreError::Missing(write.degree[i].0.clone())
         }
+        Refusal::Condition(_) => StoreError::AlreadyExists,
+        Refusal::Store(e) => e,
     })
 }
 
@@ -173,6 +186,10 @@ pub async fn put_vertex(
     let mut item = key_item(write.key);
     item.insert("label".into(), AttributeValue::S(write.record.label));
     item.insert("props".into(), AttributeValue::M(props));
+    item.insert(
+        "degree".into(),
+        AttributeValue::N(write.record.degree.to_string()),
+    );
     let new = "attribute_not_exists(pk)";
 
     if write.index.is_empty() {
@@ -248,7 +265,12 @@ pub async fn get_vertex(
             .iter()
             .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
             .collect::<Option<_>>()?;
-        Some(Record { label, properties })
+        let degree = item.get("degree")?.as_n().ok()?.parse().ok()?;
+        Some(Record {
+            label,
+            properties,
+            degree,
+        })
     };
     record()
         .map(Some)

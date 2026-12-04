@@ -84,6 +84,7 @@ where
     }
     let record = Record {
         label: vertex.label.as_str().to_owned(),
+        degree: 0,
         properties: vertex
             .properties
             .iter()
@@ -125,8 +126,8 @@ where
     }))
 }
 
-/// Adds `edge` between two existing vertices. `put_edge_fn` must apply the write atomically:
-/// `StoreError::Missing` if a `must_exist` key is absent, else `StoreError::AlreadyExists`
+/// Adds `edge` between two existing vertices, counting it in their degrees. `put_edge_fn` must
+/// apply the write atomically: `StoreError::Missing` if a `degree` key is absent, else `StoreError::AlreadyExists`
 /// if a `put` key exists; nothing is written in either case.
 pub async fn add_edge<F, Fut>(edge: &Edge, put_edge_fn: F) -> Result<(), GraphError>
 where
@@ -135,18 +136,18 @@ where
 {
     let source = vertex_key(&edge.source);
     let target = vertex_key(&edge.target);
-    // A self-loop names one vertex; DynamoDB refuses two operations on one item in a transaction.
-    let must_exist = if source == target {
-        vec![source.clone()]
+    // A self-loop counts twice in one update; DynamoDB refuses two operations on one item.
+    let degree = if source == target {
+        vec![(source.clone(), 2)]
     } else {
-        vec![source.clone(), target]
+        vec![(source.clone(), 1), (target, 1)]
     };
     let write = EdgeWrite {
         put: [
             edge_key(Direction::Out, edge),
             edge_key(Direction::In, edge),
         ],
-        must_exist,
+        degree,
     };
     put_edge_fn(write).await.map_err(|e| match e {
         StoreError::AlreadyExists => GraphError::EdgeExists(edge.clone()),
@@ -205,11 +206,15 @@ mod tests {
 
         async fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
-            if let Some(missing) = write.must_exist.iter().find(|k| !items.contains_key(k)) {
+            let vertex = |k| matches!(items.get(k), Some(Some(_)));
+            if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
                 return Err(StoreError::Missing(missing.clone()));
             }
             if write.put.iter().any(|k| items.contains_key(k)) {
                 return Err(StoreError::AlreadyExists);
+            }
+            for (k, n) in write.degree {
+                items.get_mut(&k).unwrap().as_mut().unwrap().degree += n;
             }
             items.extend(write.put.map(|k| (k, None)));
             Ok(())
@@ -246,6 +251,11 @@ mod tests {
                 sk: sk.into(),
             };
             self.0.borrow().contains_key(&key)
+        }
+
+        fn degree(&self, id: &str) -> u64 {
+            let items = self.0.borrow();
+            items[&vertex_key(&v(id))].as_ref().unwrap().degree
         }
 
         async fn vertex(&self, id: &str) -> Option<Vertex> {
@@ -454,6 +464,7 @@ mod tests {
             let record = Record {
                 label: label.into(),
                 properties: [(key.to_owned(), Value::Int(1))].into(),
+                degree: 0,
             };
             let got = get_vertex(&v("alice"), |_| async { Ok(Some(record)) }).await;
             assert_eq!(got, Err(GraphError::CorruptVertex(v("alice"))));
@@ -467,6 +478,7 @@ mod tests {
             let record = Record {
                 label: "person".into(),
                 properties: BTreeMap::new(),
+                degree: 0,
             };
             store
                 .0
@@ -567,14 +579,14 @@ mod tests {
         assert_eq!(*store.0.borrow(), before);
     }
 
-    /// Given alice exists, when alice knows alice is added, then her vertex is checked once
-    /// and the edge is readable in both directions.
+    /// Given alice exists, when alice knows alice is added, then her degree is updated once,
+    /// by two, and the edge is readable in both directions.
     #[tokio::test]
     async fn a_vertex_may_have_an_edge_to_itself() {
         let store = people();
         let loop_edge = edge("alice", "knows", "alice");
         add_edge(&loop_edge, |write| {
-            assert_eq!(write.must_exist, [vertex_key(&v("alice"))]);
+            assert_eq!(write.degree, [(vertex_key(&v("alice")), 2)]);
             store.put_edge(write)
         })
         .await
@@ -583,6 +595,28 @@ mod tests {
         let expected = vec![loop_edge];
         assert_eq!(store.edges(Direction::Out, "alice", None).await, expected);
         assert_eq!(store.edges(Direction::In, "alice", None).await, expected);
+    }
+
+    /// Given alice knows and likes bob, bob knows carol and alice knows alice, then each vertex
+    /// counts its edge items: alice 2 + 2 for the loop, bob 3, carol 1, dave 0; no property shows it.
+    #[tokio::test]
+    async fn a_vertex_counts_its_edge_items() {
+        let store = people();
+        for (source, label, target) in [
+            ("alice", "knows", "bob"),
+            ("alice", "likes", "bob"),
+            ("bob", "knows", "carol"),
+            ("alice", "knows", "alice"),
+        ] {
+            store.add(source, label, target).await.unwrap();
+        }
+
+        let degrees = ["alice", "bob", "carol", "dave"].map(|id| store.degree(id));
+        assert_eq!(degrees, [4, 3, 1, 0]);
+        assert_eq!(
+            store.vertex("alice").await,
+            Some(vertex("alice", "person", &[]))
+        );
     }
 
     #[tokio::test]

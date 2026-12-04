@@ -22,13 +22,16 @@ pub struct Key {
 pub struct Record {
     pub label: String,
     pub properties: BTreeMap<String, Value>,
+    /// Edge items in the vertex's partition: storage bookkeeping, not a property.
+    pub degree: u64,
 }
 
-/// One atomic write: both `put` keys are new, and every `must_exist` key is present.
+/// One atomic write: both `put` keys are new, and each `degree` vertex exists and its
+/// degree grows by the count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeWrite {
     pub put: [Key; 2],
-    pub must_exist: Vec<Key>,
+    pub degree: Vec<(Key, u64)>,
 }
 
 /// One atomic write: the vertex item is new, and its index items go in with it.
