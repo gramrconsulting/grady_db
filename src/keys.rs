@@ -3,8 +3,8 @@
 //! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label` and `props`
 //! - Index:    pk = `P#<property key>#<S|I|B>#<value>`, sk = `V#<id>`, for declared property keys
 //! - Range:    pk = `R#<property key>#<S|I>`, sk = `<ordered value>\0<id>`, for range-declared keys
-//! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`
-//! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`
+//! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, attribute `props`
+//! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, attribute `props` (a copy)
 
 use std::collections::BTreeMap;
 

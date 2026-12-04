@@ -19,8 +19,8 @@ Record decisions here as they are made. Counts (other than a vertex's degree) ar
 - **Edge identity:** no parallel edges. An edge is identified by (source, label, target); there is no separate edge id.
 - **Index layout (candidate B in the report):** each edge is two base-table items, always written in one DynamoDB transaction.
   - Vertex: `pk = V#<id>`, `sk = V`, attributes `label` (string), `props` (map), `degree` and `revision` (numbers; storage bookkeeping, never properties).
-  - Out-edge: `pk = V#<source>`, `sk = O#<label>#<target>`.
-  - In-edge: `pk = V#<target>`, `sk = I#<label>#<source>`. Target-first, so `in()` works with or without a label.
+  - Out-edge: `pk = V#<source>`, `sk = O#<label>#<target>`, attribute `props` (map).
+  - In-edge: `pk = V#<target>`, `sk = I#<label>#<source>`, attribute `props` (a copy). Target-first, so `in()` works with or without a label.
   - `#` is not allowed in vertex ids or labels, and a label prefix ends with `#`, so `knows` never matches `knowsx`.
   - No GSI for the reverse edge. Counts are still open.
 - **Value index:** base-table items, no GSI. For each property whose key the caller declares, `pk = P#<property key>#<S|I|B>#<value>`, `sk = V#<id>`, written in the same transaction as the vertex.
@@ -37,6 +37,14 @@ Record decisions here as they are made. Counts (other than a vertex's degree) ar
   - All vertices with one key and value type share a partition (a `shortcut:`); bucket when it gets hot.
   - Same limits as the equality index: no backfill, a delete must remove the items, the start skips the existence read.
   - Provisional (Claude's choice): the `R#` prefix, the NUL terminator and hex integer encoding, inclusive-only `KeyRange` bounds, and a reversed `between` answered with nothing and no query (DynamoDB refuses `BETWEEN` with lower > upper).
+- **Edge properties:** an edge carries a `Properties` map; its identity stays `Edge` (source, label, target). `EdgeWithProperties` pairs the two.
+  - Both edge items hold a copy in `props`, so `logic::edges` returns them in either direction from the one query. No new items, no index on edge properties.
+  - `add_edge(edge, properties, ..)` writes them on both items in the edge's transaction; refusals as before, nothing written.
+  - `update_edge(edge, changes, ..)`: same `changes` format as `update_vertex`. One transaction of two Updates, each conditioned on `attribute_exists(pk)`, with one `SET props.#pN` / `REMOVE props.#pN` per changed key. No read, so updates of different properties never overwrite each other (concurrent ones may still be cancelled as `Conflict`; retry). Missing edge: `EdgeMissing`, nothing written. Degrees and revisions untouched.
+  - `remove_edge` deletes both items with their properties; a re-added edge starts with only its new properties.
+  - Ports: `logic::edges` reads through `query_edges_fn` returning `keys::EdgeItem` (key plus stored props; adapter `query_edges`). Index starts and range starts keep their key-only ports (`query_prefix`, `query_range`).
+  - Provisional (Claude's choice): the names `EdgeWithProperties`, `EdgeItem`, `EdgeUpdate`, `CorruptEdge` (a stored edge property key that does not parse); `add_edge` takes the properties as a separate argument; an empty `props` map is always written, so per-property `SET props.#k` works; an empty change set still checks the edge exists (`SET props = props`); all changes in one update expression (a `shortcut:`, DynamoDB caps expressions at 4 KB).
+  - Provisional (Claude's choice): traversals keep the key-only prefix port they share with the index start and decode identities via the crate-internal `logic::edge_ids`, so their signatures, behaviour and call counts are unchanged. Edge steps in traversals will need `query_edges`.
 - **Duplicate edge:** adding an edge that already exists is refused with `EdgeExists`; it is not an idempotent upsert.
 - **Vertices:** a vertex has an id, a label and properties. `add_edge` requires both vertices to exist, checked in the same transaction as the edge pair (the degree updates carry the existence condition).
 - **Degree counter:** `degree` on the vertex item counts the edge items in its partition (a->b counts 1 on each, a self-loop 2 in one update, as a transaction may not touch an item twice). `add_edge` adds to it and `remove_edge` subtracts, in the edge's transaction; it exists so `delete_vertex` can require zero edges atomically.
@@ -49,7 +57,7 @@ Record decisions here as they are made. Counts (other than a vertex's degree) ar
 - **Indexes at update/delete time:** index items are computed from the `Indexes` passed to `update_vertex`/`delete_vertex`. If that differs from the declaration the vertex was written with, items are orphaned (left behind, so an index start yields a vertex that no longer matches or no longer exists) or missing. There is no backfill or repair; callers must pass the same declaration everywhere.
 - **Revision restart:** a vertex deleted and re-added starts again at revision 0, so a write read before the delete can still pass against the new vertex (a `shortcut:` in `add_vertex`).
 - Provisional (Claude's choice): `degree` and `revision` as fields of `keys::Record` (degree is read but never turned into a property); `changes` as `BTreeMap<PropertyKey, Option<Value>>`; a no-op update still writes and bumps the revision; the conservative 100-operation bound above; old values are not checked for NUL (only new ones); the names `EdgeDelete`, `VertexUpdate`, `VertexDelete`, `EdgeMissing`, `VertexHasEdges`, `Conflict`, `TransactionTooLarge`, `StoreError::{Conflict, HasEdges}`; the adapter tells refusals apart with `ReturnValuesOnConditionCheckFailure::ALL_OLD` on the one conditioned vertex operation; `degree` is maintained with `ADD`.
-- **Stored items written before these fields existed** lack `degree`/`revision` and now read as malformed: there is no migration.
+- **Stored items written before these fields existed** lack `degree`/`revision` (vertices) or `props` (edges, for `query_edges` and `update_edge`) and now read as malformed: there is no migration.
 - **Table management:** creating the table is not part of the library API; tests create their own.
 - **Open:** `VertexId`, `Label` and indexed string values have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key (`V#<id>`, `P#<key>#S#<value>`) at 2,048. Over-long keys fail in DynamoDB as a `Storage` error.
 - **Traversal language:** an embedded Rust builder (`Traversal::v(ids).out(label).has(key, value)`) producing a list of steps; no text syntax yet.
@@ -62,16 +70,16 @@ Record decisions here as they are made. Counts (other than a vertex's degree) ar
   - Result order is unspecified, for traversals and for `logic::edges`. Tests sort results before comparing; `limit` keeps any `n`.
   - `repeat(body, times)` and `repeat_emit(body, times)`: the body is a `Body`, a builder with the plain steps only, so repeats cannot nest and there is no unbounded form. `repeat` returns the traversers after exactly `times` rounds (0 changes nothing); `repeat_emit` returns the bag of rounds 1..times, without the start (Gremlin's `repeat().emit().times()`). A round is a normal run of the body steps, so the cost rule holds per round (one query per distinct vertex and direction, each vertex read once per run). It stops early on an empty frontier.
   - Provisional (Claude's choice): the names `repeat` / `repeat_emit`, the bound as a second argument (not a `.times(n)` call, so a missing bound is a compile error), the body as a closure over `Body` (not a `Traversal`, so no runtime check is needed), and an empty body allowed (identity).
-  - Not built: `path`, edge steps, `order`, nested `repeat`, `until`.
+  - Not built: `path`, edge steps (edge properties exist in `logic` but not in the traversal language), `order`, nested `repeat`, `until`.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
 ## Architecture
 
-- `domain`: `VertexId`, `Label`, `PropertyKey`, `Value` (string, integer or bool; no floats yet), `Vertex`, `Edge`, `Direction`, `IndexKind`/`Indexes`, `Predicate`. Ids, labels and keys are built only through `parse`.
-- `keys`: the item key layout above, as pure functions (encode, prefix, range, decode), and `KeyRange`, the description a range query closure receives.
-- `logic`: graph operations (`add_vertex`, `get_vertex`, `update_vertex`, `delete_vertex`, `add_edge`, `remove_edge`, `edges`). Storage comes in as closures over `Key`s and write descriptions (`keys::{VertexWrite, VertexUpdate, VertexDelete, EdgeWrite, EdgeDelete}`), each applied atomically; unit tests pass an in-memory map that enforces the same conditions.
-- `traversal`: the stage list (a plain step or a bounded repeat of plain steps), its builder and the interpreter. It runs one frontier at a time on top of `logic::edges` and `logic::get_vertex`: one query per distinct vertex and direction per hop, at most 16 storage calls in flight, and each vertex read once per run. Its unit tests count storage calls.
-- `dynamodb`: the adapter (`put_vertex`, `get_vertex`, `update_vertex`, `delete_vertex`, `put_edge`, `delete_edge`, `query_prefix`, `query_range`), the only module that names the AWS SDK. `put_edge`/`delete_edge` are one transaction: the two edge items plus a conditional degree update per vertex (one for a self-loop). All transactions go through `transact`, which reports the first failed condition (with the old item when asked for) or `Conflict`. Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
+- `domain`: `VertexId`, `Label`, `PropertyKey`, `Value` (string, integer or bool; no floats yet), `Vertex`, `Edge` (identity), `EdgeWithProperties`, `Direction`, `IndexKind`/`Indexes`, `Predicate`. Ids, labels and keys are built only through `parse`.
+- `keys`: the item key layout above, as pure functions (encode, prefix, range, decode), `KeyRange`, the description a range query closure receives, and `EdgeItem`, what an edge query closure returns.
+- `logic`: graph operations (`add_vertex`, `get_vertex`, `update_vertex`, `delete_vertex`, `add_edge`, `update_edge`, `remove_edge`, `edges`). Storage comes in as closures over `Key`s and write descriptions (`keys::{VertexWrite, VertexUpdate, VertexDelete, EdgeWrite, EdgeUpdate, EdgeDelete}`), each applied atomically; unit tests pass an in-memory map that enforces the same conditions.
+- `traversal`: the stage list (a plain step or a bounded repeat of plain steps), its builder and the interpreter. It runs one frontier at a time on top of `logic::edge_ids` (identities only) and `logic::get_vertex`: one query per distinct vertex and direction per hop, at most 16 storage calls in flight, and each vertex read once per run. Its unit tests count storage calls.
+- `dynamodb`: the adapter (`put_vertex`, `get_vertex`, `update_vertex`, `delete_vertex`, `put_edge`, `update_edge`, `delete_edge`, `query_prefix`, `query_edges`, `query_range`), the only module that names the AWS SDK. `put_edge`/`delete_edge` are one transaction: the two edge items plus a conditional degree update per vertex (one for a self-loop). All transactions go through `transact`, which reports the first failed condition (with the old item when asked for) or `Conflict`. Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
 
 ## Commands
 
