@@ -49,6 +49,7 @@ enum Step {
     HasLabel(Label),
     Has(PropertyKey, Value),
     HasWhere(PropertyKey, Predicate),
+    SimplePath,
 }
 
 /// Whether an edge step adds the edge to the path: `out_e` does, `out` adds only the vertex
@@ -119,6 +120,12 @@ impl<At> Body<At> {
     /// the key is dropped.
     pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
         self.then(Step::HasWhere(key, predicate))
+    }
+
+    /// Keeps the traversers whose path visits no element twice: stops a repeat going round
+    /// a cycle.
+    pub fn simple_path(self) -> Self {
+        self.then(Step::SimplePath)
     }
 
     fn then(mut self, step: Step) -> Self {
@@ -220,6 +227,12 @@ impl<At> Traversal<At> {
         self.then(Step::HasWhere(key, predicate))
     }
 
+    /// Keeps the traversers whose path visits no element twice, as Gremlin's `simplePath()`.
+    /// It makes the run track paths; no storage call.
+    pub fn simple_path(self) -> Self {
+        self.then(Step::SimplePath)
+    }
+
     fn then(mut self, step: Step) -> Self {
         self.stages.push(Stage::Step(step));
         self
@@ -234,6 +247,16 @@ impl<At> Traversal<At> {
             stages,
             at: PhantomData,
         }
+    }
+}
+
+impl<At> Traversal<At> {
+    /// Whether a step looks at paths, so the run must track them.
+    fn needs_paths(&self) -> bool {
+        self.stages.iter().any(|stage| match stage {
+            Stage::Step(step) => *step == Step::SimplePath,
+            Stage::Repeat { body, .. } => body.contains(&Step::SimplePath),
+        })
     }
 }
 
@@ -403,6 +426,14 @@ fn visit(path: &Path, element: impl FnOnce() -> Element) -> Path {
             before,
         })
     })
+}
+
+/// Whether `path` visits no element twice.
+fn is_simple(path: &Path) -> bool {
+    let mut seen = HashSet::new();
+    elements(path)
+        .into_iter()
+        .all(|element| seen.insert(element))
 }
 
 /// The elements of `path`, oldest first.
@@ -624,6 +655,17 @@ where
             edges.truncate(*n);
             Edges(edges)
         }
+        (Step::SimplePath, Vertices(ids)) => Vertices(
+            ids.into_iter()
+                .filter(|(_, path)| is_simple(path))
+                .collect(),
+        ),
+        (Step::SimplePath, Edges(edges)) => Edges(
+            edges
+                .into_iter()
+                .filter(|(_, path)| is_simple(path))
+                .collect(),
+        ),
         (Step::HasLabel(label), Edges(edges)) => keep(edges, &|e| e.edge.label == *label),
         (Step::Has(key, value), Edges(edges)) => {
             keep(edges, &|e| e.properties.get(key) == Some(value))
@@ -688,6 +730,7 @@ where
             .map(|k| vertex_from_range_key(&k).ok_or(GraphError::CorruptKey(k)))
             .collect::<Result<_, _>>()?,
     };
+    let track = track || traversal.needs_paths();
     let start = start.into_iter().map(|id| {
         let path = begin(&id, track);
         (id, path)
@@ -2402,5 +2445,67 @@ mod tests {
             ]
         );
         assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+    }
+
+    /// Given alice knows bob and carol, when out(knows) then in_(knows) leads back to alice,
+    /// then simple_path drops both traversers; two hops to dave visit no vertex twice and
+    /// stay. On edges, eve's self-loop followed to its end returns to eve and is dropped,
+    /// while the loop itself is a new element and stays, once per direction.
+    #[tokio::test]
+    async fn simple_path_drops_a_traverser_that_returns_to_a_visited_element() {
+        let store = Store::new();
+        let back = start(&["alice"]).out(knows()).in_(knows());
+        assert_eq!(store.ids(back.clone()).await, vec!["alice", "alice"]);
+        assert_eq!(store.ids(back.simple_path()).await, Vec::<String>::new());
+        let ahead = start(&["alice"]).out(knows()).out(knows()).simple_path();
+        assert_eq!(store.ids(ahead).await, vec!["dave", "dave"]);
+
+        let eve = || start(&["eve"]).both_e(None);
+        assert_eq!(
+            store.ids(eve().other_v().simple_path()).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store.paths(eve().simple_path()).await,
+            vec!["eve > eve knows eve", "eve > eve knows eve"]
+        );
+    }
+
+    /// Given eve knows herself, when out(knows) and simple_path are repeated with a bound of
+    /// 50, then round 1 returns to eve and is dropped: nothing is emitted, and eve is read
+    /// and queried once, where the bound alone would query her 50 times.
+    #[tokio::test]
+    async fn simple_path_ends_a_repeat_on_a_self_loop() {
+        let store = Store::new();
+        let looped = start(&["eve"]).repeat_emit(|b| b.out(knows()).simple_path(), 50);
+        assert_eq!(store.ids(looped).await, Vec::<String>::new());
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+
+        let store = Store::new();
+        store
+            .ids(start(&["eve"]).repeat(|b| b.out(knows()), 50))
+            .await;
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 50));
+    }
+
+    /// Given fay knows gus, gus knows hal and hal knows fay, when out(knows) and simple_path
+    /// are repeated with a bound of 50, then rounds 1 and 2 reach gus and hal, round 3 returns
+    /// to fay and is dropped, and the walk stops: one read (fay), one query each for fay, gus
+    /// and hal, where the bound alone would query 50 times.
+    #[tokio::test]
+    async fn simple_path_ends_a_repeat_round_a_longer_cycle() {
+        let store = Store::new();
+        let walk = || start(&["fay"]).repeat_emit(|b| b.out(knows()).simple_path(), 50);
+        assert_eq!(store.ids(walk()).await, vec!["gus", "hal"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+        assert_eq!(
+            Store::new().paths(walk()).await,
+            vec!["fay > gus", "fay > gus > hal"]
+        );
+
+        let store = Store::new();
+        let bounded = start(&["fay"]).repeat_emit(|b| b.out(knows()), 50);
+        assert_eq!(store.ids(bounded).await.len(), 50);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 50));
     }
 }
