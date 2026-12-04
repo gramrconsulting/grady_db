@@ -7,7 +7,8 @@
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
@@ -17,15 +18,14 @@ use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::Order;
 use graph_ddb::domain::{
-    Edge, Float, IndexKind, Indexes, Label, Parent, Predicate, Properties, PropertyKey, Tree,
-    TreeName, Trees, Value, Vertex, VertexId,
+    Edge, Float, IndexKind, Indexes, Label, Parent, Properties, PropertyKey, Tree, TreeName, Trees,
+    Value, Vertex, VertexId,
 };
-use graph_ddb::dynamodb::{
-    get_edges, get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
-};
+use graph_ddb::dynamodb::{self, get_vertices, put_edge, put_vertex};
+use graph_ddb::graph::{Branches, Graph as Handle, Port, Storage, Sub, between, gte};
 use graph_ddb::keys;
 use graph_ddb::logic::{GraphError, add_edge, add_vertex};
-use graph_ddb::traversal::{self, Element, Labels, OnVertex, Repeat, Traversal, Union};
+use graph_ddb::traversal::{Element, Labels, OnVertex};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
@@ -557,50 +557,58 @@ async fn import() -> Imported {
 
 // ---- Running traversals, counting storage calls ----
 
+/// A storage call count, shared with the storage closures.
+#[derive(Default)]
+struct Count(AtomicUsize);
+
+impl Count {
+    fn get(&self) -> usize {
+        self.0.load(SeqCst)
+    }
+
+    fn bump(&self) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
 #[derive(Default)]
 struct Calls {
-    edges: Cell<usize>,
-    gets: Cell<usize>,
-    edge_gets: Cell<usize>,
-    starts: Cell<usize>,
+    edges: Count,
+    gets: Count,
+    edge_gets: Count,
+    starts: Count,
 }
 
 fn bump(count: &Cell<usize>) {
     count.set(count.get() + 1);
 }
 
-/// Runs a traversal terminal against the emulator, counting its storage calls in `calls`; a
-/// terminal that takes a property key gets it after the traversal and a `;`.
-macro_rules! run {
-    ($terminal:path, $traversal:expr $(; $key:expr)?, $client:expr, $calls:expr) => {{
-        let (client, calls): (&Client, &Calls) = ($client, $calls);
-        $terminal(
-            $traversal,
-            $($key,)?
-            |k| {
-                bump(&calls.edges);
-                query_edges(client, TABLE, k)
-            },
-            |keys| {
-                bump(&calls.gets);
-                get_vertices(client, TABLE, keys)
-            },
-            |keys| {
-                bump(&calls.edge_gets);
-                get_edges(client, TABLE, keys)
-            },
-            |k| {
-                bump(&calls.starts);
-                query_prefix(client, TABLE, k)
-            },
-            |r| {
-                bump(&calls.starts);
-                query_range(client, TABLE, r)
-            },
-        )
-        .await
-        .unwrap()
-    }};
+/// `port`, counting each call in `count`.
+fn counted<In: 'static, Out: 'static>(
+    port: Port<In, Out>,
+    count: Arc<Calls>,
+    which: fn(&Calls) -> &Count,
+) -> Port<In, Out> {
+    Box::new(move |input| {
+        which(&count).bump();
+        port(input)
+    })
+}
+
+/// A graph handle on the emulator table with the import's declarations, counting the reads of
+/// its traversals in `calls`.
+fn graph(client: &Client, calls: &Arc<Calls>) -> Handle {
+    let s = dynamodb::storage(client.clone(), TABLE);
+    let storage = Storage {
+        query_edges: counted(s.query_edges, calls.clone(), |c| &c.edges),
+        get_vertices: counted(s.get_vertices, calls.clone(), |c| &c.gets),
+        get_edges: counted(s.get_edges, calls.clone(), |c| &c.edge_gets),
+        query_prefix: counted(s.query_prefix, calls.clone(), |c| &c.starts),
+        query_range: counted(s.query_range, calls.clone(), |c| &c.starts),
+        ..s
+    };
+    let g = Handle::builder().storage(storage);
+    g.indexes(indexes()).trees(trees()).build()
 }
 
 /// One row of the cost table (shown with --nocapture): the query, the library's storage calls,
@@ -821,19 +829,17 @@ async fn imported_counts_match_the_source_per_kind() {
         expected_edges.extend((count > 0).then(|| (kind.to_owned(), count)));
     }
 
-    let calls = Calls::default();
+    let calls = Arc::default();
+    let g = graph(client, &calls);
     // Visit once: each vertex is queried once in all; the walk ends when nothing new is reached.
-    let once = Repeat::emit_first(50).visit_once();
-    let all = Traversal::v_unchecked([vid(company)]).repeat_with(|b| b.both(None), once);
-    let ids = run!(traversal::ids, &all, client, &calls);
-    let walked = Traversal::v_unchecked(ids.clone());
-    let vertices = run!(traversal::group_count_by_label, &walked, client, &calls);
-    let edges = run!(
-        traversal::group_count_by_label,
-        &walked.out_e(None),
-        client,
-        &calls
-    );
+    let all = g
+        .v_unchecked([vid(company)])
+        .emit()
+        .repeat(|b| b.both(None));
+    let ids = all.visit_once().times(50).ids().await.unwrap();
+    let walked = || g.v_unchecked(ids.clone());
+    let vertices = walked().group_count_by_label().await.unwrap();
+    let edges = walked().out_e(None).group_count_by_label().await.unwrap();
 
     let by_kind = |counts: BTreeMap<Label, usize>| {
         let kinds = counts.into_iter().map(|(l, n)| (l.as_str().to_owned(), n));
@@ -873,11 +879,13 @@ async fn children_match_the_edge_prefix_query() {
     let verbs: Vec<String> = tally(verbs).into_keys().collect();
     let verb = most(&verbs, |v| children(&parent, &format!("{v}#")).len());
 
-    let (all, typed) = (Calls::default(), Calls::default());
-    let every = Traversal::v_unchecked([vid(&parent)]).out(tree());
-    let every = sorted(run!(traversal::ids, &every, client, &all));
-    let of_type = Traversal::v_unchecked([vid(&parent)]).out(label(&verb));
-    let of_type = sorted(run!(traversal::ids, &of_type, client, &typed));
+    let (all, typed) = (Arc::default(), Arc::default());
+    let g = graph(client, &all);
+    let every = g.v_unchecked([vid(&parent)]).out(tree());
+    let every = sorted(every.ids().await.unwrap());
+    let g = graph(client, &typed);
+    let of_type = g.v_unchecked([vid(&parent)]).out(verb.as_str());
+    let of_type = sorted(of_type.ids().await.unwrap());
 
     assert_eq!(every, vids(children(&parent, "has_")));
     assert_eq!(of_type, vids(children(&parent, &format!("{verb}#"))));
@@ -906,29 +914,31 @@ async fn subtrees_match_the_level_partition_queries() {
     imported();
     let client = &emulator_client().await;
     let company = COMPANY.clone();
-    let sensor = |b: traversal::Body| b.has_label(label("sensor"));
+    let sensor = |b: Sub| b.has_label("sensor");
     let inner: Vec<String> = subtree(&company);
     let inner = most(&inner, |n| subtree(n).len());
     for (what, node) in [
         ("subtree of the company", company),
         ("subtree of an inner node", inner.clone()),
     ] {
-        let calls = Calls::default();
-        let walk = Traversal::v_unchecked([vid(&node)])
-            .descendants(nodes(), None)
-            .not(sensor);
-        let found = sorted(run!(traversal::ids, &walk, client, &calls));
+        let calls = Arc::default();
+        let g = graph(client, &calls);
+        let walk = g.v_unchecked([vid(&node)]);
+        let found = walk.descendants(nodes(), None).not(sensor).ids().await;
+        let found = sorted(found.unwrap());
         assert_eq!(found, vids(subtree(&node)), "{what}");
         let current = format!("{} GSI Queries, one per level below", 9 - level(&node));
         cost(what, &calls, found.len(), &current);
     }
 
     // The identity branch returns the start too: the node and its subtree in one traversal.
-    let calls = Calls::default();
-    let walk = Traversal::v_unchecked([vid(&inner)])
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let walk = g
+        .v_unchecked([vid(&inner)])
         .union(|u| u.branch(|b| b).branch(|b| b.descendants(nodes(), None)))
         .not(sensor);
-    let found = sorted(run!(traversal::ids, &walk, client, &calls));
+    let found = sorted(walk.ids().await.unwrap());
     let with_itself = [inner.clone()].into_iter().chain(subtree(&inner));
     assert_eq!(found, vids(with_itself));
     let current = format!("1 GetItem + {} GSI Queries", 9 - level(&inner));
@@ -951,9 +961,10 @@ async fn ancestors_match_the_materialized_path() {
     let deepest = most(&company_nodes(), level);
     let expected = vids(ancestors(&deepest));
 
-    let calls = Calls::default();
-    let walk = Traversal::v_unchecked([vid(&deepest)]).ancestors(nodes());
-    let found = sorted(run!(traversal::ids, &walk, client, &calls));
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let walk = g.v_unchecked([vid(&deepest)]);
+    let found = sorted(walk.ancestors(nodes()).ids().await.unwrap());
 
     assert_eq!(found, expected);
     assert!(!found.is_empty());
@@ -980,9 +991,10 @@ async fn sensors_under_a_subtree_match_the_sensor_partition() {
     let node = most(&subtree(&COMPANY), |n| sensors_under(n).len());
     let expected = vids(sensors_under(&node).into_iter().map(pk));
 
-    let calls = Calls::default();
-    let below = Traversal::v_unchecked([vid(&node)]).descendants(nodes(), Some(label("sensor")));
-    let found = sorted(run!(traversal::ids, &below, client, &calls));
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let below = g.v_unchecked([vid(&node)]);
+    let found = sorted(below.descendants(nodes(), "sensor").ids().await.unwrap());
 
     assert_eq!(found, expected);
     assert!(!found.is_empty());
@@ -1009,11 +1021,13 @@ async fn users_per_access_kind_match_the_reverse_keys() {
         .into_iter()
         .chain([company.into()])
         .collect();
-    let calls = Calls::default();
-    let grants = Traversal::v_unchecked([vid(company)])
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let grants = g
+        .v_unchecked([vid(company)])
         .union(|u| u.branch(|b| b).branch(|b| b.ancestors(nodes())))
         .in_e(Labels::all().only(ACCESS.map(label)));
-    let grants = run!(traversal::edges, &grants, client, &calls);
+    let grants = grants.edges().await.unwrap();
     // The company's read (its ancestors), then one query per node on the path.
     let spent = (calls.edges.get(), calls.gets.get(), calls.edge_gets.get());
     assert_eq!(spent, (on_path.len(), 1, 0));
@@ -1060,12 +1074,13 @@ async fn index_lookups_match_the_level_partitions() {
     let levels = levels.filter(|i| text(i, "type") == Some("node") && below(path(i), top));
     let levels = vids(levels.map(pk));
 
-    let (by_name, by_level) = (Calls::default(), Calls::default());
-    let lookup = Traversal::v_has(&indexes(), key("name"), Value::Str(name.into())).unwrap();
-    let found_named = sorted(run!(traversal::ids, &lookup, client, &by_name));
-    let between = Predicate::Between(Value::Int(3), Value::Int(5));
-    let range = Traversal::v_has_where(&indexes(), key("level"), between).unwrap();
-    let found_levels = sorted(run!(traversal::ids, &range, client, &by_level));
+    let (by_name, by_level) = (Arc::default(), Arc::default());
+    let g = graph(client, &by_name);
+    let lookup = g.v_has(key("name"), name);
+    let found_named = sorted(lookup.ids().await.unwrap());
+    let g = graph(client, &by_level);
+    let range = g.v_has_where(key("level"), between(3, 5));
+    let found_levels = sorted(range.ids().await.unwrap());
 
     assert_eq!(found_named, named);
     assert_eq!(found_levels, levels);
@@ -1112,11 +1127,16 @@ async fn formulas_referencing_a_sensor_are_found() {
     );
     let expected_nodes = vids(referencing(&sensor).iter().map(|f| pk(f)));
 
-    let (by_formula, by_node) = (Calls::default(), Calls::default());
-    let back = Traversal::v_unchecked([vid(&sensor)]).in_(label("references"));
-    let found_formulas = sorted(run!(traversal::ids, &back, client, &by_formula));
-    let owners = back.in_(label("has_formula"));
-    let found_nodes = sorted(run!(traversal::ids, &owners, client, &by_node));
+    let (by_formula, by_node) = (Arc::default(), Arc::default());
+    let g = graph(client, &by_formula);
+    let back = g.v_unchecked([vid(&sensor)]).in_("references");
+    let found_formulas = sorted(back.ids().await.unwrap());
+    let g = graph(client, &by_node);
+    let owners = g
+        .v_unchecked([vid(&sensor)])
+        .in_("references")
+        .in_("has_formula");
+    let found_nodes = sorted(owners.ids().await.unwrap());
 
     assert_eq!(found_formulas, expected_formulas);
     assert_eq!(found_nodes, expected_nodes);
@@ -1165,11 +1185,13 @@ async fn users_who_reach_a_sensor_are_found() {
     let sensor = most(&ids, |s| reaching(s).len());
     let expected = vids(reaching(&sensor));
 
-    let calls = Calls::default();
-    let users = Traversal::v_unchecked([vid(&sensor)])
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let users = g
+        .v_unchecked([vid(&sensor)])
         .ancestors(nodes())
         .in_(Labels::all().only(GRANTS.map(label)));
-    let found = run!(traversal::ids, &users, client, &calls);
+    let found = users.ids().await.unwrap();
     // The sensor's read (its ancestors), then one query per node on its path.
     let above = sensors
         .iter()
@@ -1226,13 +1248,14 @@ async fn the_path_from_a_sensor_to_the_company_is_found() {
     let above = &segments[from..segments.len() - 1];
     let expected: Vec<VertexId> = above.iter().rev().map(|s| vid(s)).collect();
 
-    let calls = Calls::default();
-    let company_level = Predicate::Gte(Value::Int(level(&COMPANY)));
-    let walk = Traversal::v_unchecked([vid(&sensor)])
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let walk = g
+        .v_unchecked([vid(&sensor)])
         .ancestors(nodes())
-        .has_where(key("level"), company_level)
+        .has(key("level"), gte(level(&COMPANY)))
         .order(key("level"), Order::Desc);
-    let found = run!(traversal::ids, &walk, client, &calls);
+    let found = walk.ids().await.unwrap();
 
     // After order, the result order is specified: no sorting here.
     assert_eq!(found, expected);
@@ -1275,9 +1298,10 @@ async fn sub_meter_chains_are_followed() {
     });
     let expected = vids(under);
 
-    let calls = Calls::default();
-    let walk = Traversal::v_unchecked([vid(&main)]).descendants(meters(), None);
-    let found = sorted(run!(traversal::ids, &walk, client, &calls));
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let walk = g.v_unchecked([vid(&main)]);
+    let found = sorted(walk.descendants(meters(), None).ids().await.unwrap());
 
     assert_eq!(found, expected);
     let longest = main_of.keys().map(|s| chain(s)).max().unwrap();
@@ -1317,12 +1341,14 @@ async fn sensors_of_a_node_ordered_by_name_are_limited() {
     );
     let expected: Vec<Value> = names.into_iter().take(3).map(Value::Str).collect();
 
-    let calls = Calls::default();
-    let first = Traversal::v_unchecked([vid(&node)])
-        .out(label("has_sensor"))
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let first = g
+        .v_unchecked([vid(&node)])
+        .out("has_sensor")
         .order(key("name"), Order::Asc)
         .limit(3);
-    let found = run!(traversal::values, &first; &key("name"), client, &calls);
+    let found = first.values(key("name")).await.unwrap();
 
     // After order, the result order is specified: no sorting here.
     assert_eq!(found, expected);
@@ -1363,12 +1389,14 @@ async fn nodes_with_the_most_sensors_are_counted() {
         .map(|(n, c)| (vid(&n), c))
         .collect());
 
-    let calls = Calls::default();
-    let node = |b: traversal::Body| b.not(|b| b.has_label(label("sensor")));
-    let arrivals = Traversal::v_unchecked([vid(&COMPANY)])
-        .descendants(nodes(), Some(label("sensor")))
+    let calls = Arc::default();
+    let node = |b: Sub| b.not(|b| b.has_label("sensor"));
+    let g = graph(client, &calls);
+    let arrivals = g
+        .v_unchecked([vid(&COMPANY)])
+        .descendants(nodes(), "sensor")
         .nearest(nodes(), node);
-    let counts = run!(traversal::group_count, &arrivals, client, &calls);
+    let counts = arrivals.group_count().await.unwrap();
     let counts = counts.into_iter().map(|(element, n)| match element {
         Element::Vertex(id) => (id, n),
         Element::Edge(edge) => panic!("arrivals end on vertices, not {edge:?}"),
@@ -1430,15 +1458,17 @@ async fn effective_permissions_match_the_nearest_grant_rule() {
     let (mut pairs, mut granted, mut measured) = (0, 0, false);
     for user in &users {
         let who = || [vid(user)];
-        let chain = |u: Union<OnVertex, OnVertex>| u.branch(|b| b).branch(|b| b.ancestors(nodes()));
-        let grants = || GRANTS.map(label);
+        let chain =
+            |u: Branches<OnVertex, OnVertex>| u.branch(|b| b).branch(|b| b.ancestors(nodes()));
         for node in company_nodes() {
-            let calls = Calls::default();
-            let access = Traversal::v_unchecked([vid(&node)])
-                .not(|b| b.union(chain).in_e_from([label("blocked")], who()))
-                .nearest(nodes(), |b| b.in_e_from(grants(), who()))
-                .in_e_from(grants(), who());
-            let found = run!(traversal::edges, &access, client, &calls);
+            let calls = Arc::default();
+            let g = graph(client, &calls);
+            let access = g
+                .v_unchecked([vid(&node)])
+                .not(|b| b.union(chain).in_e_from(["blocked"], who()))
+                .nearest(nodes(), |b| b.in_e_from(GRANTS, who()))
+                .in_e_from(GRANTS, who());
+            let found = access.edges().await.unwrap();
             // The node's read (its ancestors), the blocks and the grants on its whole path:
             // two batches, as a path holds far fewer than 100 keys; the last hop was read.
             let spent = (calls.edges.get(), calls.gets.get(), calls.edge_gets.get());
@@ -1538,9 +1568,10 @@ async fn imported_vertices_carry_their_source_attributes() {
         .collect();
     rows.extend(users.iter().map(|u| (u.clone(), get_item(u), false)));
 
-    let calls = Calls::default();
-    let read = Traversal::v_unchecked(rows.iter().map(|(id, ..)| vid(id)));
-    let found = run!(traversal::vertices, &read, client, &calls);
+    let calls = Arc::default();
+    let g = graph(client, &calls);
+    let read = g.v_unchecked(rows.iter().map(|(id, ..)| vid(id)));
+    let found = read.vertices().await.unwrap();
     let found: HashMap<VertexId, Vertex> = found.into_iter().map(|v| (v.id.clone(), v)).collect();
     let (mut attributes, mut nested, mut floating, mut left_out) = (0, 0, 0, 0);
     for (id, row, node) in &rows {
