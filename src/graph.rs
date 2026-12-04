@@ -8,14 +8,15 @@ use futures_util::future::BoxFuture;
 use typed_builder::TypedBuilder;
 
 use crate::domain::{
-    Edge, Float, Indexes, Label, Labels, ParseError, Properties, PropertyKey, TreeName, Trees,
-    Value, Vertex, VertexId,
+    Edge, EdgeWithProperties, Float, Indexes, Label, Labels, Order, ParseError, Predicate,
+    Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate,
     VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
+use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Traversal, Union};
 
 /// What a storage operation returns: a boxed future, so one [`Storage`] holds any backend.
 pub type Stored<T> = BoxFuture<'static, Result<T, StoreError>>;
@@ -213,6 +214,41 @@ pub struct Graph {
 }
 
 impl Graph {
+    fn start(&self, traversal: Result<Traversal, GraphError>) -> Query<'_> {
+        Query {
+            graph: self,
+            traversal,
+        }
+    }
+
+    /// Starts at the vertices with these ids, as [`Traversal::v`]: `g.v(["alice"])`.
+    pub fn v(&self, ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Query<'_> {
+        self.start(args(ids).map(Traversal::v))
+    }
+
+    /// Starts at these ids without reading them, as [`Traversal::v_unchecked`].
+    pub fn v_unchecked(&self, ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Query<'_> {
+        self.start(args(ids).map(Traversal::v_unchecked))
+    }
+
+    /// Starts at every vertex whose `key` equals `value`, from the declared equality index,
+    /// as [`Traversal::v_has`]; a refusal comes from the terminal.
+    pub fn v_has(&self, key: impl Arg<PropertyKey>, value: impl Arg<Value>) -> Query<'_> {
+        let start = || Traversal::v_has(&self.indexes, parsed(key)?, parsed(value)?);
+        self.start(start())
+    }
+
+    /// Starts at every vertex whose `key` satisfies `predicate`, from the declared range
+    /// index, as [`Traversal::v_has_where`]: `g.v_has_where("age", gte(18))`.
+    pub fn v_has_where(
+        &self,
+        key: impl Arg<PropertyKey>,
+        predicate: impl Arg<Predicate>,
+    ) -> Query<'_> {
+        let start = || Traversal::v_has_where(&self.indexes, parsed(key)?, parsed(predicate)?);
+        self.start(start())
+    }
+
     /// Adds a vertex, as [`logic::add_vertex`] with the declared indexes. Properties take
     /// plain keys: `[("name", "Alice".into()), ("age", 42.into())]`.
     pub async fn add_vertex<K: Arg<PropertyKey>>(
@@ -309,6 +345,515 @@ impl Graph {
             |w| (self.storage.delete_edge)(w),
         );
         logic::remove_edge(&edge, &self.trees, get, delete).await
+    }
+}
+
+/// A hop's direction, as Gremlin's `Direction`: `to(Out, l)` is `out(l)`. Not the stored
+/// [`domain::Direction`](crate::domain::Direction): `Both` is two hops, never a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Out,
+    In,
+    Both,
+}
+
+/// Gremlin's `P`: a predicate from plain values, built by [`eq`], [`gt`], [`between`], ...
+/// It keeps a parse error (a NaN bound) for the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct P(Result<Predicate, ParseError>);
+
+fn predicate(make: fn(Value) -> Predicate, value: impl Arg<Value>) -> P {
+    P(value.arg().map(make))
+}
+
+/// Equal to `value`.
+pub fn eq(value: impl Arg<Value>) -> P {
+    predicate(Predicate::Eq, value)
+}
+
+/// Of `value`'s type and not equal to it.
+pub fn neq(value: impl Arg<Value>) -> P {
+    predicate(Predicate::Neq, value)
+}
+
+/// Greater than `value`.
+pub fn gt(value: impl Arg<Value>) -> P {
+    predicate(Predicate::Gt, value)
+}
+
+/// Greater than or equal to `value`.
+pub fn gte(value: impl Arg<Value>) -> P {
+    predicate(Predicate::Gte, value)
+}
+
+/// Less than `value`.
+pub fn lt(value: impl Arg<Value>) -> P {
+    predicate(Predicate::Lt, value)
+}
+
+/// Less than or equal to `value`.
+pub fn lte(value: impl Arg<Value>) -> P {
+    predicate(Predicate::Lte, value)
+}
+
+/// From `low` inclusive to `high` exclusive, as Gremlin's `P.between`.
+pub fn between(low: impl Arg<Value>, high: impl Arg<Value>) -> P {
+    P((|| Ok(Predicate::Between(low.arg()?, high.arg()?)))())
+}
+
+impl Arg<Predicate> for P {
+    fn arg(self) -> Result<Predicate, ParseError> {
+        self.0
+    }
+}
+
+/// What `has(key, ..)` tests: equality with a value, or a predicate, as Gremlin overloads
+/// `has`. A value type and a predicate type never coincide, so the choice is unambiguous.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Has {
+    Value(Value),
+    Predicate(Predicate),
+}
+
+macro_rules! has_value {
+    ($($t:ty),*) => {$(
+        impl Arg<Has> for $t {
+            fn arg(self) -> Result<Has, ParseError> {
+                Arg::<Value>::arg(self).map(Has::Value)
+            }
+        }
+    )*};
+}
+
+has_value!(i32, i64, bool, &str, String, Float, f64, Value);
+
+impl Arg<Has> for Predicate {
+    fn arg(self) -> Result<Has, ParseError> {
+        Ok(Has::Predicate(self))
+    }
+}
+
+impl Arg<Has> for P {
+    fn arg(self) -> Result<Has, ParseError> {
+        self.0.map(Has::Predicate)
+    }
+}
+
+/// A plain argument, its parse error as the graph error.
+fn parsed<T>(arg: impl Arg<T>) -> Result<T, GraphError> {
+    arg.arg().map_err(GraphError::Invalid)
+}
+
+/// Plain ids or labels, the first parse error if any.
+fn args<T>(items: impl IntoIterator<Item = impl Arg<T>>) -> Result<Vec<T>, GraphError> {
+    items.into_iter().map(parsed).collect()
+}
+
+/// A traversal started from a [`Graph`], with the first argument error of its steps, and run
+/// by an async terminal (`ids`, `count`, ...) that returns that error before any storage call.
+/// Its traversers sit on vertices or edges, as for [`Traversal`].
+#[must_use = "a traversal does nothing until a terminal is awaited"]
+pub struct Query<'g, At = OnVertex> {
+    graph: &'g Graph,
+    traversal: Result<Traversal<At>, GraphError>,
+}
+
+/// An anonymous traversal (Gremlin's `__`): the body of a `where_`, `not`, `union` branch,
+/// `nearest` or `repeat`. It has no `order` and no `repeat`, as [`Body`] has none.
+#[must_use]
+pub struct Sub<At = OnVertex>(Result<Body<At>, GraphError>);
+
+/// The branches of a [`Query::union`] or [`Sub::union`].
+#[must_use]
+pub struct Branches<At, To>(Result<Union<At, To>, GraphError>);
+
+impl<At, To> Branches<At, To> {
+    /// Adds a branch; `|b| b` is the traverser itself.
+    pub fn branch(self, branch: impl FnOnce(Sub<At>) -> Sub<To>) -> Self {
+        Self(self.0.and_then(|u| {
+            let body = branch(Sub(Ok(Body::empty()))).0?;
+            Ok(u.branch(|_| body))
+        }))
+    }
+}
+
+/// The body built by `sub`, or its first argument error.
+fn sub<At, To>(sub: impl FnOnce(Sub<At>) -> Sub<To>) -> Result<Body<To>, GraphError> {
+    sub(Sub(Ok(Body::empty()))).0
+}
+
+/// The steps on vertices and on edges alike; `$with` names the wrapper up to its kind.
+macro_rules! any_steps {
+    ($($with:tt)*) => {
+        /// Keeps one traverser per element, as [`Traversal::dedup`].
+        pub fn dedup(self) -> Self {
+            self.map(|t| Ok(t.dedup()))
+        }
+
+        /// Keeps `n` traversers, as [`Traversal::limit`].
+        pub fn limit(self, n: usize) -> Self {
+            self.map(|t| Ok(t.limit(n)))
+        }
+
+        /// Keeps the elements with this label.
+        pub fn has_label(self, label: impl Arg<Label>) -> Self {
+            self.map(|t| Ok(t.has_label(parsed(label)?)))
+        }
+
+        /// Keeps the elements whose property `key` equals a value, or satisfies a predicate
+        /// (`has("age", gt(30))`), as [`Traversal::has`] and [`Traversal::has_where`].
+        pub fn has(self, key: impl Arg<PropertyKey>, test: impl Arg<Has>) -> Self {
+            self.map(|t| {
+                let key = parsed(key)?;
+                Ok(match parsed(test)? {
+                    Has::Value(value) => t.has(key, value),
+                    Has::Predicate(predicate) => t.has_where(key, predicate),
+                })
+            })
+        }
+
+        /// Keeps the elements whose property `key` satisfies `predicate`.
+        pub fn has_where(self, key: impl Arg<PropertyKey>, predicate: impl Arg<Predicate>) -> Self {
+            self.map(|t| Ok(t.has_where(parsed(key)?, parsed(predicate)?)))
+        }
+
+        /// Keeps the elements that have the property `key`.
+        pub fn has_key(self, key: impl Arg<PropertyKey>) -> Self {
+            self.map(|t| Ok(t.has_key(parsed(key)?)))
+        }
+
+        /// Keeps the elements that lack the property `key`.
+        pub fn has_not(self, key: impl Arg<PropertyKey>) -> Self {
+            self.map(|t| Ok(t.has_not(parsed(key)?)))
+        }
+
+        /// Keeps the traversers from whose element `body` yields something, as
+        /// [`Traversal::where_`].
+        pub fn where_<To>(self, body: impl FnOnce(Sub<At>) -> Sub<To>) -> Self {
+            self.map(|t| {
+                let body = sub(body)?;
+                Ok(t.where_(|_| body))
+            })
+        }
+
+        /// Keeps the traversers from whose element `body` yields nothing, as [`Traversal::not`].
+        pub fn not<To>(self, body: impl FnOnce(Sub<At>) -> Sub<To>) -> Self {
+            self.map(|t| {
+                let body = sub(body)?;
+                Ok(t.not(|_| body))
+            })
+        }
+
+        /// The results of every branch together, as [`Traversal::union`].
+        pub fn union<To>(
+            self,
+            branches: impl FnOnce(Branches<At, To>) -> Branches<At, To>,
+        ) -> $($with)* To> {
+            self.map(|t| {
+                let union = branches(Branches(Ok(Union::empty()))).0?;
+                Ok(t.union(|_| union))
+            })
+        }
+
+        /// Keeps the traversers whose path visits no element twice.
+        pub fn simple_path(self) -> Self {
+            self.map(|t| Ok(t.simple_path()))
+        }
+    };
+}
+
+/// The steps from vertices; `$edges` is the wrapper on edges.
+macro_rules! vertex_steps {
+    ($edges:ty) => {
+        /// Keeps the vertices with one of these ids, reading nothing, as [`Traversal::has_id`].
+        pub fn has_id(self, ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Self {
+            self.map(|t| Ok(t.has_id(args(ids)?)))
+        }
+
+        /// Moves along the edges of `labels` in `direction`: `out`, `in_` or `both`.
+        pub fn to(self, direction: Direction, labels: impl Arg<Labels>) -> Self {
+            self.map(|t| {
+                let labels = parsed(labels)?;
+                Ok(match direction {
+                    Direction::Out => t.out(labels),
+                    Direction::In => t.in_(labels),
+                    Direction::Both => t.both(labels),
+                })
+            })
+        }
+
+        /// Moves along outgoing edges of `labels`: a label, `None` for all, or [`Labels`].
+        pub fn out(self, labels: impl Arg<Labels>) -> Self {
+            self.to(Direction::Out, labels)
+        }
+
+        /// Moves along incoming edges of `labels`.
+        pub fn in_(self, labels: impl Arg<Labels>) -> Self {
+            self.to(Direction::In, labels)
+        }
+
+        /// Moves along outgoing and incoming edges of `labels`.
+        pub fn both(self, labels: impl Arg<Labels>) -> Self {
+            self.to(Direction::Both, labels)
+        }
+
+        /// Moves onto the edges of `labels` in `direction`: `out_e`, `in_e` or `both_e`.
+        pub fn to_e(self, direction: Direction, labels: impl Arg<Labels>) -> $edges {
+            self.map(|t| {
+                let labels = parsed(labels)?;
+                Ok(match direction {
+                    Direction::Out => t.out_e(labels),
+                    Direction::In => t.in_e(labels),
+                    Direction::Both => t.both_e(labels),
+                })
+            })
+        }
+
+        /// Moves onto the outgoing edges of `labels`.
+        pub fn out_e(self, labels: impl Arg<Labels>) -> $edges {
+            self.to_e(Direction::Out, labels)
+        }
+
+        /// Moves onto the incoming edges of `labels`.
+        pub fn in_e(self, labels: impl Arg<Labels>) -> $edges {
+            self.to_e(Direction::In, labels)
+        }
+
+        /// Moves onto the outgoing and incoming edges of `labels`.
+        pub fn both_e(self, labels: impl Arg<Labels>) -> $edges {
+            self.to_e(Direction::Both, labels)
+        }
+
+        /// Moves onto the outgoing edges of `labels` to `targets`, read by key, as
+        /// [`Traversal::out_e_to`].
+        pub fn out_e_to(
+            self,
+            labels: impl IntoIterator<Item = impl Arg<Label>>,
+            targets: impl IntoIterator<Item = impl Arg<VertexId>>,
+        ) -> $edges {
+            self.map(|t| Ok(t.out_e_to(args(labels)?, args(targets)?)))
+        }
+
+        /// Moves onto the incoming edges of `labels` from `sources`, read by key.
+        pub fn in_e_from(
+            self,
+            labels: impl IntoIterator<Item = impl Arg<Label>>,
+            sources: impl IntoIterator<Item = impl Arg<VertexId>>,
+        ) -> $edges {
+            self.map(|t| Ok(t.in_e_from(args(labels)?, args(sources)?)))
+        }
+
+        /// Moves onto the edges of `labels` either way with `others`, read by key.
+        pub fn both_e_with(
+            self,
+            labels: impl IntoIterator<Item = impl Arg<Label>>,
+            others: impl IntoIterator<Item = impl Arg<VertexId>>,
+        ) -> $edges {
+            self.map(|t| Ok(t.both_e_with(args(labels)?, args(others)?)))
+        }
+
+        /// Moves to those of `targets` an outgoing edge of `labels` leads to, read by key.
+        pub fn out_to(
+            self,
+            labels: impl IntoIterator<Item = impl Arg<Label>>,
+            targets: impl IntoIterator<Item = impl Arg<VertexId>>,
+        ) -> Self {
+            self.map(|t| Ok(t.out_to(args(labels)?, args(targets)?)))
+        }
+
+        /// Moves to those of `sources` an incoming edge of `labels` comes from, read by key.
+        pub fn in_from(
+            self,
+            labels: impl IntoIterator<Item = impl Arg<Label>>,
+            sources: impl IntoIterator<Item = impl Arg<VertexId>>,
+        ) -> Self {
+            self.map(|t| Ok(t.in_from(args(labels)?, args(sources)?)))
+        }
+
+        /// Moves to those of `others` joined by an edge of `labels` either way, read by key.
+        pub fn both_with(
+            self,
+            labels: impl IntoIterator<Item = impl Arg<Label>>,
+            others: impl IntoIterator<Item = impl Arg<VertexId>>,
+        ) -> Self {
+            self.map(|t| Ok(t.both_with(args(labels)?, args(others)?)))
+        }
+
+        /// Moves to each ancestor in the declared tree, as [`Traversal::ancestors`].
+        pub fn ancestors(self, tree: impl Arg<TreeName>) -> Self {
+            self.map(|t| Ok(t.ancestors(parsed(tree)?)))
+        }
+
+        /// Moves to each descendant in the declared tree, of one vertex label or of any
+        /// (`None`), as [`Traversal::descendants`].
+        pub fn descendants(self, tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Self {
+            self.map(|t| Ok(t.descendants(parsed(tree)?, parsed(label)?)))
+        }
+
+        /// Moves to the nearest of the vertex and its ancestors from which `body` yields
+        /// something, as [`Traversal::nearest`].
+        pub fn nearest<To>(
+            self,
+            tree: impl Arg<TreeName>,
+            body: impl FnOnce(Sub) -> Sub<To>,
+        ) -> Self {
+            self.map(|t| {
+                let tree = parsed(tree)?;
+                let body = sub(body)?;
+                Ok(t.nearest(tree, |_| body))
+            })
+        }
+    };
+}
+
+/// The steps from edges; `$vertices` is the wrapper on vertices.
+macro_rules! edge_steps {
+    ($vertices:ty) => {
+        /// Moves to each edge's target.
+        pub fn in_v(self) -> $vertices {
+            self.map(|t| Ok(t.in_v()))
+        }
+
+        /// Moves to each edge's source.
+        pub fn out_v(self) -> $vertices {
+            self.map(|t| Ok(t.out_v()))
+        }
+
+        /// Moves to the end the traverser did not come from.
+        pub fn other_v(self) -> $vertices {
+            self.map(|t| Ok(t.other_v()))
+        }
+
+        /// Moves to both ends, source then target.
+        pub fn both_v(self) -> $vertices {
+            self.map(|t| Ok(t.both_v()))
+        }
+    };
+}
+
+impl<At> Sub<At> {
+    fn map<To>(self, step: impl FnOnce(Body<At>) -> Result<Body<To>, GraphError>) -> Sub<To> {
+        Sub(self.0.and_then(step))
+    }
+
+    any_steps!(Sub<);
+}
+
+impl Sub {
+    vertex_steps!(Sub<OnEdge>);
+}
+
+impl Sub<OnEdge> {
+    edge_steps!(Sub);
+}
+
+impl<'g, At> Query<'g, At> {
+    fn map<To>(
+        self,
+        step: impl FnOnce(Traversal<At>) -> Result<Traversal<To>, GraphError>,
+    ) -> Query<'g, To> {
+        Query {
+            graph: self.graph,
+            traversal: self.traversal.and_then(step),
+        }
+    }
+
+    any_steps!(Query<'g,);
+
+    /// Sorts the traversers by the property `key`, as [`Traversal::order`].
+    pub fn order(self, key: impl Arg<PropertyKey>, order: Order) -> Self {
+        self.map(|t| Ok(t.order(parsed(key)?, order)))
+    }
+}
+
+impl<'g> Query<'g> {
+    vertex_steps!(Query<'g, OnEdge>);
+}
+
+impl<'g> Query<'g, OnEdge> {
+    edge_steps!(Query<'g>);
+}
+
+/// Runs a core terminal over the handle's storage; a key argument goes after the traversal.
+macro_rules! run {
+    ($terminal:path, $query:expr $(, $key:expr)?) => {{
+        let query = $query;
+        let (s, traversal) = (&query.graph.storage, query.traversal?);
+        $terminal(
+            &traversal,
+            $($key,)?
+            |k| (s.query_edges)(k),
+            |keys| (s.get_vertices)(keys),
+            |keys| (s.get_edges)(keys),
+            |k| (s.query_prefix)(k),
+            |r| (s.query_range)(r),
+        )
+        .await
+    }};
+}
+
+impl Query<'_> {
+    /// The ids of the vertices reached, as [`traversal::ids`].
+    pub async fn ids(self) -> Result<Vec<VertexId>, GraphError> {
+        run!(traversal::ids, self)
+    }
+
+    /// The vertices reached, as [`traversal::vertices`].
+    pub async fn vertices(self) -> Result<Vec<Vertex>, GraphError> {
+        run!(traversal::vertices, self)
+    }
+}
+
+impl Query<'_, OnEdge> {
+    /// The edges reached with their properties, as [`traversal::edges`].
+    pub async fn edges(self) -> Result<Vec<EdgeWithProperties>, GraphError> {
+        run!(traversal::edges, self)
+    }
+}
+
+impl<At> Query<'_, At> {
+    /// The path of each traverser, as [`traversal::paths`].
+    pub async fn paths(self) -> Result<Vec<Vec<Element>>, GraphError> {
+        run!(traversal::paths, self)
+    }
+
+    /// The number of traversers, as [`traversal::count`].
+    pub async fn count(self) -> Result<usize, GraphError> {
+        run!(traversal::count, self)
+    }
+
+    /// The value of `key` of each element that has it, as [`traversal::values`].
+    pub async fn values(self, key: impl Arg<PropertyKey>) -> Result<Vec<Value>, GraphError> {
+        let key = parsed(key);
+        run!(traversal::values, self, &key?)
+    }
+
+    /// One row of the values of `keys` per existing element, as [`traversal::value_rows`].
+    pub async fn value_rows(
+        self,
+        keys: impl IntoIterator<Item = impl Arg<PropertyKey>>,
+    ) -> Result<Vec<Vec<Option<Value>>>, GraphError> {
+        let keys = args(keys);
+        run!(traversal::value_rows, self, &keys?)
+    }
+
+    /// How many traversers end on each element, as [`traversal::group_count`].
+    pub async fn group_count(self) -> Result<BTreeMap<Element, usize>, GraphError> {
+        run!(traversal::group_count, self)
+    }
+
+    /// How many traversers end on each label, as [`traversal::group_count_by_label`].
+    pub async fn group_count_by_label(self) -> Result<BTreeMap<Label, usize>, GraphError> {
+        run!(traversal::group_count_by_label, self)
+    }
+
+    /// How many traversers end on each value of `key`, as [`traversal::group_count_by`].
+    pub async fn group_count_by(
+        self,
+        key: impl Arg<PropertyKey>,
+    ) -> Result<BTreeMap<Value, usize>, GraphError> {
+        let key = parsed(key);
+        run!(traversal::group_count_by, self, &key?)
     }
 }
 
@@ -512,5 +1057,626 @@ mod tests {
         let edge = g.update_edge("", "x", "b", [("k", None)]).await;
         assert_eq!(edge, invalid(ParseError::Empty("vertex id")));
         assert_eq!(calls.take(), [0; 7]);
+    }
+    /// Runs `$terminal` of the core on `$traversal` over the handle's storage, as a future.
+    macro_rules! core {
+        ($terminal:path, $g:expr, $traversal:expr $(, $key:expr)?) => {
+            async {
+                let (traversal, s) = ($traversal, &$g.storage);
+                $terminal(
+                    &traversal,
+                    $($key,)?
+                    |k| (s.query_edges)(k),
+                    |keys| (s.get_vertices)(keys),
+                    |keys| (s.get_edges)(keys),
+                    |k| (s.query_prefix)(k),
+                    |r| (s.query_range)(r),
+                )
+                .await
+            }
+        };
+    }
+
+    fn label(l: &str) -> Label {
+        Label::parse(l).unwrap()
+    }
+
+    fn tree(name: &str) -> TreeName {
+        TreeName::parse(name).unwrap()
+    }
+
+    fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
+        items.sort();
+        items
+    }
+
+    fn names(ids: Vec<VertexId>) -> Vec<String> {
+        sorted(ids.iter().map(|id| id.as_str().to_owned()).collect())
+    }
+
+    /// The fixture, written through a handle over counted memory, the counts set back to 0.
+    ///
+    /// People alice (Alice, 42), bob (Bob, 30), carol (Carol, 42) and robot dave (no
+    /// properties); alice knows bob (since 2019) and carol (since 2021), bob and carol know
+    /// dave. Nodes hub (Hub) and room (Room), sensors s1 (S-b), s2 (S-a), s3 (S-c), s4 (S-d):
+    /// hub has room, s1 and s2, room has s3 and s4, in the tree "org" (parent: source).
+    /// "name" is declared for equality, "age" for ranges.
+    async fn fixture(calls: &Arc<Calls>) -> Graph {
+        let has = Labels::from(label("has"));
+        let g = Graph::builder()
+            .storage(counted(&Memory::new(), calls))
+            .indexes(Indexes::from([
+                (key("name"), IndexKind::Equality),
+                (key("age"), IndexKind::Range),
+            ]))
+            .trees(Trees::from([(
+                tree("org"),
+                Tree {
+                    edges: has,
+                    parent: Parent::Source,
+                },
+            )]))
+            .build();
+        let people = [
+            ("alice", "Alice", 42),
+            ("bob", "Bob", 30),
+            ("carol", "Carol", 42),
+        ];
+        for (id, name, age) in people {
+            let properties = [("name", name.into()), ("age", age.into())];
+            g.add_vertex(id, "person", properties).await.unwrap();
+        }
+        g.add_vertex("dave", "robot", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let things = [
+            ("hub", "node", "Hub"),
+            ("room", "node", "Room"),
+            ("s1", "sensor", "S-b"),
+            ("s2", "sensor", "S-a"),
+            ("s3", "sensor", "S-c"),
+            ("s4", "sensor", "S-d"),
+        ];
+        for (id, label, name) in things {
+            g.add_vertex(id, label, [("name", name.into())])
+                .await
+                .unwrap();
+        }
+        let knows = [
+            ("alice", "bob", 2019),
+            ("alice", "carol", 2021),
+            ("bob", "dave", 2022),
+            ("carol", "dave", 2020),
+        ];
+        for (source, target, since) in knows {
+            g.add_edge(source, "knows", target, [("since", since.into())])
+                .await
+                .unwrap();
+        }
+        // Top-down: only a leaf attaches.
+        for (source, target) in [
+            ("hub", "room"),
+            ("hub", "s1"),
+            ("hub", "s2"),
+            ("room", "s3"),
+            ("room", "s4"),
+        ] {
+            let none: [(&str, Value); 0] = [];
+            g.add_edge(source, "has", target, none).await.unwrap();
+        }
+        calls.take();
+        g
+    }
+
+    /// Awaits `front`, then `core`, checking that they make the same storage calls.
+    async fn both<T>(
+        calls: &Calls,
+        front: impl Future<Output = Result<T, GraphError>>,
+        core: impl Future<Output = Result<T, GraphError>>,
+    ) -> (T, T) {
+        let front = front.await.unwrap();
+        let front_calls = calls.take();
+        let core = core.await.unwrap();
+        assert_eq!(front_calls, calls.take());
+        (front, core)
+    }
+
+    /// The ids of `front` and of `core`, by name, with the same calls; returns them.
+    async fn same_ids(
+        calls: &Calls,
+        front: impl Future<Output = Result<Vec<VertexId>, GraphError>>,
+        core: impl Future<Output = Result<Vec<VertexId>, GraphError>>,
+    ) -> Vec<String> {
+        let (front, core) = both(calls, front, core).await;
+        assert_eq!(names(front.clone()), names(core));
+        names(front)
+    }
+
+    /// Given the fixture, when Alice's friends aged 42 give their names, then it is Carol.
+    #[tokio::test]
+    async fn names_of_people_alice_knows_who_are_42() {
+        let g = fixture(&Arc::default()).await;
+        let names = g
+            .v(["alice"])
+            .out("knows")
+            .has("age", 42)
+            .values("name")
+            .await;
+        assert_eq!(names, Ok(vec![Value::from("Carol")]));
+    }
+
+    /// Given the fixture, when the people who know Dave, and those who know Carol (found by
+    /// name), are counted once each, then they are 2 and 1.
+    #[tokio::test]
+    async fn distinct_people_who_know_dave_are_counted() {
+        let g = fixture(&Arc::default()).await;
+        let n = g.v(["dave"]).in_("knows").dedup().count().await;
+        assert_eq!(n, Ok(2));
+        let n = g.v_has("name", "Carol").in_("knows").dedup().count().await;
+        assert_eq!(n, Ok(1));
+    }
+
+    /// Given the fixture, when hub's sensors at any depth are ordered by name and the first 3
+    /// read, then they are s2 (S-a), s1 (S-b) and s3 (S-c), in that order.
+    #[tokio::test]
+    async fn the_first_three_sensors_below_a_node_by_name() {
+        let g = fixture(&Arc::default()).await;
+        let top = g
+            .v(["hub"])
+            .descendants("org", "sensor")
+            .order("name", Order::Asc)
+            .limit(3);
+        let top = top.vertices().await.unwrap();
+        let ids: Vec<&str> = top.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["s2", "s1", "s3"]);
+    }
+
+    /// Given the fixture, then each start reaches the core start with the same result and calls:
+    /// ids (alice, nobody), unchecked ids, the equality index (Bob) and the range index (42).
+    #[tokio::test]
+    async fn starts_reach_the_core() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let ids = g.v(["alice", "nobody"]).ids();
+        let core = core!(traversal::ids, g, Traversal::v([v("alice"), v("nobody")]));
+        assert_eq!(same_ids(&calls, ids, core).await, ["alice"]);
+        let ids = g.v_unchecked(["nobody"]).ids();
+        let core = core!(traversal::ids, g, Traversal::v_unchecked([v("nobody")]));
+        assert_eq!(same_ids(&calls, ids, core).await, ["nobody"]);
+        let ids = g.v_has("name", "Bob").ids();
+        let bob = Traversal::v_has(&g.indexes, key("name"), "Bob".into()).unwrap();
+        assert_eq!(
+            same_ids(&calls, ids, core!(traversal::ids, g, bob)).await,
+            ["bob"]
+        );
+        let ids = g.v_has_where("age", gte(40)).ids();
+        let old = Traversal::v_has_where(&g.indexes, key("age"), Predicate::Gte(40.into()));
+        let core = core!(traversal::ids, g, old.unwrap());
+        assert_eq!(same_ids(&calls, ids, core).await, ["alice", "carol"]);
+    }
+
+    /// Given the fixture, then the hops in each direction, onto edges and back, reach the core
+    /// hops with the same results and calls, and `to` with each direction is its shorthand.
+    #[tokio::test]
+    async fn hops_reach_the_core() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let start = || Traversal::v([v("bob")]);
+        let cases = [
+            (
+                g.v(["bob"]).out("knows"),
+                start().out(label("knows")),
+                vec!["dave"],
+            ),
+            (
+                g.v(["bob"]).in_("knows"),
+                start().in_(label("knows")),
+                vec!["alice"],
+            ),
+            (
+                g.v(["bob"]).both(None),
+                start().both(None),
+                vec!["alice", "dave"],
+            ),
+            (
+                g.v(["bob"]).out_e("knows").in_v(),
+                start().out_e(label("knows")).in_v(),
+                vec!["dave"],
+            ),
+            (
+                g.v(["bob"]).in_e("knows").out_v(),
+                start().in_e(label("knows")).out_v(),
+                vec!["alice"],
+            ),
+            (
+                g.v(["bob"]).both_e(None).other_v(),
+                start().both_e(None).other_v(),
+                vec!["alice", "dave"],
+            ),
+            (
+                g.v(["bob"]).out_e("knows").both_v(),
+                start().out_e(label("knows")).both_v(),
+                vec!["bob", "dave"],
+            ),
+        ];
+        for (front, core, expected) in cases {
+            assert_eq!(
+                same_ids(&calls, front.ids(), core!(traversal::ids, g, core)).await,
+                expected
+            );
+        }
+        for (direction, shorthand) in [
+            (Direction::Out, g.v(["bob"]).out("knows")),
+            (Direction::In, g.v(["bob"]).in_("knows")),
+            (Direction::Both, g.v(["bob"]).both("knows")),
+        ] {
+            let to = g.v(["bob"]).to(direction, "knows").paths();
+            assert_eq!(
+                both(&calls, to, shorthand.paths()).await.0.len(),
+                match direction {
+                    Direction::Both => 2,
+                    _ => 1,
+                }
+            );
+        }
+        for (direction, shorthand) in [
+            (Direction::Out, g.v(["bob"]).out_e("knows")),
+            (Direction::In, g.v(["bob"]).in_e("knows")),
+            (Direction::Both, g.v(["bob"]).both_e("knows")),
+        ] {
+            let (to, short) = both(
+                &calls,
+                g.v(["bob"]).to_e(direction, "knows").paths(),
+                shorthand.paths(),
+            )
+            .await;
+            assert_eq!(sorted(to), sorted(short));
+        }
+    }
+
+    /// Given the fixture, then the hops by key reach the core with the same results and calls.
+    #[tokio::test]
+    async fn hops_by_key_reach_the_core() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let start = || Traversal::v_unchecked([v("bob")]);
+        let knows = || [label("knows")];
+        let cases = [
+            (
+                g.v_unchecked(["bob"]).out_to(["knows"], ["dave", "carol"]),
+                start().out_to(knows(), [v("dave"), v("carol")]),
+                vec!["dave"],
+            ),
+            (
+                g.v_unchecked(["bob"]).in_from(["knows"], ["alice"]),
+                start().in_from(knows(), [v("alice")]),
+                vec!["alice"],
+            ),
+            (
+                g.v_unchecked(["bob"])
+                    .both_with(["knows"], ["alice", "dave"]),
+                start().both_with(knows(), [v("alice"), v("dave")]),
+                vec!["alice", "dave"],
+            ),
+            (
+                g.v_unchecked(["bob"]).out_e_to(["knows"], ["dave"]).in_v(),
+                start().out_e_to(knows(), [v("dave")]).in_v(),
+                vec!["dave"],
+            ),
+            (
+                g.v_unchecked(["bob"])
+                    .in_e_from(["knows"], ["alice"])
+                    .out_v(),
+                start().in_e_from(knows(), [v("alice")]).out_v(),
+                vec!["alice"],
+            ),
+            (
+                g.v_unchecked(["bob"])
+                    .both_e_with(["knows"], ["dave"])
+                    .other_v(),
+                start().both_e_with(knows(), [v("dave")]).other_v(),
+                vec!["dave"],
+            ),
+        ];
+        for (front, core, expected) in cases {
+            assert_eq!(
+                same_ids(&calls, front.ids(), core!(traversal::ids, g, core)).await,
+                expected
+            );
+        }
+    }
+
+    /// Given the people, then each filter reaches the core filter with the same results and
+    /// calls; `has` with a predicate is `has_where`.
+    #[tokio::test]
+    async fn filters_reach_the_core() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let all = ["alice", "bob", "carol", "dave"];
+        let people = || g.v(all);
+        let start = || Traversal::v(all.map(v));
+        let cases = [
+            (
+                people().has_label("robot"),
+                start().has_label(label("robot")),
+                vec!["dave"],
+            ),
+            (
+                people().has("age", 30),
+                start().has(key("age"), 30.into()),
+                vec!["bob"],
+            ),
+            (
+                people().has("age", gt(30)),
+                start().has_where(key("age"), Predicate::Gt(30.into())),
+                vec!["alice", "carol"],
+            ),
+            (
+                people().has_where("age", between(30, 42)),
+                start().has_where(key("age"), Predicate::Between(30.into(), 42.into())),
+                vec!["bob"],
+            ),
+            (
+                people().has_where("name", neq("Bob")),
+                start().has_where(key("name"), Predicate::Neq("Bob".into())),
+                vec!["alice", "carol"],
+            ),
+            (
+                people().has_key("age"),
+                start().has_key(key("age")),
+                vec!["alice", "bob", "carol"],
+            ),
+            (
+                people().has_not("age"),
+                start().has_not(key("age")),
+                vec!["dave"],
+            ),
+            (
+                people().has_id(["bob", "eve"]),
+                start().has_id([v("bob"), v("eve")]),
+                vec!["bob"],
+            ),
+            (
+                people().where_(|b| b.out("knows")),
+                start().where_(|b| b.out(label("knows"))),
+                vec!["alice", "bob", "carol"],
+            ),
+            (
+                people().not(|b| b.in_e("knows")),
+                start().not(|b| b.in_e(label("knows"))),
+                vec!["alice"],
+            ),
+            (
+                g.v(["alice"]).out(None).out(None).dedup(),
+                Traversal::v([v("alice")]).out(None).out(None).dedup(),
+                vec!["dave"],
+            ),
+            (
+                g.v(["alice"]).both(None).both(None).simple_path(),
+                Traversal::v([v("alice")])
+                    .both(None)
+                    .both(None)
+                    .simple_path(),
+                vec!["dave", "dave"],
+            ),
+        ];
+        for (front, core, expected) in cases {
+            let found = same_ids(&calls, front.ids(), core!(traversal::ids, g, core)).await;
+            assert_eq!(found, expected);
+        }
+        let limited = people().limit(3).count();
+        let core = core!(traversal::count, g, start().limit(3));
+        assert_eq!(both(&calls, limited, core).await, (3, 3));
+        let front = people()
+            .has_key("age")
+            .order("name", Order::Desc)
+            .values("name");
+        let core = start().has_key(key("age")).order(key("name"), Order::Desc);
+        let (front, core) = both(
+            &calls,
+            front,
+            core!(traversal::values, g, core, &key("name")),
+        )
+        .await;
+        assert_eq!(front, ["Carol", "Bob", "Alice"].map(Value::from));
+        assert_eq!(front, core);
+    }
+
+    /// Given hub, then a union and the tree steps reach the core with the same results and calls.
+    #[tokio::test]
+    async fn union_and_tree_steps_reach_the_core() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let org = || tree("org");
+        let start = |id: &str| Traversal::v([v(id)]);
+        let cases = [
+            (
+                g.v(["hub"])
+                    .union(|u| u.branch(|b| b).branch(|b| b.out("has").has_label("node"))),
+                start("hub").union(|u| {
+                    u.branch(|b| b)
+                        .branch(|b| b.out(label("has")).has_label(label("node")))
+                }),
+                vec!["hub", "room"],
+            ),
+            (
+                g.v(["s3"]).ancestors("org"),
+                start("s3").ancestors(org()),
+                vec!["hub", "room"],
+            ),
+            (
+                g.v(["hub"]).descendants("org", None),
+                start("hub").descendants(org(), None),
+                vec!["room", "s1", "s2", "s3", "s4"],
+            ),
+            (
+                g.v(["room"]).descendants("org", "sensor"),
+                start("room").descendants(org(), Some(label("sensor"))),
+                vec!["s3", "s4"],
+            ),
+            (
+                g.v(["s3", "s1"]).nearest("org", |b| b.has("name", "Room")),
+                start("s3").nearest(org(), |b| b.has(key("name"), "Room".into())),
+                vec!["room"],
+            ),
+        ];
+        for (front, core, expected) in cases {
+            assert_eq!(
+                same_ids(&calls, front.ids(), core!(traversal::ids, g, core)).await,
+                expected
+            );
+        }
+    }
+
+    /// Given Alice's "knows" edges, then every terminal reaches the core terminal with the same
+    /// result and calls.
+    #[tokio::test]
+    async fn terminals_reach_the_core() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let front = || g.v(["alice"]).out("knows");
+        let core = || Traversal::v([v("alice")]).out(label("knows"));
+        let edges = || g.v(["alice"]).out_e("knows");
+        let core_edges = || Traversal::v([v("alice")]).out_e(label("knows"));
+
+        let (a, b) = both(
+            &calls,
+            front().vertices(),
+            core!(traversal::vertices, g, core()),
+        )
+        .await;
+        let ids = |vs: Vec<Vertex>| sorted(vs.into_iter().map(|v| v.id).collect::<Vec<_>>());
+        assert_eq!(ids(a), ids(b));
+        let (a, b) = both(
+            &calls,
+            edges().edges(),
+            core!(traversal::edges, g, core_edges()),
+        )
+        .await;
+        let since = |es: Vec<EdgeWithProperties>| {
+            sorted(
+                es.into_iter()
+                    .map(|e| e.properties[&key("since")].clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(since(a.clone()), [2019, 2021].map(Value::from));
+        assert_eq!(since(a), since(b));
+        let (a, b) = both(
+            &calls,
+            edges().paths(),
+            core!(traversal::paths, g, core_edges()),
+        )
+        .await;
+        assert_eq!(sorted(a), sorted(b));
+        let (a, b) = both(&calls, front().count(), core!(traversal::count, g, core())).await;
+        assert_eq!((a, b), (2, 2));
+        let (a, b) = both(
+            &calls,
+            front().values("age"),
+            core!(traversal::values, g, core(), &key("age")),
+        )
+        .await;
+        assert_eq!((sorted(a.clone()), a.len()), (sorted(b), 2));
+        let keys = [key("name"), key("nick")];
+        let (a, b) = both(
+            &calls,
+            front().value_rows(["name", "nick"]),
+            core!(traversal::value_rows, g, core(), &keys),
+        )
+        .await;
+        assert_eq!(sorted(a.clone()), sorted(b));
+        assert_eq!(
+            sorted(a),
+            [[Some("Bob".into()), None], [Some("Carol".into()), None]]
+        );
+        let (a, b) = both(
+            &calls,
+            edges().group_count(),
+            core!(traversal::group_count, g, core_edges()),
+        )
+        .await;
+        assert_eq!((a.len(), a), (2, b));
+        let (a, b) = both(
+            &calls,
+            front().group_count_by_label(),
+            core!(traversal::group_count_by_label, g, core()),
+        )
+        .await;
+        assert_eq!((a.clone(), a), (BTreeMap::from([(label("person"), 2)]), b));
+        let (a, b) = both(
+            &calls,
+            front().group_count_by("age"),
+            core!(traversal::group_count_by, g, core(), &key("age")),
+        )
+        .await;
+        assert_eq!(
+            (a.clone(), a),
+            (BTreeMap::from([(30.into(), 1), (42.into(), 1)]), b)
+        );
+    }
+
+    /// Given steps with invalid arguments, then the terminal returns the first error, naming
+    /// the argument, before any storage call; a start the indexes cannot answer likewise.
+    #[tokio::test]
+    async fn the_first_argument_error_is_returned_by_the_terminal() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        fn invalid<T>(e: ParseError) -> Result<T, GraphError> {
+            Err(GraphError::Invalid(e))
+        }
+        let nan = || ParseError::NotFinite(f64::NAN.to_string());
+
+        let two = g
+            .v(["alice"])
+            .out("kn#ows")
+            .has("age", f64::NAN)
+            .values("name")
+            .await;
+        assert_eq!(
+            two,
+            invalid(ParseError::ContainsSeparator("label", "kn#ows".into()))
+        );
+        assert_eq!(
+            g.v(["alice"]).has("age", gt(f64::NAN)).count().await,
+            invalid(nan())
+        );
+        assert_eq!(
+            g.v(["alice", ""]).count().await,
+            invalid(ParseError::Empty("vertex id"))
+        );
+        let inside = g.v(["alice"]).where_(|b| b.out("").out("#")).count().await;
+        assert_eq!(inside, invalid(ParseError::Empty("label")));
+        let branch = g
+            .v(["alice"])
+            .union(|u| u.branch(|b| b).branch(|b| b.has_key("a#")))
+            .ids()
+            .await;
+        assert_eq!(
+            branch,
+            invalid(ParseError::ContainsSeparator("property key", "a#".into()))
+        );
+        let tree = g.v(["s1"]).nearest("", |b| b).ids().await;
+        assert_eq!(tree, invalid(ParseError::Empty("tree name")));
+        assert_eq!(
+            g.v(["alice"]).values("").await,
+            invalid(ParseError::Empty("property key"))
+        );
+        assert_eq!(
+            g.v_has("age", 42).count().await,
+            Err(GraphError::NotIndexed(key("age")))
+        );
+        let between = g.v_has_where("age", between(1, f64::NAN)).count().await;
+        assert_eq!(between, invalid(nan()));
+        assert_eq!(calls.take(), [0; 7]);
+    }
+
+    /// The write futures can move to another thread, as a server's handlers need.
+    #[test]
+    fn write_futures_are_send() {
+        fn send<T: Send>(_: T) {}
+        let g = Graph::builder().storage(Memory::new().storage()).build();
+        send(g.add_vertex("a", "person", [] as [(&str, Value); 0]));
+        send(g.remove_edge("a", "knows", "b"));
     }
 }

@@ -237,6 +237,10 @@ impl Repeat {
 pub struct Union<At, To>(Vec<Vec<Step>>, PhantomData<(At, To)>);
 
 impl<At, To> Union<At, To> {
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new(), PhantomData)
+    }
+
     /// Adds a branch; `|b| b` is the identity, the traverser itself.
     pub fn branch(mut self, branch: impl FnOnce(Body<At>) -> Body<To>) -> Self {
         self.0.push(branch(Body(Vec::new(), PhantomData)).0);
@@ -277,6 +281,10 @@ pub struct Traversal<At = OnVertex> {
 pub struct Body<At = OnVertex>(Vec<Step>, PhantomData<At>);
 
 impl<At> Body<At> {
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new(), PhantomData)
+    }
+
     /// Keeps one traverser at each vertex, or at each edge (source, label, target).
     pub fn dedup(self) -> Self {
         self.then(Step::Dedup)
