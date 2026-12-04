@@ -3,7 +3,13 @@
 //!
 //! Traversers sit on vertices or on edges; the type says which ([`OnVertex`], [`OnEdge`]), so a
 //! step that makes no sense there does not compile. Results are a bag: a vertex reached twice
-//! comes back twice. Their order is unspecified.
+//! comes back twice.
+//!
+//! Result order is unspecified, except after [`Traversal::order`]: it sorts the traversers, and
+//! the steps after it that move none keep their relative order (filters keep it, `dedup` keeps
+//! the first traverser per element, `limit(n)` the first n), so the terminals return them in
+//! that order. A step that moves traversers (`out`, `in_v`, `repeat`, ...) makes it
+//! unspecified again.
 
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
@@ -12,8 +18,8 @@ use std::sync::Arc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Predicate, PropertyKey, Value, Vertex,
-    VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, PropertyKey, Value,
+    Vertex, VertexId,
 };
 use crate::keys::{
     EdgeItem, Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key,
@@ -50,6 +56,7 @@ enum Step {
     Has(PropertyKey, Value),
     HasWhere(PropertyKey, Predicate),
     SimplePath,
+    Order(PropertyKey, Order),
 }
 
 /// Whether an edge step adds the edge to the path: `out_e` does, `out` adds only the vertex
@@ -200,14 +207,24 @@ impl Body<OnEdge> {
 }
 
 impl<At> Traversal<At> {
-    /// Keeps one traverser at each vertex, or at each edge (source, label, target).
+    /// Keeps one traverser at each vertex, or at each edge (source, label, target): the first,
+    /// in the order of a preceding [`order`](Self::order).
     pub fn dedup(self) -> Self {
         self.then(Step::Dedup)
     }
 
-    /// Keeps `n` traversers, unspecified which. Steps before it still read everything they match.
+    /// Keeps `n` traversers: the first n after [`order`](Self::order), so `order(..).limit(n)`
+    /// is a top n; otherwise unspecified which. Steps before it still read everything they match.
     pub fn limit(self, n: usize) -> Self {
         self.then(Step::Limit(n))
+    }
+
+    /// Sorts the traversers by the property `key` of their vertex or edge, stably; one without
+    /// the key is dropped. Values of different types sort by type first (see [`Value`]).
+    /// Vertices are read once per run, as for filters; edges need no storage call.
+    /// Not available in a repeat body.
+    pub fn order(self, key: PropertyKey, order: Order) -> Self {
+        self.then(Step::Order(key, order))
     }
 
     /// Keeps the vertices, or edges, with this label.
@@ -581,7 +598,20 @@ where
         .collect())
 }
 
-/// One step applied to a frontier.
+/// The traversers whose element has a value, stably sorted by it; the others are dropped.
+fn sorted<T>(traversers: Vec<T>, value: impl Fn(&T) -> Option<Value>, order: Order) -> Vec<T> {
+    let mut kept: Vec<(Value, T)> = (traversers.into_iter())
+        .filter_map(|t| Some((value(&t)?, t)))
+        .collect();
+    kept.sort_by(|(a, _), (b, _)| match order {
+        Order::Asc => a.cmp(b),
+        Order::Desc => b.cmp(a),
+    });
+    kept.into_iter().map(|(_, t)| t).collect()
+}
+
+/// One step applied to a frontier. Filters, `dedup` and `limit` keep the frontier's order
+/// (`dedup` the first traverser per element, `limit` the first n): `order` relies on it.
 async fn apply<E, EF, G, GF>(
     step: &Step,
     frontier: Frontier,
@@ -655,6 +685,17 @@ where
             edges.truncate(*n);
             Edges(edges)
         }
+        (Step::Order(key, order), Vertices(ids)) => {
+            load(cache, ids.iter().map(|(id, _)| id), get_vertex_fn).await?;
+            let value =
+                |(id, _): &(VertexId, Path)| cache[id].as_ref()?.properties.get(key).cloned();
+            Vertices(sorted(ids, value, *order))
+        }
+        (Step::Order(key, order), Edges(edges)) => Edges(sorted(
+            edges,
+            |((e, _), _)| e.properties.get(key).cloned(),
+            *order,
+        )),
         (Step::SimplePath, Vertices(ids)) => Vertices(
             ids.into_iter()
                 .filter(|(_, path)| is_simple(path))
@@ -1062,6 +1103,13 @@ mod tests {
 
         /// The ids the traversal ends on, sorted: result order is unspecified.
         async fn ids(&self, traversal: Traversal) -> Vec<String> {
+            let mut found = self.ordered_ids(traversal).await;
+            found.sort();
+            found
+        }
+
+        /// The ids the traversal ends on, as returned: for traversals that end in order.
+        async fn ordered_ids(&self, traversal: Traversal) -> Vec<String> {
             let found = ids(
                 &traversal,
                 |k| self.query_edges(k),
@@ -1071,13 +1119,18 @@ mod tests {
             )
             .await
             .unwrap();
-            let mut found: Vec<String> = found.iter().map(|id| id.as_str().to_owned()).collect();
-            found.sort();
-            found
+            found.iter().map(|id| id.as_str().to_owned()).collect()
         }
 
         /// The edges the traversal ends on, with their properties, sorted by edge.
         async fn edges(&self, traversal: Traversal<OnEdge>) -> Vec<EdgeWithProperties> {
+            let mut found = self.ordered_edges(traversal).await;
+            found.sort_by(|a, b| a.edge.cmp(&b.edge));
+            found
+        }
+
+        /// The edges the traversal ends on, as returned: for traversals that end in order.
+        async fn ordered_edges(&self, traversal: Traversal<OnEdge>) -> Vec<EdgeWithProperties> {
             let found = edges(
                 &traversal,
                 |k| self.query_edges(k),
@@ -1086,9 +1139,13 @@ mod tests {
                 |r| self.range(r),
             )
             .await;
-            let mut found = found.unwrap();
-            found.sort_by(|a, b| a.edge.cmp(&b.edge));
-            found
+            found.unwrap()
+        }
+
+        /// The edges the traversal ends on, as "source label target", as returned.
+        async fn ordered_edge_names(&self, traversal: Traversal<OnEdge>) -> Vec<String> {
+            let found = self.ordered_edges(traversal).await;
+            found.iter().map(|e| edge_name(&e.edge)).collect()
         }
 
         /// The edges the traversal ends on, as "source label target", sorted.
@@ -2507,5 +2564,220 @@ mod tests {
         let bounded = start(&["fay"]).repeat_emit(|b| b.out(knows()), 50);
         assert_eq!(store.ids(bounded).await.len(), 50);
         assert_eq!((store.gets.get(), store.queries.get()), (1, 50));
+    }
+
+    /// Given alice and carol are 42, bob is 30 and dave has no age, when ordered by age, then
+    /// ascending gives bob first and descending last, dave is dropped, and alice and carol,
+    /// tied, keep the order they came in.
+    #[tokio::test]
+    async fn order_sorts_vertices_by_an_integer_property() {
+        let store = Store::new();
+        let people = || start(&["dave", "carol", "bob", "alice"]);
+        assert_eq!(
+            store.ordered_ids(people().order(age(), Order::Asc)).await,
+            vec!["bob", "carol", "alice"]
+        );
+        assert_eq!(
+            store.ordered_ids(people().order(age(), Order::Desc)).await,
+            vec!["carol", "alice", "bob"]
+        );
+    }
+
+    /// Given alice and carol tie at 42, when the same people come in two orders, then the
+    /// tie keeps the incoming order, ascending and descending.
+    #[tokio::test]
+    async fn order_is_stable() {
+        let store = Store::new();
+        let sort = |ids, order| start(ids).order(age(), order);
+        let ac = &["alice", "carol", "bob"];
+        let ca = &["carol", "alice", "bob"];
+        assert_eq!(
+            store.ordered_ids(sort(ac, Order::Asc)).await,
+            vec!["bob", "alice", "carol"]
+        );
+        assert_eq!(
+            store.ordered_ids(sort(ca, Order::Asc)).await,
+            vec!["bob", "carol", "alice"]
+        );
+        assert_eq!(
+            store.ordered_ids(sort(ac, Order::Desc)).await,
+            vec!["alice", "carol", "bob"]
+        );
+        assert_eq!(
+            store.ordered_ids(sort(ca, Order::Desc)).await,
+            vec!["carol", "alice", "bob"]
+        );
+    }
+
+    /// Given the names "a", "a#", "a#b" and "ab", when ordered by name, then they sort
+    /// byte-wise ('#' is below 'b'); z, without a name, is dropped.
+    #[tokio::test]
+    async fn order_sorts_vertices_by_a_string_property() {
+        let store = boundary_people(&Indexes::new()).await;
+        let named = |order| start(&EVERYONE).order(name_key(), order);
+        assert_eq!(
+            store.ordered_ids(named(Order::Asc)).await,
+            vec!["x29", "x30", "x31", "y"]
+        );
+        assert_eq!(
+            store.ordered_ids(named(Order::Desc)).await,
+            vec!["y", "x31", "x30", "x29"]
+        );
+    }
+
+    /// Given ranks of every type under one key, and none on r7, when ordered by rank, then
+    /// bools come first (false, true), then integers (-2, 10), then strings ("B", "b"),
+    /// and r7 is dropped.
+    #[tokio::test]
+    async fn order_sorts_mixed_types_by_type_then_value() {
+        let mut store = Store::new();
+        let ranks = [
+            ("r1", Some(Value::Str("b".into()))),
+            ("r2", Some(Value::Int(10))),
+            ("r3", Some(Value::Bool(true))),
+            ("r4", Some(Value::Int(-2))),
+            ("r5", Some(Value::Bool(false))),
+            ("r6", Some(Value::Str("B".into()))),
+            ("r7", None),
+        ];
+        for (id, rank) in ranks {
+            let record = Record {
+                label: "thing".into(),
+                properties: rank.map(|r| ("rank".to_owned(), r)).into_iter().collect(),
+                degree: 0,
+                revision: 0,
+            };
+            store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
+        }
+        let rank = PropertyKey::parse("rank").unwrap();
+        let all = || start(&["r1", "r2", "r3", "r4", "r5", "r6", "r7"]);
+        assert_eq!(
+            store
+                .ordered_ids(all().order(rank.clone(), Order::Asc))
+                .await,
+            vec!["r5", "r3", "r4", "r2", "r6", "r1"]
+        );
+        assert_eq!(
+            store.ordered_ids(all().order(rank, Order::Desc)).await,
+            vec!["r1", "r6", "r2", "r4", "r3", "r5"]
+        );
+    }
+
+    /// Given alice and carol are 42 and bob 30, when ordered by age descending and limited
+    /// to 2, then the two oldest come back in order: a top n. On edges, the two earliest
+    /// knows edges by since.
+    #[tokio::test]
+    async fn order_then_limit_keeps_the_first_n() {
+        let store = Store::new();
+        let oldest = start(&["bob", "alice", "carol"])
+            .order(age(), Order::Desc)
+            .limit(2);
+        assert_eq!(store.ordered_ids(oldest).await, vec!["alice", "carol"]);
+        let earliest = start(&["alice", "bob", "carol", "eve"])
+            .out_e(knows())
+            .order(since(), Order::Asc)
+            .limit(2);
+        assert_eq!(
+            store.ordered_edge_names(earliest).await,
+            vec!["alice knows bob", "eve knows eve"]
+        );
+    }
+
+    /// Given ages ordered ascending, when has_label, has_where and simple_path follow, then
+    /// the survivors keep the sorted order; on edges, has_label keeps it too.
+    #[tokio::test]
+    async fn order_then_a_filter_keeps_the_order() {
+        let store = Store::new();
+        let filtered = start(&["alice", "dave", "carol", "bob"])
+            .order(age(), Order::Asc)
+            .has_label(label("person"))
+            .has_where(age(), Predicate::Gte(Value::Int(0)))
+            .simple_path();
+        assert_eq!(
+            store.ordered_ids(filtered).await,
+            vec!["bob", "alice", "carol"]
+        );
+        let edges = start(&["alice"])
+            .out_e(None)
+            .order(since(), Order::Desc)
+            .has_label(knows());
+        assert_eq!(
+            store.ordered_edge_names(edges).await,
+            vec!["alice knows carol", "alice knows bob"]
+        );
+    }
+
+    /// Given bob (30) and alice (42) are started from twice, with carol (42) between, when
+    /// ordered ascending, then the order is bob, bob, alice, carol, alice; dedup keeps the
+    /// first per vertex, so alice stays before carol.
+    #[tokio::test]
+    async fn order_then_dedup_keeps_the_first_traverser_per_element() {
+        let store = Store::new();
+        let once = start(&["bob", "alice", "carol", "bob", "alice"])
+            .order(age(), Order::Asc)
+            .dedup();
+        assert_eq!(store.ordered_ids(once).await, vec!["bob", "alice", "carol"]);
+    }
+
+    /// Given the knows edges since 2019 (alice-bob), 2021 (alice-carol), 2022 (bob-dave),
+    /// the text "2020" (carol-dave) and 2020 (eve-eve), and alice likes dave without since,
+    /// when ordered by since, then integers sort numerically before the text, the likes edge
+    /// is dropped, and no vertex is read beyond the five starts.
+    #[tokio::test]
+    async fn order_sorts_edges_by_an_edge_property_without_reading_vertices() {
+        let store = Store::new();
+        let everyone = || start(&["alice", "bob", "carol", "dave", "eve"]).out_e(None);
+        assert_eq!(
+            store
+                .ordered_edge_names(everyone().order(since(), Order::Asc))
+                .await,
+            vec![
+                "alice knows bob",
+                "eve knows eve",
+                "alice knows carol",
+                "bob knows dave",
+                "carol knows dave"
+            ]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (5, 5));
+
+        let store = Store::new();
+        assert_eq!(
+            store
+                .ordered_edge_names(everyone().order(since(), Order::Desc))
+                .await,
+            vec![
+                "carol knows dave",
+                "bob knows dave",
+                "alice knows carol",
+                "eve knows eve",
+                "alice knows bob"
+            ]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (5, 5));
+    }
+
+    /// Given alice is started from twice and her three neighbours are each reached twice,
+    /// when two orders and the vertices terminal follow, then alice, bob, carol and dave are
+    /// each read once and alice queried once; dave, without an age, is dropped.
+    #[tokio::test]
+    async fn order_on_vertices_reads_each_vertex_once() {
+        let store = Store::new();
+        let sorted = start(&["alice", "alice"])
+            .out(None)
+            .order(age(), Order::Asc)
+            .order(age(), Order::Desc);
+        let found = vertices(
+            &sorted,
+            |k| store.query_edges(k),
+            |k| store.get(k),
+            |k| store.query(k),
+            |r| store.range(r),
+        )
+        .await
+        .unwrap();
+        let found: Vec<&str> = found.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(found, vec!["carol", "carol", "bob", "bob"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (4, 1));
     }
 }

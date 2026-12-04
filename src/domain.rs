@@ -142,6 +142,13 @@ impl Predicate {
     }
 }
 
+/// The direction of a sort, as Gremlin's `Order.asc` and `Order.desc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Asc,
+    Desc,
+}
+
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Edge {
