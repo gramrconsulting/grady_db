@@ -6,13 +6,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
-use aws_sdk_dynamodb::client::Waiters;
-use aws_sdk_dynamodb::types::{
-    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, PutRequest,
-    ScalarAttributeType, WriteRequest,
-};
-use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
-use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
+use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use graph_ddb::domain::{
     Direction, Edge, EdgeWithProperties, IndexKind, Indexes, Label, Order, Predicate, Properties,
     PropertyKey, Value, Vertex, VertexId,
@@ -31,9 +25,8 @@ use graph_ddb::logic::{
 };
 use graph_ddb::traversal::{self, Element, Traversal, ids, vertices};
 
-/// The table every test shares: the tests keep apart by namespace, not by table.
-/// test-aws.sh deletes it afterwards.
-const TABLE: &str = "graph-ddb-test";
+mod common;
+use common::{TABLE, emulator_client, ensure_table};
 
 /// A client and the shared table, with a namespace for this test and run. The client can only
 /// reach a local emulator, unless `emulator/test-aws.sh` asked for real DynamoDB.
@@ -62,32 +55,6 @@ async fn shared_table(test: &str) -> (Client, String) {
     (client, TABLE.to_owned())
 }
 
-async fn emulator_client() -> Client {
-    let endpoint = std::env::var("AWS_ENDPOINT_URL")
-        .expect("AWS_ENDPOINT_URL is not set: run these tests with emulator/test.sh");
-    assert!(
-        endpoint.starts_with("https://127.0.0.1:"),
-        "refusing to run against {endpoint}: only a local emulator is allowed"
-    );
-    // The Rust SDK does not read AWS_CA_BUNDLE; trust only the emulator's certificate.
-    let ca = std::fs::read(std::env::var("AWS_CA_BUNDLE").expect("AWS_CA_BUNDLE is not set"))
-        .expect("the emulator's ca.pem is not readable");
-    let tls_context = TlsContext::builder()
-        .with_trust_store(TrustStore::empty().with_pem_certificate(ca))
-        .build()
-        .unwrap();
-    let http_client = aws_smithy_http_client::Builder::new()
-        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
-        .tls_context(tls_context)
-        .build_https();
-    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-        .endpoint_url(endpoint)
-        .http_client(http_client)
-        .load()
-        .await;
-    Client::new(&config)
-}
-
 /// Writes raw items in one batch. Real DynamoDB throttles a new table and hands part of a
 /// batch back, so the unprocessed part is sent again until none is left.
 async fn write_all(client: &Client, table: &str, writes: Vec<WriteRequest>) {
@@ -105,44 +72,6 @@ async fn write_all(client: &Client, table: &str, writes: Vec<WriteRequest>) {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-}
-
-/// The table the library expects: string `pk` and `sk`, on-demand. Tests start in parallel, so
-/// a table that already exists or is being created counts as created.
-async fn ensure_table(client: &Client) {
-    let mut request = client
-        .create_table()
-        .table_name(TABLE)
-        .billing_mode(BillingMode::PayPerRequest);
-    for (name, key_type) in [("pk", KeyType::Hash), ("sk", KeyType::Range)] {
-        request = request
-            .attribute_definitions(
-                AttributeDefinition::builder()
-                    .attribute_name(name)
-                    .attribute_type(ScalarAttributeType::S)
-                    .build()
-                    .unwrap(),
-            )
-            .key_schema(
-                KeySchemaElement::builder()
-                    .attribute_name(name)
-                    .key_type(key_type)
-                    .build()
-                    .unwrap(),
-            );
-    }
-    if let Err(e) = request.send().await {
-        let in_use = e
-            .as_service_error()
-            .is_some_and(|e| e.is_resource_in_use_exception());
-        assert!(in_use, "creating {TABLE} failed: {e:?}");
-    }
-    client
-        .wait_until_table_exists()
-        .table_name(TABLE)
-        .wait(Duration::from_secs(60))
-        .await
-        .unwrap();
 }
 
 thread_local! {
