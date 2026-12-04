@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
+use futures_util::{StreamExt, stream};
 use graph_ddb::domain::{
     Direction, Edge, EdgeWithProperties, IndexKind, Indexes, Label, Order, Parent, Predicate,
     Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
@@ -1650,4 +1651,84 @@ async fn detaching_a_leaf_removes_its_tree_state() {
         closure(&client, &table, "zeta", None).await,
         Vec::<String>::new()
     );
+}
+
+/// Given acme has_site north, north has_building hall and hall has_sensor m1 in DynamoDB, when
+/// ancestors and descendants are taken, then m1's ancestors are hall, north and acme, acme's
+/// descendants hall, m1 and north (m1 alone among sensors); with m1 detached, neither has m1.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn tree_steps_read_the_tree_state() {
+    let (client, table) = plant("tree-steps").await;
+    let sensor = edge("hall", "has_sensor", "m1");
+    for e in [
+        edge("acme", "has_site", "north"),
+        edge("north", "has_building", "hall"),
+        sensor.clone(),
+    ] {
+        attach(&client, &table, &e).await.unwrap();
+    }
+    let from = |id: &str| Traversal::v_unchecked([v(id)]);
+    let sensors = || Some(Label::parse("sensor").unwrap());
+    let run = async |traversal: Traversal| run_ids(&client, &table, &traversal).await;
+
+    let up = from("m1").ancestors(org());
+    assert_eq!(run(up.clone()).await, ["acme", "hall", "north"].map(v));
+    let down = from("acme").descendants(org(), None);
+    assert_eq!(run(down.clone()).await, ["hall", "m1", "north"].map(v));
+    let below = from("acme").descendants(org(), sensors());
+    assert_eq!(run(below.clone()).await, [v("m1")]);
+
+    detach(&client, &table, &sensor).await.unwrap();
+    assert_eq!(run(up).await, []);
+    assert_eq!(run(down).await, ["hall", "north"].map(v));
+    assert_eq!(run(below).await, []);
+}
+
+/// Given a hub with 1,200 sensors attached in DynamoDB, their ids about 900 bytes long, when
+/// the hub's descendants are taken, then all come back, although they span several 1 MB
+/// query pages.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn descendants_beyond_one_query_page_are_all_read() {
+    let (client, table) = shared_table("tree-paging").await;
+    let sensors: Vec<String> = (0..1200)
+        .map(|i| format!("{i:04}{}", "s".repeat(900)))
+        .collect();
+    add_v(&client, &table, &vertex("hub", "building", &[]))
+        .await
+        .unwrap();
+    let added: Vec<_> = stream::iter(&sensors)
+        .map(|id| async {
+            add_v(&client, &table, &vertex(id, "sensor", &[])).await?;
+            // Attaches to one hub update its child count, so concurrent ones may conflict.
+            loop {
+                match attach(&client, &table, &edge("hub", "has_sensor", id)).await {
+                    Err(GraphError::Conflict) => continue,
+                    result => return result,
+                }
+            }
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    added.into_iter().collect::<Result<(), _>>().unwrap();
+    let partition = closure_prefix(&org(), &v("hub"), None).pk;
+    let first_page = client
+        .query()
+        .table_name(&table)
+        .key_condition_expression("pk = :pk")
+        .expression_attribute_values(":pk", AttributeValue::S(partition))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        first_page.last_evaluated_key().is_some(),
+        "the closure items must span several pages for this test to mean anything"
+    );
+
+    let below = Traversal::v_unchecked([v("hub")]).descendants(org(), None);
+    let found = run_ids(&client, &table, &below).await;
+    let expected: Vec<VertexId> = sensors.iter().map(|s| v(s)).collect();
+    assert_eq!(found, expected);
 }

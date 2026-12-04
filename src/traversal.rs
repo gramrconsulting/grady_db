@@ -23,8 +23,9 @@ use crate::domain::{
     Select, TreeName, Value, Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeItem, Key, KeyRange, Record, edge_label_prefix, edge_prefix, index_prefix, range_of,
-    vertex_from_index_key, vertex_from_range_key,
+    EdgeItem, Key, KeyRange, Record, closure_prefix, descendant_from_closure_key,
+    edge_label_prefix, edge_prefix, index_prefix, range_of, vertex_from_index_key,
+    vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -88,6 +89,8 @@ enum Step {
     Order(PropertyKey, Order),
     /// From each vertex to each of its ancestors in the tree.
     Ancestors(TreeName),
+    /// From each vertex to each of its descendants in the tree, of one vertex label or all.
+    Descendants(TreeName, Option<Label>),
 }
 
 /// Whether an edge step adds the edge to the path: `out_e` does, `out` adds only the vertex
@@ -358,6 +361,11 @@ impl Body {
     pub fn ancestors(self, tree: TreeName) -> Self {
         self.then(Step::Ancestors(tree))
     }
+
+    /// Moves to each descendant in `tree` (see [`Traversal::descendants`]).
+    pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Descendants(tree, label))
+    }
 }
 
 impl Body<OnEdge> {
@@ -618,6 +626,14 @@ impl Traversal {
     /// only the ancestor reached.
     pub fn ancestors(self, tree: TreeName) -> Self {
         self.then(Step::Ancestors(tree))
+    }
+
+    /// Moves each traverser to each descendant of its vertex in the declared tree `tree`, of
+    /// the vertex label `label` or of any: one query of the tree's closure items per distinct
+    /// vertex, however deep the subtree, and no vertex read. The path records only the
+    /// descendant reached.
+    pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Descendants(tree, label))
     }
 }
 
@@ -886,6 +902,39 @@ where
     Ok(traversers.collect())
 }
 
+/// Each traverser replaced by the descendants of its vertex in `tree`, of `label` or any. Each
+/// distinct vertex is queried once, however many traversers sit on it.
+async fn descend<Q, QF>(
+    frontier: &[(VertexId, Path)],
+    tree: &TreeName,
+    label: Option<&Label>,
+    query_prefix_fn: &Q,
+) -> Result<Vec<(VertexId, Path)>, GraphError>
+where
+    Q: Fn(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let found: HashMap<&VertexId, Vec<VertexId>> =
+        stream::iter(distinct(frontier.iter().map(|(id, _)| id)))
+            .map(|vertex| async move {
+                let prefix = closure_prefix(tree, vertex, label);
+                let keys = query_prefix_fn(prefix).await.map_err(storage)?;
+                let descendants = (keys.into_iter())
+                    .map(|k| descendant_from_closure_key(&k).ok_or(GraphError::CorruptKey(k)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, GraphError>((vertex, descendants))
+            })
+            .buffer_unordered(CONCURRENCY)
+            .try_collect()
+            .await?;
+    let mut reached = Vec::new();
+    for (id, path) in frontier {
+        let reach = |d: &VertexId| (d.clone(), visit(path, || Element::Vertex(d.clone())));
+        reached.extend(found[id].iter().map(reach));
+    }
+    Ok(reached)
+}
+
 /// The label and properties of each traverser's element, in order; a vertex that does not
 /// exist is left out. Vertices are read through the cache, edges carry their own.
 async fn described<G, GF>(
@@ -957,11 +1006,12 @@ fn sorted<T>(traversers: Vec<T>, value: impl Fn(&T) -> Option<Value>, order: Ord
 
 /// One step applied to a frontier. Filters, `dedup` and `limit` keep the frontier's order
 /// (`dedup` the first traverser per element, `limit` the first n): `order` relies on it.
-async fn apply<E, EF, G, GF>(
+async fn apply<E, EF, G, GF, Q, QF>(
     step: &Step,
     frontier: Frontier,
     query_edges_fn: &E,
     get_vertices_fn: &G,
+    query_prefix_fn: &Q,
     cache: &mut Cache,
 ) -> Result<Frontier, GraphError>
 where
@@ -969,6 +1019,8 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: Fn(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     use Frontier::{Edges, Vertices};
     if frontier.is_empty() {
@@ -1031,7 +1083,14 @@ where
             for branch in branches {
                 let mut reached = frontier.clone();
                 for step in branch {
-                    let next = apply(step, reached, query_edges_fn, get_vertices_fn, cache);
+                    let next = apply(
+                        step,
+                        reached,
+                        query_edges_fn,
+                        get_vertices_fn,
+                        query_prefix_fn,
+                        cache,
+                    );
                     reached = Box::pin(next).await?;
                 }
                 found.push(reached);
@@ -1039,10 +1098,28 @@ where
             joined(found)
         }
         (Step::Where(sub), frontier) => {
-            sifted(sub, true, frontier, query_edges_fn, get_vertices_fn, cache).await?
+            sifted(
+                sub,
+                true,
+                frontier,
+                query_edges_fn,
+                get_vertices_fn,
+                query_prefix_fn,
+                cache,
+            )
+            .await?
         }
         (Step::Not(sub), frontier) => {
-            sifted(sub, false, frontier, query_edges_fn, get_vertices_fn, cache).await?
+            sifted(
+                sub,
+                false,
+                frontier,
+                query_edges_fn,
+                get_vertices_fn,
+                query_prefix_fn,
+                cache,
+            )
+            .await?
         }
         (Step::Order(key, order), Vertices(ids)) => {
             load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
@@ -1064,6 +1141,9 @@ where
                 above.extend((ancestors.into_iter().flatten()).map(|a| reach(a.clone(), path)));
             }
             Vertices(above)
+        }
+        (Step::Descendants(tree, label), Vertices(ids)) => {
+            Vertices(descend(&ids, tree, label.as_ref(), query_prefix_fn).await?)
         }
         (Step::SimplePath, Vertices(ids)) => Vertices(
             ids.into_iter()
@@ -1131,12 +1211,13 @@ fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usiz
 /// direction it was reached in), its index as the origin of its path; all of them go through
 /// `sub` step by step, so an element whose sub-traversers are gone is decided and costs no
 /// further call.
-async fn sifted<E, EF, G, GF>(
+async fn sifted<E, EF, G, GF, Q, QF>(
     sub: &[Step],
     wanted: bool,
     frontier: Frontier,
     query_edges_fn: &E,
     get_vertices_fn: &G,
+    query_prefix_fn: &Q,
     cache: &mut Cache,
 ) -> Result<Frontier, GraphError>
 where
@@ -1144,6 +1225,8 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: Fn(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let (origins, firsts) = match &frontier {
         Frontier::Vertices(ids) => numbered(ids.iter().map(|(id, _)| id)),
@@ -1177,7 +1260,15 @@ where
         if reached.is_empty() {
             break;
         }
-        reached = Box::pin(apply(step, reached, query_edges_fn, get_vertices_fn, cache)).await?;
+        reached = Box::pin(apply(
+            step,
+            reached,
+            query_edges_fn,
+            get_vertices_fn,
+            query_prefix_fn,
+            cache,
+        ))
+        .await?;
     }
     let reached: HashSet<usize> = reached.origins();
     let mut keep = origins.into_iter().map(|o| reached.contains(&o) == wanted);
@@ -1192,12 +1283,13 @@ where
 }
 
 /// A repeat stage: the body applied round after round to `start`, as `repeat` says.
-async fn looped<E, EF, G, GF>(
+async fn looped<E, EF, G, GF, Q, QF>(
     body: &[Step],
     repeat: &Repeat,
     start: Vec<(VertexId, Path)>,
     query_edges_fn: &E,
     get_vertices_fn: &G,
+    query_prefix_fn: &Q,
     cache: &mut Cache,
 ) -> Result<Vec<(VertexId, Path)>, GraphError>
 where
@@ -1205,6 +1297,8 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: Fn(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let mut taken = HashSet::new();
     let mut fresh = |traversers: Vec<(VertexId, Path)>| match repeat.once {
@@ -1224,7 +1318,15 @@ where
         }
         let mut frontier = Frontier::Vertices(current);
         for step in body {
-            frontier = apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
+            frontier = apply(
+                step,
+                frontier,
+                query_edges_fn,
+                get_vertices_fn,
+                query_prefix_fn,
+                cache,
+            )
+            .await?;
         }
         current = fresh(frontier.vertices());
         match &repeat.ends {
@@ -1252,7 +1354,7 @@ async fn run<At, E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: &E,
     get_vertices_fn: &G,
-    query_prefix_fn: Q,
+    query_prefix_fn: &Q,
     query_range_fn: R,
     cache: &mut Cache,
     track: bool,
@@ -1262,7 +1364,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1300,11 +1402,27 @@ where
     for stage in &traversal.stages {
         match stage {
             Stage::Step(step) => {
-                frontier = apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
+                frontier = apply(
+                    step,
+                    frontier,
+                    query_edges_fn,
+                    get_vertices_fn,
+                    query_prefix_fn,
+                    cache,
+                )
+                .await?;
             }
             Stage::Repeat { body, repeat } => {
                 let start = frontier.vertices();
-                let found = looped(body, repeat, start, query_edges_fn, get_vertices_fn, cache);
+                let found = looped(
+                    body,
+                    repeat,
+                    start,
+                    query_edges_fn,
+                    get_vertices_fn,
+                    query_prefix_fn,
+                    cache,
+                );
                 frontier = Frontier::Vertices(found.await?);
             }
         }
@@ -1315,9 +1433,10 @@ where
 /// Runs `traversal` and returns the ids of the vertices it ends on. `query_edges_fn` is the
 /// storage closure of `logic::edges`; `get_vertices_fn` takes at most 100 distinct vertex
 /// keys and returns the records of those that exist, each with its key. Both are called many
-/// times, never with no key. `query_prefix_fn` returns every key under a prefix and
-/// `query_range_fn` every key of a [`KeyRange`]; each is called at most once, for an index
-/// or a range start.
+/// times, never with no key. `query_prefix_fn` returns every key under a prefix (all of the
+/// partition for an empty one): for an index start and once per vertex of a `descendants`
+/// step. `query_range_fn` returns every key of a [`KeyRange`], called at most once, for a
+/// range start.
 pub async fn ids<E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal,
     query_edges_fn: E,
@@ -1330,7 +1449,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1340,7 +1459,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1362,7 +1481,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1372,7 +1491,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1400,7 +1519,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1410,7 +1529,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1439,7 +1558,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1449,7 +1568,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         true,
@@ -1472,7 +1591,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1482,7 +1601,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1508,7 +1627,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1518,7 +1637,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1546,7 +1665,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1556,7 +1675,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1586,7 +1705,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1596,7 +1715,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1630,7 +1749,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1640,7 +1759,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1670,7 +1789,7 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    Q: FnOnce(Key) -> QF,
+    Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
@@ -1680,7 +1799,7 @@ where
         traversal,
         &query_edges_fn,
         &get_vertices_fn,
-        query_prefix_fn,
+        &query_prefix_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -4856,5 +4975,98 @@ mod tests {
         );
         let twice = unchecked(&["m1"]).repeat(|b| b.ancestors(org()), 2);
         assert_eq!(store.ids(twice).await, vec!["acme", "acme", "north"]);
+    }
+
+    fn sensor() -> Option<Label> {
+        Some(label("sensor"))
+    }
+
+    /// Given the plant, when acme, acme again and north move to their descendants in org, then
+    /// acme reaches all six vertices below it twice and north hall, m1 and m2: one query per
+    /// distinct start and no vertex read. A leaf, a missing vertex or another tree yields nothing.
+    #[tokio::test]
+    async fn descendants_are_one_query_per_distinct_start() {
+        let store = Store::with_tree();
+        let below = ["hall", "m1", "m2", "m3", "north", "south"];
+        let mut expected: Vec<&str> = [&below[..], &below[..], &["hall", "m1", "m2"]].concat();
+        expected.sort();
+        let found = store
+            .ids(unchecked(&["acme", "acme", "north"]).descendants(org(), None))
+            .await;
+        assert_eq!(found, expected);
+        assert_eq!((store.queries.get(), store.gets.get()), (2, 0));
+
+        let store = Store::with_tree();
+        let nothing = unchecked(&["m1", "ghost"]).descendants(org(), None);
+        assert_eq!(store.ids(nothing).await, Vec::<String>::new());
+        let other = TreeName::parse("meters").unwrap();
+        assert_eq!(
+            store
+                .ids(unchecked(&["acme"]).descendants(other, None))
+                .await,
+            Vec::<String>::new()
+        );
+    }
+
+    /// Given the plant, when acme's descendants are restricted to sensors and to sites, then
+    /// they are m1, m2 and m3, and north and south: one query each.
+    #[tokio::test]
+    async fn descendants_of_one_label_are_one_prefix_query() {
+        let store = Store::with_tree();
+        assert_eq!(
+            store
+                .ids(unchecked(&["acme"]).descendants(org(), sensor()))
+                .await,
+            vec!["m1", "m2", "m3"]
+        );
+        let sites = unchecked(&["acme"]).descendants(org(), Some(label("site")));
+        assert_eq!(store.ids(sites).await, vec!["north", "south"]);
+        assert_eq!(store.queries.get(), 2);
+    }
+
+    /// Given the plant, when north's descendants are taken, then each path is north and the
+    /// descendant reached.
+    #[tokio::test]
+    async fn the_path_of_a_descendant_holds_only_the_descendant_reached() {
+        let store = Store::with_tree();
+        assert_eq!(
+            store
+                .paths(unchecked(&["north"]).descendants(org(), None))
+                .await,
+            vec!["north > hall", "north > m1", "north > m2"]
+        );
+    }
+
+    /// Given the plant (m1 and m3 active, m2 not), when descendants are taken in a not, a union
+    /// branch and a repeat body, then: the site without an inactive sensor is south; north with
+    /// its subtree is north, hall, m1, m2; the sensors of m3's site are m3; the active sensors
+    /// under acme are m1 and m3.
+    #[tokio::test]
+    async fn descendants_work_in_sub_traversals_unions_and_repeats() {
+        let store = Store::with_tree();
+        let active = || PropertyKey::parse("active").unwrap();
+        let inactive = |b: Body| b.descendants(org(), sensor()).has_not(active());
+        assert_eq!(
+            store
+                .ids(unchecked(&["north", "south"]).not(inactive))
+                .await,
+            vec!["south"]
+        );
+        let subtree =
+            unchecked(&["north"]).union(|u| u.branch(|b| b).branch(|b| b.descendants(org(), None)));
+        assert_eq!(store.ids(subtree).await, vec!["hall", "m1", "m2", "north"]);
+        let site = |b: Body| {
+            b.ancestors(org())
+                .has_label(label("site"))
+                .descendants(org(), sensor())
+        };
+        assert_eq!(
+            store.ids(unchecked(&["m3"]).repeat(site, 1)).await,
+            vec!["m3"]
+        );
+        let on = unchecked(&["acme"])
+            .descendants(org(), sensor())
+            .has(active(), Value::Bool(true));
+        assert_eq!(store.ids(on).await, vec!["m1", "m3"]);
     }
 }
