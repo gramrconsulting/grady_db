@@ -27,7 +27,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 
 ## The emulator
 
-- The emulator is AWS Emulator (github.com/aws/aws-emulator), built from `emulator/Dockerfile`; AWS publishes no image. `emulator/start.sh` builds it on first use, turns telemetry off and runs the container `graph-ddb-emulator-9297` on `127.0.0.1:9297` with a 2 GB memory limit.
+- The emulator is AWS Emulator (github.com/aws/aws-emulator), built from `emulator/Dockerfile`; AWS publishes no image. `emulator/start.sh` builds it on first use, turns telemetry off and runs the container `grady-db-emulator-9297` on `127.0.0.1:9297` with a 2 GB memory limit.
 - Start it in the background with `setsid emulator/start.sh >/dev/null 2>&1 &` and wait for `~/.aws/emulator/9297/ca.pem`.
 - `emulator/test.sh` unsets real credentials, points `AWS_ENDPOINT_URL` at the emulator and uses the emulator's own credentials and CA bundle.
 - The test client (`tests/common/mod.rs`, `emulator_client`) refuses any endpoint other than `https://127.0.0.1:`.
@@ -35,7 +35,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 
 ## The shared test table and namespaces
 
-- All adapter tests share one table, `graph-ddb-test` (`TABLE` in `tests/common/mod.rs`): string `pk` and `sk`, on demand.
+- All adapter tests share one table, `grady-db-test` (`TABLE` in `tests/common/mod.rs`): string `pk` and `sk`, on demand.
 - `emulator/test.sh` deletes that table in the emulator before each run and waits until it is gone.
 - Each test starts with `shared_table(name)`. It creates the table if missing (`ResourceInUseException` counts as success, since tests start in parallel), waits until the table is active (`ensure_table`) and sets the test's namespace. No test deletes the table.
 - A table is `CREATING` right after `CreateTable`; `ensure_table` waits for it.
@@ -48,7 +48,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 
 ## Real DynamoDB
 
-- `emulator/test-aws.sh <profile> <region>` runs `tests/emulator.rs` against real DynamoDB. It sets `GRAPH_DDB_REAL_AWS=1`, the only way the tests leave the emulator, creates the on-demand table `graph-ddb-test` and deletes it afterwards. It costs a little money.
+- `emulator/test-aws.sh <profile> <region>` runs `tests/emulator.rs` against real DynamoDB. It sets `GRADY_DB_REAL_AWS=1`, the only way the tests leave the emulator, creates the on-demand table `grady-db-test` and deletes it afterwards. It costs a little money.
 - Run it before relying on behaviour the emulator might not share. All adapter tests passed on real DynamoDB on 2026-12-04.
 - Consistency: the emulator reads every write; real DynamoDB's eventually consistent reads may lag. The adapter tests read with `Read::Strong`; the graph handle tests, whose queries read eventually, assert with `assert_eventually`. The hierarchy test runs only on the emulator.
 - Apart from this script and the read-only export below, nothing touches real AWS.
@@ -79,6 +79,6 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 ## Lessons learned
 
 - **Throttling.** Real DynamoDB throttles a new on-demand table (`TableWriteKeyRangeThroughputExceeded`): with 38 tests writing in parallel even a test's third edge write was refused. The adapter reports capacity refusals as `StoreError::Throttled` / `GraphError::Throttled` after the SDK's own retries, so the test write helpers retry them as a caller would (`unthrottled`; `retrying` also retries `Conflict`), and `write_all` resends a throttled batch and unprocessed items. The intermittent failure of `an_attach_of_100_operations_is_written` was `Throttled` from an attach's TransactWriteItems. A declared tree makes each ancestor's closure partition write-hot: 1,200 attaches under one hub throttled on a new real table.
-- **Emulator store fills up.** The emulator keeps every table in memory, at most 1 GB per table. A write failing with "in-process item store is full" was the shared table growing over runs; `emulator/test.sh` now drops it first. If it happens anyway, restart the emulator: `docker stop graph-ddb-emulator-9297`, then `setsid emulator/start.sh >/dev/null 2>&1 &`.
+- **Emulator store fills up.** The emulator keeps every table in memory, at most 1 GB per table. A write failing with "in-process item store is full" was the shared table growing over runs; `emulator/test.sh` now drops it first. If it happens anyway, restart the emulator: `docker stop grady-db-emulator-9297`, then `setsid emulator/start.sh >/dev/null 2>&1 &`.
 - **Unprocessed keys.** BatchGetItem may leave keys unprocessed (throttling, a response over 16 MB). The adapter requests them again, at most 5 requests with waits of 50 ms doubling; keys still left are `Throttled` (retryable): a strongly consistent read of 19.5 MB outran a new real table's read capacity that way.
 - **Namespace slips.** A raw key or expected value that skips `v`/`key` passes alone and fails rarely in parallel runs. Breaking the namespace makes most tests fail, so the isolation is not incidental.

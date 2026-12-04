@@ -58,7 +58,7 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 - `src/graph.rs`: the front end over `logic` and `traversal`: `Graph` (storage, indexes, trees; writes and starts), `Query` steps and async terminals, `Sub` bodies, typed-state repeats, `P` predicates, plain `Arg`s, `Storage` (a struct of boxed closures).
 - `src/memory.rs`: `Memory`, an in-memory `Storage` for tests and examples.
 - `src/dynamodb.rs`: the adapter; `dynamodb::storage(client, table)` for the handle, or wrap its functions in closures for the core.
-- `tests/emulator.rs`: adapter tests on the shared table `graph-ddb-test`, namespaced per test. `tests/hierarchy.rs`: the hierarchy import test. `tests/common/mod.rs`: emulator client and table.
+- `tests/emulator.rs`: adapter tests on the shared table `grady-db-test`, namespaced per test. `tests/hierarchy.rs`: the hierarchy import test. `tests/common/mod.rs`: emulator client and table.
 
 ## More
 

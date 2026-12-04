@@ -14,9 +14,9 @@ export AWS_EC2_METADATA_DISABLED=true
 export AWS_REGION=us-east-1 AWS_PAGER=""
 # A fresh shared table per run: the emulator keeps every table in memory until it is full.
 # The endpoint above is the emulator; the tests create the table again.
-if aws dynamodb describe-table --table-name graph-ddb-test >/dev/null 2>&1; then
-  aws dynamodb delete-table --table-name graph-ddb-test >/dev/null
-  aws dynamodb wait table-not-exists --table-name graph-ddb-test
+if aws dynamodb describe-table --table-name grady-db-test >/dev/null 2>&1; then
+  aws dynamodb delete-table --table-name grady-db-test >/dev/null
+  aws dynamodb wait table-not-exists --table-name grady-db-test
 fi
 cd "$(dirname "$0")/.."
 exec cargo test "$@" -- --include-ignored

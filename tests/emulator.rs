@@ -37,10 +37,10 @@ use common::{TABLE, emulator_client, ensure_table};
 /// A client and the shared table, with a namespace for this test and run. The client can only
 /// reach a local emulator, unless `emulator/test-aws.sh` asked for real DynamoDB.
 async fn shared_table(test: &str) -> (Client, String) {
-    let client = if std::env::var("GRAPH_DDB_REAL_AWS").as_deref() == Ok("1") {
+    let client = if std::env::var("GRADY_DB_REAL_AWS").as_deref() == Ok("1") {
         assert!(
             std::env::var("AWS_ENDPOINT_URL").is_err(),
-            "GRAPH_DDB_REAL_AWS and AWS_ENDPOINT_URL are both set"
+            "GRADY_DB_REAL_AWS and AWS_ENDPOINT_URL are both set"
         );
         // Credentials and region come from AWS_PROFILE and AWS_REGION.
         Client::new(

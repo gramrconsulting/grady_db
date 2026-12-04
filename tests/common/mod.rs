@@ -13,7 +13,7 @@ use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 
 /// The table every test shares: the tests keep apart by namespace, not by table.
 /// test-aws.sh deletes it afterwards.
-pub const TABLE: &str = "graph-ddb-test";
+pub const TABLE: &str = "grady-db-test";
 
 /// A client for the local emulator; it refuses any other endpoint.
 pub async fn emulator_client() -> Client {
