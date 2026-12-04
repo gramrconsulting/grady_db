@@ -27,143 +27,75 @@ aws dynamodb create-table --table-name graph \
   --billing-mode PAY_PER_REQUEST
 ```
 
-### Storage is passed in
+### The graph handle
 
-The graph operations in `logic` and the traversals in `traversal` never call DynamoDB themselves: each takes the storage operations it needs as async closures. This keeps the graph rules pure and testable with a few lines of in-memory storage; in production the closures simply call the adapter functions in `graph_ddb::dynamodb`, and you can wrap them with your own metrics or table choice.
+Everything goes through a graph handle `g`, as in Gremlin. It holds the storage and the declared indexes and trees, so every read and write uses the same declarations. `Graph::builder()` requires the storage (leaving it out does not compile); indexes and trees default to none.
+
+Storage is a plain struct of async closures, one per storage operation (no trait):
+
+- `dynamodb::storage(client, table)`: the DynamoDB adapter.
+- `Memory::new().storage()`: items in memory, with the write conditions the adapter checks. For tests and examples, not for production.
+- `Storage::builder()`: your own closures, every one required. Its fields are public, so you can also wrap a few operations of an existing storage, for metrics for example.
 
 ### A first graph
 
 ```rust,no_run
-use aws_sdk_dynamodb::Client;
-use graph_ddb::domain::{Edge, Indexes, Label, Properties, PropertyKey, Trees, Value, Vertex, VertexId};
-use graph_ddb::traversal::Traversal;
-use graph_ddb::{dynamodb, logic, traversal};
+use graph_ddb::domain::Value;
+use graph_ddb::dynamodb;
+use graph_ddb::graph::Graph;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
-    let client = &Client::new(&config);
-    let table = "graph";
-    let (indexes, trees) = (Indexes::new(), Trees::new());
+    let client = aws_sdk_dynamodb::Client::new(&config);
+    let g = Graph::builder().storage(dynamodb::storage(client, "graph")).build();
 
-    let name = PropertyKey::parse("name")?;
-    for (id, text) in [("alice", "Alice"), ("bob", "Bob")] {
-        let vertex = Vertex {
-            id: VertexId::parse(id)?,
-            label: Label::parse("person")?,
-            properties: Properties::from([(name.clone(), Value::Str(text.into()))]),
-        };
-        logic::add_vertex(&vertex, &indexes, |write| {
-            dynamodb::put_vertex(client, table, write)
-        })
-        .await?;
-    }
-
-    let knows = Label::parse("knows")?;
-    let edge = Edge {
-        source: VertexId::parse("alice")?,
-        label: knows.clone(),
-        target: VertexId::parse("bob")?,
-    };
-    logic::add_edge(
-        &edge,
-        &Properties::new(),
-        &trees,
-        |keys| dynamodb::get_vertices(client, table, keys),
-        |write| dynamodb::put_edge(client, table, write),
-    )
-    .await?;
+    g.add_vertex("alice", "person", [("name", "Alice".into())]).await?;
+    g.add_vertex("bob", "person", [("name", "Bob".into())]).await?;
+    g.add_edge("alice", "knows", "bob", [("since", 2019.into())]).await?;
 
     // Whom does Alice know? The names of the vertices one "knows" edge away.
-    let friends = Traversal::v([VertexId::parse("alice")?]).out(knows);
-    let names = traversal::values(
-        &friends,
-        &name,
-        |prefix| dynamodb::query_edges(client, table, prefix),
-        |keys| dynamodb::get_vertices(client, table, keys),
-        |keys| dynamodb::get_edges(client, table, keys),
-        |prefix| dynamodb::query_prefix(client, table, prefix),
-        |range| dynamodb::query_range(client, table, range),
-    )
-    .await?;
-    assert_eq!(names, [Value::Str("Bob".into())]);
+    let names = g.v(["alice"]).out("knows").values("name").await?;
+    assert_eq!(names, [Value::from("Bob")]);
     Ok(())
 }
 ```
 
-Every traversal terminal takes the same five closures, in this order: edge queries, batch vertex reads, batch edge reads, index prefix queries, range queries.
+### Without DynamoDB, next to Gremlin
 
-### Without DynamoDB
+The same calls run in memory. Side by side with Gremlin:
 
-The same calls run against anything that honours the closure signatures. This toy store keeps items in memory. It skips the conditions, degrees and transactions the DynamoDB adapter enforces, so use it to learn the API, not to test write rules.
+| Gremlin | graph_ddb |
+|---|---|
+| `g.V('alice').out('knows').has('age', 42).values('name')` | `g.v(["alice"]).out("knows").has("age", 42).values("name").await?` |
+| `g.V().has('name', 'Carol').in('knows').dedup().count()` | `g.v_has("name", "Carol").in_("knows").dedup().count().await?` |
+| `g.V('alice').repeat(out('knows')).emit().times(2).dedup().order().by('name').values('name')` | `g.v(["alice"]).repeat(\|b\| b.out("knows")).emit().times(2).dedup().order("name", Asc).values("name").await?` |
+
+`in` is a Rust keyword, hence `in_` (and `where_`). `V().has(..)` is a full scan in Gremlin unless the store indexes the key; here `v_has` needs the key declared in the handle's indexes, as there is no scan.
 
 ```rust
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::future::ready;
-
-use graph_ddb::domain::{Edge, Indexes, Label, Properties, Trees, Vertex, VertexId};
-use graph_ddb::keys::{EdgeItem, EdgeWrite, Key, KeyRange, Record, VertexWrite};
-use graph_ddb::logic::{self, StoreError};
-use graph_ddb::traversal::{self, Traversal};
+use graph_ddb::domain::{IndexKind, Indexes, Order::Asc, PropertyKey, Value};
+use graph_ddb::graph::Graph;
+use graph_ddb::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let vertices = RefCell::new(BTreeMap::<Key, Record>::new());
-    let edges = RefCell::new(Vec::<EdgeItem>::new());
-    let put_vertex = |w: VertexWrite| {
-        vertices.borrow_mut().insert(w.key, w.record);
-        ready(Ok::<_, StoreError>(()))
-    };
-    let put_edge = |w: EdgeWrite| {
-        for key in w.put {
-            let properties = w.properties.clone();
-            edges.borrow_mut().push(EdgeItem { key, properties });
-        }
-        ready(Ok::<_, StoreError>(()))
-    };
-    let get_vertices = |keys: Vec<Key>| {
-        let found: Vec<(Key, Record)> = (keys.into_iter())
-            .filter_map(|k| Some((k.clone(), vertices.borrow().get(&k)?.clone())))
-            .collect();
-        ready(Ok::<_, StoreError>(found))
-    };
-    let query_edges = |prefix: Key| {
-        let found: Vec<EdgeItem> = (edges.borrow().iter())
-            .filter(|e| e.key.pk == prefix.pk && e.key.sk.starts_with(&prefix.sk))
-            .cloned()
-            .collect();
-        ready(Ok::<_, StoreError>(found))
-    };
-    let get_edges = |keys: Vec<Key>| {
-        let found: Vec<EdgeItem> = (edges.borrow().iter())
-            .filter(|e| keys.contains(&e.key))
-            .cloned()
-            .collect();
-        ready(Ok::<_, StoreError>(found))
-    };
-    let no_index = |_: Key| ready(Ok::<Vec<Key>, StoreError>(Vec::new()));
-    let no_range = |_: KeyRange| ready(Ok::<Vec<Key>, StoreError>(Vec::new()));
-
-    let id = |s: &str| VertexId::parse(s).unwrap();
-    let knows = Label::parse("knows")?;
-    for name in ["alice", "bob", "carol"] {
-        let vertex = Vertex {
-            id: id(name),
-            label: Label::parse("person")?,
-            properties: Properties::new(),
-        };
-        logic::add_vertex(&vertex, &Indexes::new(), put_vertex).await?;
+    let indexes = Indexes::from([(PropertyKey::parse("name")?, IndexKind::Equality)]);
+    let g = Graph::builder().storage(Memory::new().storage()).indexes(indexes).build();
+    for (id, name, age) in [("alice", "Alice", 42), ("bob", "Bob", 30), ("carol", "Carol", 42)] {
+        g.add_vertex(id, "person", [("name", name.into()), ("age", age.into())]).await?;
     }
-    for (source, target) in [("alice", "bob"), ("bob", "carol")] {
-        let edge = Edge { source: id(source), label: knows.clone(), target: id(target) };
-        logic::add_edge(&edge, &Properties::new(), &Trees::new(), get_vertices, put_edge).await?;
+    for (source, target) in [("alice", "bob"), ("alice", "carol"), ("bob", "carol")] {
+        g.add_edge(source, "knows", target, [("since", 2020.into())]).await?;
     }
 
-    // Friends of friends: two hops along "knows".
-    let t = Traversal::v([id("alice")]).repeat(|b| b.out(knows.clone()), 2);
-    let found = traversal::ids(&t, query_edges, get_vertices, get_edges, no_index, no_range).await?;
-    assert_eq!(found, [id("carol")]);
+    let names = g.v(["alice"]).out("knows").has("age", 42).values("name").await?;
+    assert_eq!(names, [Value::from("Carol")]);
+    let n = g.v_has("name", "Carol").in_("knows").dedup().count().await?;
+    assert_eq!(n, 2);
+    let reach = g.v(["alice"]).repeat(|b| b.out("knows")).emit().times(2);
+    let names = reach.dedup().order("name", Asc).values("name").await?;
+    assert_eq!(names, ["Bob", "Carol"].map(Value::from));
     Ok(())
 }
 ```
@@ -207,70 +139,37 @@ An edge is identified by (source, label, target): there are no parallel edges an
 
 ### Update and delete
 
-```rust,no_run
-use std::collections::BTreeMap;
+```rust
+use graph_ddb::domain::{Properties, Value};
+use graph_ddb::graph::Graph;
+use graph_ddb::logic::GraphError;
+use graph_ddb::memory::Memory;
 
-use aws_sdk_dynamodb::Client;
-use graph_ddb::domain::{Direction, Edge, Indexes, Label, Properties, PropertyKey, Trees, Value, VertexId};
-use graph_ddb::dynamodb;
-use graph_ddb::logic::{self, GraphError};
-
-async fn example(client: &Client, table: &str) -> Result<(), GraphError> {
-    let (alice, bob) = (VertexId::parse("alice").unwrap(), VertexId::parse("bob").unwrap());
-    let knows = Label::parse("knows").unwrap();
-    let since = PropertyKey::parse("since").unwrap();
-    let (indexes, trees) = (Indexes::new(), Trees::new());
-    let edge = Edge { source: alice.clone(), label: knows.clone(), target: bob.clone() };
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), GraphError> {
+    let g = Graph::builder().storage(Memory::new().storage()).build();
+    g.add_vertex("alice", "person", [("nick", "al".into())]).await?;
+    g.add_vertex("bob", "person", Properties::new()).await?;
 
     // An edge with a property; adding it again is GraphError::EdgeExists.
-    let properties = Properties::from([(since.clone(), Value::Int(2019))]);
-    logic::add_edge(
-        &edge,
-        &properties,
-        &trees,
-        |keys| dynamodb::get_vertices(client, table, keys),
-        |write| dynamodb::put_edge(client, table, write),
-    )
-    .await?;
+    g.add_edge("alice", "knows", "bob", [("since", 2019.into())]).await?;
+    let again = g.add_edge("alice", "knows", "bob", Properties::new()).await;
+    assert!(matches!(again, Err(GraphError::EdgeExists(_))));
 
     // Edge properties change one by one, with no read: Some sets, None removes.
-    let changes = BTreeMap::from([(since.clone(), Some(Value::Int(2020)))]);
-    logic::update_edge(&edge, &changes, |write| dynamodb::update_edge(client, table, write)).await?;
-
-    // Alice's outgoing "knows" edges, with their properties.
-    let out = logic::edges(Direction::Out, &alice, Some(&knows), |prefix| {
-        dynamodb::query_edges(client, table, prefix)
-    })
-    .await?;
-    assert_eq!(out[0].properties[&since], Value::Int(2020));
+    g.update_edge("alice", "knows", "bob", [("since", Some(2020.into()))]).await?;
+    let since = g.v(["alice"]).out_e("knows").values("since").await?;
+    assert_eq!(since, [Value::from(2020)]);
 
     // Vertex properties: a read, then one conditional write. Label and id never change.
-    let nick = PropertyKey::parse("nick").unwrap();
-    let changes = BTreeMap::from([(nick, None)]);
-    logic::update_vertex(
-        &alice,
-        &changes,
-        &indexes,
-        |key| dynamodb::get_vertex(client, table, key),
-        |write| dynamodb::update_vertex(client, table, write),
-    )
-    .await?;
+    g.update_vertex("alice", [("nick", None)]).await?;
+    assert!(g.get_vertex("alice").await?.unwrap().properties.is_empty());
 
     // A vertex with edges cannot be deleted (VertexHasEdges): remove the edges first.
-    logic::remove_edge(
-        &edge,
-        &trees,
-        |keys| dynamodb::get_vertices(client, table, keys),
-        |write| dynamodb::delete_edge(client, table, write),
-    )
-    .await?;
-    logic::delete_vertex(
-        &bob,
-        &indexes,
-        |key| dynamodb::get_vertex(client, table, key),
-        |write| dynamodb::delete_vertex(client, table, write),
-    )
-    .await
+    let busy = g.delete_vertex("bob").await;
+    assert!(matches!(busy, Err(GraphError::VertexHasEdges(_))));
+    g.remove_edge("alice", "knows", "bob").await?;
+    g.delete_vertex("bob").await
 }
 ```
 
@@ -278,46 +177,33 @@ async fn example(client: &Client, table: &str) -> Result<(), GraphError> {
 - Degree rule: each vertex counts its edges in the same transaction as the edge write, and `delete_vertex` requires that count to be 0. There is no cascade, because a cascade over more than 100 items cannot be atomic.
 - Refusals for missing or existing things: `VertexMissing`, `EdgeMissing`, `VertexExists`, `EdgeExists`.
 
+
 ### Value indexes
 
-Without an index, a traversal can only start from known ids. To find vertices by a property, declare the key in an `Indexes` map: `IndexKind::Equality` (exact value), `IndexKind::Range` (comparisons on integers, floats and strings) or `IndexKind::Both`. Pass the same declaration to every `add_vertex`, `update_vertex` and `delete_vertex`, and to the index starts.
+Without an index, a traversal can only start from known ids. To find vertices by a property, declare the key in the handle's `Indexes`: `IndexKind::Equality` (exact value), `IndexKind::Range` (comparisons on integers, floats and strings) or `IndexKind::Both`. Every write through the handle keeps the index items in step, in the vertex's transaction.
 
 ```rust
-use std::future::ready;
-
-use graph_ddb::domain::{IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex, VertexId};
-use graph_ddb::keys::VertexWrite;
-use graph_ddb::logic::{self, GraphError, StoreError};
-use graph_ddb::traversal::Traversal;
+use graph_ddb::domain::{IndexKind, Indexes, PropertyKey};
+use graph_ddb::graph::{Graph, gte, neq};
+use graph_ddb::logic::GraphError;
+use graph_ddb::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (city, age) = (PropertyKey::parse("city")?, PropertyKey::parse("age")?);
-    let indexes = Indexes::from([(city.clone(), IndexKind::Equality), (age.clone(), IndexKind::Range)]);
-
-    // Writing the vertex also writes one index item per declared key, in one transaction.
-    let alice = Vertex {
-        id: VertexId::parse("alice")?,
-        label: Label::parse("person")?,
-        properties: Properties::from([
-            (city.clone(), Value::Str("Ghent".into())),
-            (age.clone(), Value::Int(31)),
-        ]),
-    };
-    logic::add_vertex(&alice, &indexes, |write: VertexWrite| {
-        assert_eq!(write.index.len(), 2);
-        ready(Ok::<_, StoreError>(()))
-    })
-    .await?;
+    let indexes = Indexes::from([(city, IndexKind::Equality), (age, IndexKind::Range)]);
+    let g = Graph::builder().storage(Memory::new().storage()).indexes(indexes).build();
+    g.add_vertex("alice", "person", [("city", "Ghent".into()), ("age", 31.into())]).await?;
+    g.add_vertex("bob", "person", [("city", "Ghent".into()), ("age", 12.into())]).await?;
 
     // Starts from the indexes: one query each, no scan.
-    let in_ghent = Traversal::v_has(&indexes, city.clone(), Value::Str("Ghent".into()))?;
-    let adults = Traversal::v_has_where(&indexes, age.clone(), Predicate::Gte(Value::Int(18)))?;
+    assert_eq!(g.v_has("city", "Ghent").count().await?, 2);
+    assert_eq!(g.v_has_where("age", gte(18)).count().await?, 1);
 
-    // A start the declaration cannot answer is refused when it is built.
-    let by_age = Traversal::v_has(&indexes, age.clone(), Value::Int(31));
+    // A start the declaration cannot answer is refused by the terminal, before any call.
+    let by_age = g.v_has("age", 31).count().await;
     assert!(matches!(by_age, Err(GraphError::NotIndexed(_))));
-    let not_31 = Traversal::v_has_where(&indexes, age, Predicate::Neq(Value::Int(31)));
+    let not_31 = g.v_has_where("age", neq(31)).count().await;
     assert!(matches!(not_31, Err(GraphError::NotRangeIndexable(_))));
     Ok(())
 }
@@ -327,134 +213,177 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Lists and maps are never indexed (`v_has` refuses them with `NotIndexable`); bools have no range index.
 - Text under a range-declared key may not contain NUL (`NulInRangeText`).
 
+
 ### Declared trees
 
-When some edges form a hierarchy (site, building, meter, sensor), declare them as a tree. The library then keeps each vertex's ancestor list on the vertex and one closure item per (ancestor, descendant) pair, so "all ancestors" costs one vertex read and "all descendants, of any depth" one query.
+When some edges form a hierarchy (site, building, meter, sensor), declare them as a tree in the handle's `Trees`. The library then keeps each vertex's ancestor list on the vertex and one closure item per (ancestor, descendant) pair, so "all ancestors" costs one vertex read and "all descendants, of any depth" one query.
 
 ```rust
-use std::future::ready;
-
-use graph_ddb::domain::{Edge, Label, Parent, Properties, PropertyKey, Tree, TreeName, Trees, VertexId};
-use graph_ddb::keys::{EdgeWrite, Key, Record};
-use graph_ddb::logic::{self, GraphError, StoreError};
-use graph_ddb::traversal::{Labels, Traversal};
+use graph_ddb::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
+use graph_ddb::graph::Graph;
+use graph_ddb::logic::GraphError;
+use graph_ddb::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let nodes = TreeName::parse("nodes")?;
-    let has = Labels::prefix(Label::parse("has_")?); // has_building, has_meter, ...
-    let trees = Trees::from([(nodes.clone(), Tree { edges: has, parent: Parent::Source })]);
+    let has = Labels::prefix(Label::parse("has_")?); // has_meter, has_sensor, ...
+    let tree = Tree { edges: has, parent: Parent::Source };
+    let trees = Trees::from([(TreeName::parse("nodes")?, tree)]);
+    let g = Graph::builder().storage(Memory::new().storage()).trees(trees).build();
+    for (id, label) in [("site", "site"), ("meter", "meter"), ("sensor", "sensor")] {
+        g.add_vertex(id, label, Properties::new()).await?;
+    }
+    // Top-down: only a leaf attaches.
+    g.add_edge("site", "has_meter", "meter", Properties::new()).await?;
+    g.add_edge("meter", "has_sensor", "sensor", Properties::new()).await?;
+
+    assert_eq!(g.v(["sensor"]).ancestors("nodes").count().await?, 2);
+    assert_eq!(g.v(["site"]).descendants("nodes", "sensor").count().await?, 1);
+    // The nearest of the sensor and its ancestors that is a meter.
+    let meter = g.v(["sensor"]).nearest("nodes", |b| b.has_label("meter")).ids().await?;
+    assert_eq!(meter[0].as_str(), "meter");
 
     // A tree edge from a vertex to itself is refused before any storage call.
-    let site = VertexId::parse("site-1")?;
-    let edge = Edge { source: site.clone(), label: Label::parse("has_meter")?, target: site.clone() };
-    let refused = logic::add_edge(
-        &edge,
-        &Properties::new(),
-        &trees,
-        |_: Vec<Key>| ready(Ok::<Vec<(Key, Record)>, StoreError>(Vec::new())),
-        |_: EdgeWrite| ready(Ok::<_, StoreError>(())),
-    )
-    .await;
-    assert_eq!(refused, Err(GraphError::TreeLoop(nodes.clone(), site.clone())));
-
-    let path = Traversal::v([site.clone()]).ancestors(nodes.clone());
-    let sensors = Traversal::v([site.clone()]).descendants(nodes.clone(), Some(Label::parse("sensor")?));
-    let owner = PropertyKey::parse("owner")?;
-    let owned_by = Traversal::v([site]).nearest(nodes, |b| b.has_key(owner));
+    let refused = g.add_edge("site", "has_meter", "site", Properties::new()).await;
+    assert!(matches!(refused, Err(GraphError::TreeLoop(..))));
     Ok(())
 }
 ```
 
-- Pass the same `Trees` to every `add_edge` and `remove_edge`. An edge added without the declaration is not in the tree (no backfill).
+- The handle passes its `Trees` to every `add_edge` and `remove_edge` (with the core, pass the same ones yourself). An edge added without the declaration is not in the tree (no backfill).
 - A vertex has at most one parent per tree (`TreeParentExists`), and there are no cycles.
 - Only leaves attach and detach (`TreeHasChildren`): build a tree top-down and take it apart bottom-up. Moving a subtree is not supported.
 - A vertex may be at most 96 levels below its root (`TransactionTooLarge`).
 
+
 ### Traversals
 
-A traversal is a start, steps and a terminal. The builder is typed: traversers sit on vertices or on edges, and a step that makes no sense there does not compile. Results are a bag (a vertex reached twice comes back twice) and their order is unspecified, except after `order`.
+A traversal is a start on the handle, steps and an async terminal. The builder is typed: traversers sit on vertices or on edges, and a step that makes no sense there does not compile (`in_v` on vertices, `vertices()` on edges). Results are a bag (a vertex reached twice comes back twice) and their order is unspecified, except after `order`.
 
 ```rust
-use graph_ddb::domain::{Label, Order, ParseError, Predicate, PropertyKey, TreeName, Value, VertexId};
-use graph_ddb::traversal::{Labels, Repeat, Traversal};
+use graph_ddb::domain::{Label, Labels, Order};
+use graph_ddb::graph::{Direction, Graph, between, gt};
+use graph_ddb::memory::Memory;
 
+let g = Graph::builder().storage(Memory::new().storage()).build();
 let l = |s: &str| Label::parse(s).unwrap();
-let k = |s: &str| PropertyKey::parse(s).unwrap();
-let site = VertexId::parse("site-1")?;
-let start = || Traversal::v([site.clone()]);
+let site = || g.v(["site-1"]);
 
 // Hops: one label, every label (None), a set, a prefix, minus some labels.
-let meters = start().out(l("has_meter"));
-let neighbours = start().both(None);
-let some = start().out(Labels::any_of([l("has_meter"), l("has_sensor")]));
-let children = start().out(Labels::prefix(l("has_")).except([l("has_formula")]));
-let grants = start().in_e(Labels::all().only([l("reads"), l("writes")])); // one query
+let meters = site().out("has_meter");
+let neighbours = site().both(None);
+let some = site().out(Labels::any_of([l("has_meter"), l("has_sensor")]));
+let children = site().out(Labels::prefix(l("has_")).except([l("has_formula")]));
+let grants = site().in_e(Labels::all().only([l("reads"), l("writes")])); // one query
+// A direction chosen at run time: out, in_ and both are shorthands for to.
+let upwards = true;
+let next = site().to(if upwards { Direction::In } else { Direction::Out }, "has_meter");
 
 // Hops to known other ends, read by key: no query, whatever the degree.
-let user = VertexId::parse("user-1")?;
-let granted = start().in_e_from([l("reads"), l("writes")], [user.clone()]);
-let readers = start().in_from([l("reads")], [user.clone()]);
+let granted = site().in_e_from(["reads", "writes"], ["user-1"]);
+let readers = site().in_from(["reads"], ["user-1"]);
 
-// Filters and predicates, on vertices and on edges.
-let spare = VertexId::parse("sensor-9")?;
-let hot = start()
-    .out(l("has_sensor"))
-    .has_label(l("sensor"))
-    .has_where(k("temp"), Predicate::Gt(Value::Int(80)))
-    .has_not(k("disabled"))
-    .not(|b| b.has_id([spare.clone()])); // by id, no read
-let recent = start()
-    .out_e(l("has_sensor"))
-    .has_where(k("since"), Predicate::Between(Value::Int(2020), Value::Int(2025)))
-    .in_v();
+// Filters and predicates (Gremlin's P), on vertices and on edges.
+let hot = site()
+    .out("has_sensor")
+    .has_label("sensor")
+    .has("temp", gt(80)) // the same as has_where("temp", gt(80))
+    .has_not("disabled")
+    .not(|b| b.has_id(["sensor-9"])); // by id, no read
+let recent = site().out_e("has_sensor").has("since", between(2020, 2025)).in_v();
 
 // Sub-traversals.
-let metered = start().out(None).where_(|b| b.out(l("has_sensor")));
-let not_sensors = start().out(None).not(|b| b.has_label(l("sensor")));
-let self_and_children = start().union(|u| u.branch(|b| b).branch(|b| b.out(None)));
+let metered = site().out(None).where_(|b| b.out("has_sensor"));
+let not_sensors = site().out(None).not(|b| b.has_label("sensor"));
+let self_and_children = site().union(|u| u.branch(|b| b).branch(|b| b.out(None)));
 
-// Bounded repeats.
-let two_down = start().repeat(|b| b.out(None), 2);
-let every_round = start().repeat_emit(|b| b.out(None), 3);
-let reachable = start().repeat_with(|b| b.out(None), Repeat::emit_first(50).visit_once());
-let company = start().repeat_with(|b| b.in_(None), Repeat::until(|c| c.has_label(l("company")), 20));
+// Bounded repeats: times(n) closes the repeat; before it nothing else can follow.
+let two_down = site().repeat(|b| b.out(None)).times(2);
+let every_round = site().repeat(|b| b.out(None)).emit().times(3);
+let reachable = site().emit().repeat(|b| b.out(None)).visit_once().times(50);
+let company = site().repeat(|b| b.in_(None)).until(|c| c.has_label("company")).times(20);
 
 // Order, limit, dedup: the first three distinct children by name.
-let first = start().out(None).dedup().order(k("name"), Order::Asc).limit(3);
+let first = site().out(None).dedup().order("name", Order::Asc).limit(3);
 
 // Declared trees.
-let nodes = TreeName::parse("nodes")?;
-let path = start().ancestors(nodes.clone());
-let subtree = start().descendants(nodes, None);
-# Ok::<(), ParseError>(())
+let path = site().ancestors("nodes");
+let subtree = site().descendants("nodes", None);
 ```
 
 | Group | Steps |
 |---|---|
-| Starts | `Traversal::v(ids)`, `v_unchecked(ids)`, `v_has(&indexes, key, value)`, `v_has_where(&indexes, key, predicate)` |
-| Hops | `out`, `in_`, `both` (to vertices); `out_e`, `in_e`, `both_e` (to edges); `in_v`, `out_v`, `other_v`, `both_v` (edges to vertices) |
+| Starts | `g.v(ids)`, `g.v_unchecked(ids)`, `g.v_has(key, value)`, `g.v_has_where(key, predicate)` |
+| Hops | `out`, `in_`, `both`, `to(direction, labels)` (to vertices); `out_e`, `in_e`, `both_e`, `to_e(direction, labels)` (to edges); `in_v`, `out_v`, `other_v`, `both_v` (edges to vertices) |
 | Hops by key | `out_to`, `in_from`, `both_with` (to vertices); `out_e_to`, `in_e_from`, `both_e_with` (to edges): explicit labels, known other ends |
 | Filters | `has_label`, `has`, `has_where`, `has_key`, `has_not`, `has_id`, `where_`, `not`, `simple_path`, `dedup`, `limit` |
 | Combine | `union` |
-| Repeat | `repeat`, `repeat_emit`, `repeat_with` with `Repeat::times`, `emit`, `emit_first`, `until`, and `.visit_once()` |
-| Sort | `order(key, Order::Asc)` or `Order::Desc` (not inside repeats) |
-| Trees | `ancestors(tree)`, `descendants(tree, label)`, `nearest(tree, sub)` |
+| Repeat | `repeat(body)`, then `emit()` or `until(cond)`, `visit_once()`, and always `times(n)`; `emit().repeat(body)` for emit-first |
+| Sort | `order(key, Order::Asc)` or `Order::Desc` (not inside bodies) |
+| Trees | `ancestors(tree)`, `descendants(tree, label)`, `nearest(tree, body)` |
 
 | Terminal | Returns |
 |---|---|
-| `traversal::ids` | `Vec<VertexId>` (vertex traversals) |
-| `traversal::vertices` | `Vec<Vertex>` (vertex traversals) |
-| `traversal::edges` | `Vec<EdgeWithProperties>` (edge traversals) |
-| `traversal::paths` | `Vec<Vec<Element>>` |
-| `traversal::count` | `usize` |
-| `traversal::values` | `Vec<Value>` of one key |
-| `traversal::value_rows` | `Vec<Vec<Option<Value>>>` of several keys |
-| `traversal::group_count` | `BTreeMap<Element, usize>` |
-| `traversal::group_count_by_label` | `BTreeMap<Label, usize>` |
-| `traversal::group_count_by` | `BTreeMap<Value, usize>` of one key |
+| `.ids()` | `Vec<VertexId>` (vertex traversals) |
+| `.vertices()` | `Vec<Vertex>` (vertex traversals) |
+| `.edges()` | `Vec<EdgeWithProperties>` (edge traversals) |
+| `.paths()` | `Vec<Vec<Element>>` |
+| `.count()` | `usize` |
+| `.values(key)` | `Vec<Value>` of one key |
+| `.value_rows(keys)` | `Vec<Vec<Option<Value>>>` of several keys |
+| `.group_count()` | `BTreeMap<Element, usize>` |
+| `.group_count_by_label()` | `BTreeMap<Label, usize>` |
+| `.group_count_by(key)` | `BTreeMap<Value, usize>` of one key |
 
 The full semantics and the cost of each step are in [docs/traversal.md](docs/traversal.md).
+
+### Plain arguments and their errors
+
+- Ids, labels, property keys and tree names are `&str`, `String` or the parsed type. Values are Rust literals: an integer is `Value::Int`, `&str` and `String` a string, `bool`, `f64` (finite) and `Float`, or a `Value`. A hop's labels are also `None` (all) or a `Labels` value.
+- Predicates are Gremlin's `P`: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `between` (lower bound inclusive). `has(key, x)` tests equality for a value and the predicate for a `P`; a value and a predicate never have the same type, so there is no ambiguity.
+- An invalid argument does not panic and needs no `?` on the step: the traversal keeps the first one and its terminal returns it as `GraphError::Invalid`, naming the argument, before any storage call. A start the indexes cannot answer is returned the same way.
+
+```rust
+use graph_ddb::domain::ParseError;
+use graph_ddb::graph::Graph;
+use graph_ddb::logic::GraphError;
+use graph_ddb::memory::Memory;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let g = Graph::builder().storage(Memory::new().storage()).build();
+    let found = g.v(["alice"]).out("kn#ows").has("age", f64::NAN).count().await;
+    let label = ParseError::ContainsSeparator("label", "kn#ows".into());
+    assert_eq!(found, Err(GraphError::Invalid(label)));
+}
+```
+
+### The pure core underneath
+
+The handle is a thin layer. Underneath, `logic` (the writes) and `traversal` (the builder and its terminals) are pure functions that take each storage operation as an async closure parameter; the handle parses the arguments and passes its own closures in. Use the core directly to choose the closures per call. Every traversal terminal takes the same five closures, in this order: edge queries, batch vertex reads, batch edge reads, index prefix queries, range queries.
+
+```rust
+use graph_ddb::domain::{Label, VertexId};
+use graph_ddb::memory::Memory;
+use graph_ddb::traversal::{self, Traversal};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let s = Memory::new().storage();
+    let t = Traversal::v([VertexId::parse("alice")?]).out(Label::parse("knows")?);
+    let found = traversal::ids(
+        &t,
+        |prefix| (s.query_edges)(prefix),
+        |keys| (s.get_vertices)(keys),
+        |keys| (s.get_edges)(keys),
+        |prefix| (s.query_prefix)(prefix),
+        |range| (s.query_range)(range),
+    )
+    .await?;
+    assert!(found.is_empty());
+    Ok(())
+}
+```
 
 ## Error handling
 
@@ -463,7 +392,7 @@ All operations return `Result<_, GraphError>`. Two variants are retryable, and n
 - `GraphError::Conflict`: another writer changed an item this write depends on (a vertex revision, a tree position, or a DynamoDB transaction conflict). Call the operation again; it reads again.
 - `GraphError::Throttled`: DynamoDB refused the request for capacity, after the SDK's own retries. Wait, then call again with backoff.
 
-Every other variant is final for the same input: a refusal by the graph rules (`VertexMissing`, `EdgeExists`, `VertexHasEdges`, `TreeHasChildren`, `TransactionTooLarge`, ...), invalid stored data (`CorruptVertex`, `CorruptEdge`, `CorruptKey`), or `Storage` for any other DynamoDB error.
+Every other variant is final for the same input: an argument that does not parse (`Invalid`), a refusal by the graph rules (`VertexMissing`, `EdgeExists`, `VertexHasEdges`, `TreeHasChildren`, `TransactionTooLarge`, ...), invalid stored data (`CorruptVertex`, `CorruptEdge`, `CorruptKey`), or `Storage` for any other DynamoDB error.
 
 ```rust
 use std::cell::Cell;
@@ -538,6 +467,7 @@ Write amplification:
 - **Int vs float.** Integers and floats are separate types: predicates and indexes never match one against the other.
 - **Eventual consistency.** All reads are eventually consistent. A traversal may miss a write made a moment ago; conditional writes catch stale reads as `Conflict`.
 - **Re-added vertices** restart at revision 0, so a write based on a read made before a delete and re-add can still succeed.
+- **Traversal futures are not `Send`.** The core's stream closures hit a compiler limitation ("implementation of `FnOnce` is not general enough"), so a traversal cannot be awaited inside `tokio::spawn` on a multi-threaded runtime; await it in place or on a current-thread runtime. Write futures are `Send`.
 - **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
 
 ## Development
