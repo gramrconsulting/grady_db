@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Purpose
 
-`graph_ddb` is an experimental Rust library: a property graph stored in one DynamoDB table (string `pk`, `sk`; no GSI), queried with a Gremlin-like traversal builder. Indexes are plain items (Datomic on DynamoDB, but graph-shaped instead of Datalog). Writers are independent and use conditional writes and transactions; nothing depends on a warm cache.
+`graph_ddb` is an experimental Rust library: a property graph stored in one DynamoDB table (string `pk`, `sk`; no GSI), queried with a Gremlin-like traversal builder through a graph handle `g`. Indexes are plain items (Datomic on DynamoDB, but graph-shaped instead of Datalog). Writers are independent and use conditional writes and transactions; nothing depends on a warm cache.
 
 ## Commands
 
@@ -55,7 +55,9 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 - `src/keys.rs`: the item key layout as pure functions, escaping, and the write descriptions handed to storage closures.
 - `src/logic.rs`: graph operations (`add_vertex`, `update_vertex`, `delete_vertex`, `get_vertex`, `add_edge`, `update_edge`, `remove_edge`, `edges`) and the error enums.
 - `src/traversal.rs`: the traversal builder and interpreter, and the terminals.
-- `src/dynamodb.rs`: the adapter; callers wrap its functions in closures.
+- `src/graph.rs`: the front end over `logic` and `traversal`: `Graph` (storage, indexes, trees; writes and starts), `Query` steps and async terminals, `Sub` bodies, typed-state repeats, `P` predicates, plain `Arg`s, `Storage` (a struct of boxed closures).
+- `src/memory.rs`: `Memory`, an in-memory `Storage` for tests and examples.
+- `src/dynamodb.rs`: the adapter; `dynamodb::storage(client, table)` for the handle, or wrap its functions in closures for the core.
 - `tests/emulator.rs`: adapter tests on the shared table `graph-ddb-test`, namespaced per test. `tests/hierarchy.rs`: the hierarchy import test. `tests/common/mod.rs`: emulator client and table.
 
 ## More

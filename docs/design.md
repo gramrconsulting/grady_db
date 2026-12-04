@@ -38,6 +38,7 @@
 - **No full scan.** A traversal starts from ids or from a declared index; `V()` would need a scan.
 - **Gremlin semantics where Gremlin has the step**: bag results, `path()`, `P.between` bounds, the scalar part of the sort order.
 - **Bounded repeats only.** Every repeat form takes its bound, so a missing bound is a compile error.
+- **A Gremlin-like front end over the pure core.** A graph handle `g` (`graph::Graph`) holds the storage, the indexes and the trees, built with a typed builder (`typed-builder`, as in GramrEMS): the storage is required at compile time, the declarations default to none. Traversals start from it, take plain arguments and end with async terminal methods; writes go through it too, so reads and writes share one declaration. Storage is a plain struct of closures (no trait), built over DynamoDB or from custom closures. Repeats are typed-state: a repeat without its bound cannot be continued, run or awaited. `to`/`to_e` take a direction (Out, In, Both). `logic` and `traversal` stay the pure core; the handle adds no graph rule.
 
 ### Open
 
@@ -45,6 +46,7 @@
 - Length limits on ids, labels and indexed strings. DynamoDB caps the sort key at 1,024 bytes and the partition key at 2,048; over-long keys fail as `GraphError::Storage`.
 - Re-added vertices restart at revision 0, so a write read before a delete and re-add can pass (a `shortcut:` in `add_vertex`).
 - Hot partitions: all vertices sharing an indexed value, and all descendants of an ancestor, are one partition (`shortcut:` comments in `keys`).
+- Traversal futures are not `Send`: the core's stream closures hit a compiler limitation ("implementation of `FnOnce` is not general enough", as in `load`, `expand`, `between`, `descend`), with any storage. Annotating those closures or collecting owned items before `stream::iter` would lift it; write futures are `Send`.
 
 ## Provisional choices (Claude's)
 
@@ -106,3 +108,15 @@
 - `nearest` left as it was: its sub-traversal already runs over all distinct candidates of all traversers together, so a hop by key inside is one batch for a vertex and all its ancestors.
 - no negative `has_id` and no edge-end id steps: `not(has_id(..))` and `where_(out_v().has_id(..))` express them with no storage call; an `until` of id tests reads no vertex.
 - `only` as a modifier of every `Labels` form, the mirror of `except`; two `only` keep the labels both list; `only` with no label still runs the query (only `any_of` of nothing makes none).
+
+### Graph handle
+
+- the modules `graph` (handle, query, storage) and `memory`; the names `Graph`, `Query`, `Sub` (an anonymous traversal, Gremlin's `__`), `Branches`, `Cond`, `Repeating`, `Open`, `Chosen`, `EmitFirst`, `Storage`, `Port`, `Stored`, `Arg`, `Has`, `P`, `Direction`, `GraphError::Invalid`, `dynamodb::storage`.
+- `Storage` has one boxed closure per adapter function, named after it, each `Send + Sync + 'static` returning a boxed `Send` future, so a handle can be shared across threads; its fields are public (wrapping a few ports of an existing storage is struct update syntax, as the hierarchy test counts calls) and `Storage::builder()` takes plain closures. `dynamodb::storage` takes an owned `Client` (cheap to clone) and the table name.
+- one generic `Arg<T>` trait for every plain argument, with explicit impls: text, `String` and the parsed type for names; `i32`/`i64` (`Int`), `bool`, `&str`/`String`, `f64` (parsed as `Float`), `Float` and `Value` for values; a label, `None` or `Labels` for a hop's labels. `From` impls on `Value` for those literal types, so write properties are `(key, Value)` pairs (`("age", 42.into())`) and changes `(key, Option<Value>)`; an edge is three arguments.
+- a query holds `Result<Traversal<At>, GraphError>`: the first argument error wins and later steps are skipped; the core's index-start refusals (`NotIndexed`, ...) are returned by the terminal too, so no step needs `?`.
+- `has(key, x)` overloaded through the `Has` enum (value or predicate): no value type is a predicate type, so the choice is unambiguous; `has_where` kept. Predicates are free functions `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `between` returning `P`, which keeps a NaN bound's error for the terminal.
+- `Direction` is a front-end enum, separate from `domain::Direction` (the two stored directions); `to`/`to_e` map it to the core's `out`/`in_`/`both` hops, so `Both` never reaches the key layer and the core is unchanged; `out`, `in_`, `both` and the edge forms call `to`/`to_e`.
+- the repeat bound as `.times(n)` closing a `Repeating` value (Gremlin's shape) rather than `until(cond, max)`: `until(cond).times(max)`; two state markers, `Open` (may take `emit` or `until`) and `Chosen`, as the core allows one ending per repeat; emit-first as `emit()` on the query, which offers only `repeat`.
+- crate-private `empty()` constructors on `Body`, `Union` and `Until`, so the front end builds bodies directly rather than through the core's closures.
+- `Memory` shipped in the crate (the README examples run on it and assert), with the adapter's write conditions under one lock and BatchGetItem's limits refused as a storage error; the core's own test fakes stay, as they assert those limits and inspect raw items.
