@@ -4,7 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aws-sdk-dynamodb = "1.141.0"
 thiserror = "2.0.21"
 
 [dev-dependencies]
+aws-config = "1.13.4"
+aws-smithy-http-client = { version = "1.5.3", features = ["rustls-aws-lc"] }
 tokio = { version = "1.54.1", features = ["macros", "rt"] }

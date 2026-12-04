@@ -1,0 +1,200 @@
+//! Adapter tests against the AWS Emulator. Run with `emulator/test.sh`.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
+use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
+use graph_ddb::domain::{Direction, Edge, Label, VertexId};
+use graph_ddb::dynamodb::{create_table, put_pair, query_prefix};
+use graph_ddb::keys::{Key, edge_key};
+use graph_ddb::logic::{GraphError, StoreError, add_edge, edges};
+
+/// A client that can only reach a local emulator, and a fresh table for one test.
+async fn fresh_table(test: &str) -> (Client, String) {
+    let endpoint = std::env::var("AWS_ENDPOINT_URL")
+        .expect("AWS_ENDPOINT_URL is not set: run these tests with emulator/test.sh");
+    assert!(
+        endpoint.starts_with("https://127.0.0.1:"),
+        "refusing to run against {endpoint}: only a local emulator is allowed"
+    );
+    // The Rust SDK does not read AWS_CA_BUNDLE; trust only the emulator's certificate.
+    let ca = std::fs::read(std::env::var("AWS_CA_BUNDLE").expect("AWS_CA_BUNDLE is not set"))
+        .expect("the emulator's ca.pem is not readable");
+    let tls_context = TlsContext::builder()
+        .with_trust_store(TrustStore::empty().with_pem_certificate(ca))
+        .build()
+        .unwrap();
+    let http_client = aws_smithy_http_client::Builder::new()
+        .tls_provider(Provider::Rustls(CryptoMode::AwsLc))
+        .tls_context(tls_context)
+        .build_https();
+    let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .endpoint_url(endpoint)
+        .http_client(http_client)
+        .load()
+        .await;
+    let client = Client::new(&config);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let table = format!("{test}-{nanos}");
+    create_table(&client, &table).await.unwrap();
+    (client, table)
+}
+
+fn v(id: &str) -> VertexId {
+    VertexId::parse(id).unwrap()
+}
+
+fn edge(source: &str, label: &str, target: &str) -> Edge {
+    Edge {
+        source: v(source),
+        label: Label::parse(label).unwrap(),
+        target: v(target),
+    }
+}
+
+async fn add(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
+    add_edge(e, |pair| put_pair(client, table, pair)).await
+}
+
+async fn read(
+    client: &Client,
+    table: &str,
+    direction: Direction,
+    vertex: &str,
+    label: Option<&str>,
+) -> Vec<Edge> {
+    let label = label.map(|l| Label::parse(l).unwrap());
+    edges(direction, &v(vertex), label.as_ref(), |p| {
+        query_prefix(client, table, p)
+    })
+    .await
+    .unwrap()
+}
+
+/// Given alice knows bob and alice knowsx carol in DynamoDB, when each end is asked,
+/// then edges come back from both ends, by direction and by whole label.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn edges_are_stored_and_read_from_both_ends() {
+    let (client, table) = fresh_table("both-ends").await;
+    let knows = edge("alice", "knows", "bob");
+    let knowsx = edge("alice", "knowsx", "carol");
+    add(&client, &table, &knows).await.unwrap();
+    add(&client, &table, &knowsx).await.unwrap();
+
+    assert_eq!(
+        read(&client, &table, Direction::Out, "alice", None).await,
+        vec![knows.clone(), knowsx.clone()]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::Out, "alice", Some("knows")).await,
+        vec![knows.clone()]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "bob", None).await,
+        vec![knows]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "carol", Some("knowsx")).await,
+        vec![knowsx]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "alice", None).await,
+        vec![]
+    );
+}
+
+/// Given alice knows bob, when it is added again, then it is refused.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn an_existing_edge_is_refused() {
+    let (client, table) = fresh_table("duplicate").await;
+    let e = edge("alice", "knows", "bob");
+    add(&client, &table, &e).await.unwrap();
+
+    assert_eq!(
+        add(&client, &table, &e).await,
+        Err(GraphError::EdgeExists(e))
+    );
+}
+
+/// Given only the in-edge item of alice knows bob exists, when the pair is written,
+/// then the write is refused and the out-edge item is not written either.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_refused_pair_writes_neither_item() {
+    let (client, table) = fresh_table("atomic").await;
+    let e = edge("alice", "knows", "bob");
+    let in_key = edge_key(Direction::In, &e);
+    let other = Key {
+        pk: "V#unrelated".into(),
+        sk: "O#x#y".into(),
+    };
+    put_pair(&client, &table, [other, in_key]).await.unwrap();
+
+    assert_eq!(
+        put_pair(
+            &client,
+            &table,
+            [edge_key(Direction::Out, &e), edge_key(Direction::In, &e)]
+        )
+        .await,
+        Err(StoreError::AlreadyExists)
+    );
+    assert_eq!(
+        read(&client, &table, Direction::Out, "alice", None).await,
+        vec![]
+    );
+}
+
+/// Given a vertex whose out-edges exceed one 1 MB query page, when they are read,
+/// then all of them come back.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn edges_beyond_one_query_page_are_all_read() {
+    let (client, table) = fresh_table("paging").await;
+    // About 1 KB per item, so 1,500 items need more than one page.
+    let targets: Vec<String> = (0..1500)
+        .map(|i| format!("{i:04}{}", "t".repeat(990)))
+        .collect();
+    for chunk in targets.chunks(25) {
+        let writes = chunk.iter().map(|target| {
+            let key = edge_key(Direction::Out, &edge("hub", "links", target));
+            let put = PutRequest::builder()
+                .item("pk", AttributeValue::S(key.pk))
+                .item("sk", AttributeValue::S(key.sk))
+                .build()
+                .unwrap();
+            WriteRequest::builder().put_request(put).build()
+        });
+        let out = client
+            .batch_write_item()
+            .request_items(&table, writes.collect())
+            .send()
+            .await
+            .unwrap();
+        assert!(out.unprocessed_items().is_none_or(|u| u.is_empty()));
+    }
+    let first_page = client
+        .query()
+        .table_name(&table)
+        .key_condition_expression("pk = :pk")
+        .expression_attribute_values(":pk", AttributeValue::S("V#hub".into()))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        first_page.last_evaluated_key().is_some(),
+        "the data must span several pages for this test to mean anything"
+    );
+
+    let got = read(&client, &table, Direction::Out, "hub", Some("links")).await;
+
+    let got: Vec<&str> = got.iter().map(|e| e.target.as_str()).collect();
+    assert_eq!(got, targets);
+}
