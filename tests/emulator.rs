@@ -15,12 +15,15 @@ use graph_ddb::domain::{
     Direction, Edge, IndexKind, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
-    delete_edge, get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix, query_range,
-    update_vertex as db_update_vertex,
+    delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, put_edge,
+    put_vertex, query_prefix, query_range, update_vertex as db_update_vertex,
 };
-use graph_ddb::keys::{EdgeWrite, Key, VertexUpdate, edge_key, range_key, vertex_key};
+use graph_ddb::keys::{
+    EdgeWrite, Key, VertexDelete, VertexUpdate, edge_key, range_key, vertex_key,
+};
 use graph_ddb::logic::{
-    GraphError, StoreError, add_edge, add_vertex, edges, get_vertex, remove_edge, update_vertex,
+    GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
+    update_vertex,
 };
 use graph_ddb::traversal::{Traversal, ids, vertices};
 
@@ -520,6 +523,82 @@ async fn a_stale_update_is_refused_by_the_adapter() {
         Err(StoreError::Missing(vertex_key(&v("zed"))))
     );
     assert_eq!(query_prefix(&client, &table, index).await, Ok(vec![]));
+}
+
+/// Given alice (age 42, name Al, both indexed) knows bob in DynamoDB, when she is deleted,
+/// then it is refused; once the edge is removed she is deleted, index starts no longer find her,
+/// and an edge to her is refused.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_is_deleted_once_its_edges_are_removed() {
+    let (client, table) = fresh_table("delete-vertex").await;
+    let key = |k: &str| PropertyKey::parse(k).unwrap();
+    let indexes: Indexes = [
+        (key("age"), IndexKind::Both),
+        (key("name"), IndexKind::Both),
+    ]
+    .into();
+    let s = |x: &str| Value::Str(x.into());
+    let alice = vertex(
+        "alice",
+        "person",
+        &[("age", Value::Int(42)), ("name", s("Al"))],
+    );
+    add_vertex(&alice, &indexes, |w| put_vertex(&client, &table, w))
+        .await
+        .unwrap();
+    add_v(&client, &table, &vertex("bob", "person", &[]))
+        .await
+        .unwrap();
+    let knows = edge("alice", "knows", "bob");
+    add(&client, &table, &knows).await.unwrap();
+    let delete = async || {
+        let get = |k| db_get_vertex(&client, &table, k);
+        delete_vertex(&v("alice"), &indexes, get, |w| {
+            db_delete_vertex(&client, &table, w)
+        })
+        .await
+    };
+
+    assert_eq!(delete().await, Err(GraphError::VertexHasEdges(v("alice"))));
+    assert_eq!(read_v(&client, &table, "alice").await, Some(alice));
+    let stale = VertexDelete {
+        key: vertex_key(&v("alice")),
+        revision: 7,
+        index: vec![],
+    };
+    assert_eq!(
+        db_delete_vertex(&client, &table, stale).await,
+        Err(StoreError::Conflict)
+    );
+
+    remove_edge(&knows, |w| delete_edge(&client, &table, w))
+        .await
+        .unwrap();
+    delete().await.unwrap();
+
+    assert_eq!(read_v(&client, &table, "alice").await, None);
+    assert_eq!(delete().await, Err(GraphError::VertexMissing(v("alice"))));
+    let found =
+        async |t: Result<Traversal, GraphError>| run_ids(&client, &table, &t.unwrap()).await;
+    for k in ["age", "name"] {
+        let every = Traversal::v_has_where(&indexes, key(k), Predicate::Lte(s("~")));
+        let ints = Traversal::v_has_where(&indexes, key(k), Predicate::Gte(Value::Int(i64::MIN)));
+        assert_eq!(found(every).await, vec![]);
+        assert_eq!(found(ints).await, vec![]);
+    }
+    assert_eq!(
+        found(Traversal::v_has(&indexes, key("age"), Value::Int(42))).await,
+        vec![]
+    );
+    assert_eq!(
+        found(Traversal::v_has(&indexes, key("name"), s("Al"))).await,
+        vec![]
+    );
+    assert_eq!(
+        add(&client, &table, &edge("bob", "knows", "alice")).await,
+        Err(GraphError::VertexMissing(v("alice")))
+    );
 }
 
 /// Given a vertex whose out-edges exceed one 1 MB query page, when they are read,

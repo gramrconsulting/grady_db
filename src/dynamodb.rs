@@ -12,7 +12,9 @@ use aws_sdk_dynamodb::types::{
 };
 
 use crate::domain::Value;
-use crate::keys::{EdgeDelete, EdgeWrite, Key, KeyRange, Record, VertexUpdate, VertexWrite};
+use crate::keys::{
+    EdgeDelete, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate, VertexWrite,
+};
 use crate::logic::StoreError;
 
 fn other<E: std::error::Error>(e: E) -> StoreError {
@@ -326,6 +328,39 @@ pub async fn update_vertex(
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(_, None) => StoreError::Missing(write.key),
         Refusal::Condition(_, Some(_)) => StoreError::Conflict,
+        Refusal::Store(e) => e,
+    })
+}
+
+/// Deletes a vertex item and its index items in one transaction. Nothing is written when it is
+/// refused: `Missing` if the vertex is gone, `Conflict` if its revision moved on, else
+/// `HasEdges` if it counts edge items.
+pub async fn delete_vertex(
+    client: &Client,
+    table: &str,
+    write: VertexDelete,
+) -> Result<(), StoreError> {
+    let revision = AttributeValue::N(write.revision.to_string());
+    let delete = Delete::builder()
+        .table_name(table)
+        .set_key(Some(key_item(write.key.clone())))
+        .condition_expression("revision = :revision AND degree = :zero")
+        .expression_attribute_values(":revision", revision.clone())
+        .expression_attribute_values(":zero", AttributeValue::N("0".into()))
+        .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
+        .build()
+        .map_err(other)?;
+    let mut items = vec![TransactWriteItem::builder().delete(delete).build()];
+    for key in write.index {
+        items.push(delete_key(table, key)?);
+    }
+    // Only the vertex delete has a condition; the item it found tells which part failed.
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(_, None) => StoreError::Missing(write.key),
+        Refusal::Condition(_, Some(old)) if old.get("revision") != Some(&revision) => {
+            StoreError::Conflict
+        }
+        Refusal::Condition(..) => StoreError::HasEdges,
         Refusal::Store(e) => e,
     })
 }
