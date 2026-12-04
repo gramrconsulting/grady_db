@@ -884,6 +884,8 @@ mod tests {
     /// alice knows bob (since 2019) and carol (since 2021, close); bob knows dave (since 2022);
     /// carol knows dave (since the text "2020"); alice likes dave (no properties);
     /// eve knows eve (since 2020).
+    /// Apart from them, a cycle of people without properties: fay knows gus, gus knows hal,
+    /// hal knows fay (no edge properties).
     struct Store {
         items: BTreeMap<Key, Item>,
         /// Prefix queries, for edges and for the value index alike.
@@ -915,6 +917,9 @@ mod tests {
                 ("carol", "person", Some(42)),
                 ("eve", "person", None),
                 ("dave", "robot", None),
+                ("fay", "person", None),
+                ("gus", "person", None),
+                ("hal", "person", None),
             ];
             for (id, label, age) in vertices {
                 let record = Record {
@@ -946,6 +951,9 @@ mod tests {
                 ),
                 ("alice", "likes", "dave", vec![]),
                 ("eve", "knows", "eve", vec![since(2020)]),
+                ("fay", "knows", "gus", vec![]),
+                ("gus", "knows", "hal", vec![]),
+                ("hal", "knows", "fay", vec![]),
             ];
             for (source, name, target, properties) in edges {
                 let edge = Edge {
@@ -2362,6 +2370,15 @@ mod tests {
             store.paths(friends).await,
             vec!["alice > bob", "alice > carol"]
         );
+    }
+
+    /// Given fay knows gus, gus knows hal and hal knows fay, when out(knows) is repeated 3
+    /// times, then the walk is back at fay, and its path went round the cycle once.
+    #[tokio::test]
+    async fn a_path_round_a_cycle_returns_to_its_start() {
+        let store = Store::new();
+        let round = start(&["fay"]).repeat(|b| b.out(knows()), 3);
+        assert_eq!(store.paths(round).await, vec!["fay > gus > hal > fay"]);
     }
 
     /// Given alice is started from twice, when two hops are taken, then dave holds four
