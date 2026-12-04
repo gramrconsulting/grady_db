@@ -1869,6 +1869,36 @@ mod tests {
         assert_send(on_edges().group_count_by("since"));
     }
 
+    /// Given the fixture shared as an `Arc<Graph>`, when four queries run at once in tasks
+    /// spawned on a multi-threaded runtime, then each finds what it finds alone: alice knows bob
+    /// and carol, dave is known by bob and carol, hub has the sensors s1 to s4 below it, and two
+    /// rounds of "knows" from alice reach dave twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queries_run_in_spawned_tasks() {
+        let g = Arc::new(fixture(&Arc::default()).await);
+        let spawn = |query: fn(&Graph) -> Query<'_>| {
+            let g = g.clone();
+            tokio::spawn(async move { query(&g).ids().await })
+        };
+        let tasks = [
+            spawn(|g| g.v(["alice"]).out("knows")),
+            spawn(|g| g.v(["dave"]).in_("knows")),
+            spawn(|g| g.v(["hub"]).descendants("org", "sensor")),
+            spawn(|g| g.v(["alice"]).repeat(|b| b.out("knows")).times(2)),
+        ];
+        let mut found = Vec::new();
+        for task in tasks {
+            found.push(names(task.await.unwrap().unwrap()));
+        }
+        let expected = [
+            vec!["bob", "carol"],
+            vec!["bob", "carol"],
+            vec!["s1", "s2", "s3", "s4"],
+            vec!["dave", "dave"],
+        ];
+        assert_eq!(found, expected);
+    }
+
     /// Given the fixture, then each repeat form reaches the core form with the same results
     /// and calls: two rounds from alice end on dave twice; emitted, every round; emitted first,
     /// alice too; visited once, each person once; down from hub until a sensor, the four

@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
@@ -17,7 +18,7 @@ use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
     update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
-use graph_ddb::graph::{Graph, gte};
+use graph_ddb::graph::{Graph, Query, gte};
 use graph_ddb::keys::{
     EdgeItem, EdgeWrite, Key, Place, VertexDelete, VertexUpdate, closure_prefix, edge_key,
     range_key, vertex_key,
@@ -2224,4 +2225,57 @@ async fn the_graph_handle_runs_over_the_table() {
     let below = g.v([v("hub")]).descendants("org", None).ids().await;
     assert_eq!(sorted(below.unwrap()), [v("room"), v("s1")]);
     assert_eq!(g.get_vertex(v("s2")).await, Ok(None));
+}
+
+/// Given a graph handle over the table shared as an `Arc<Graph>`, with the tree "org" over
+/// "has" edges (hub has room and s2, room has s1), when four queries run at once in tasks
+/// spawned on a multi-threaded runtime, then each finds what it finds alone: hub has room and
+/// s2, s1 is had by room, hub has room, s1 and s2 below it, and two rounds down reach s1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn queries_run_in_spawned_tasks_over_the_table() {
+    let (client, table) = shared_table("spawned").await;
+    let org = TreeName::parse("org").unwrap();
+    let tree = Tree {
+        edges: Labels::from(Label::parse("has").unwrap()),
+        parent: Parent::Source,
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client, table))
+        .trees(Trees::from([(org, tree)]))
+        .build();
+    let none: [(PropertyKey, Value); 0] = [];
+    for id in ["hub", "room", "s1", "s2"] {
+        g.add_vertex(v(id), "node", none.clone()).await.unwrap();
+    }
+    for (source, target) in [("hub", "room"), ("room", "s1"), ("hub", "s2")] {
+        g.add_edge(v(source), "has", v(target), none.clone())
+            .await
+            .unwrap();
+    }
+    // Ids are namespaced on the test's thread, before the tasks move to the workers.
+    let g = Arc::new(g);
+    let spawn = |start: &str, query: fn(Query<'_>) -> Query<'_>| {
+        let (g, start) = (g.clone(), v(start));
+        tokio::spawn(async move { query(g.v([start])).ids().await })
+    };
+    let tasks = [
+        spawn("hub", |q| q.out("has")),
+        spawn("s1", |q| q.in_("has")),
+        spawn("hub", |q| q.descendants("org", None)),
+        spawn("hub", |q| q.repeat(|b| b.out("has")).times(2)),
+    ];
+    let mut found = Vec::new();
+    for task in tasks {
+        let mut ids = task.await.unwrap().unwrap();
+        ids.sort();
+        found.push(ids);
+    }
+    let expected = [
+        vec![v("room"), v("s2")],
+        vec![v("room")],
+        vec![v("room"), v("s1"), v("s2")],
+        vec![v("s1")],
+    ];
+    assert_eq!(found, expected);
 }
