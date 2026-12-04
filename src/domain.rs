@@ -100,6 +100,45 @@ pub struct Vertex {
     pub properties: Properties,
 }
 
+/// Gremlin's comparison predicates. Only values of one type compare (int with int, string
+/// with string, bool with bool for `Eq` and `Neq` only); any other pairing does not match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Predicate {
+    Eq(Value),
+    Neq(Value),
+    Gt(Value),
+    Gte(Value),
+    Lt(Value),
+    Lte(Value),
+    /// Lower bound inclusive, upper exclusive, as Gremlin's `P.between`.
+    Between(Value, Value),
+}
+
+impl Predicate {
+    /// Whether `value` satisfies the predicate.
+    pub fn test(&self, value: &Value) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let order = |bound: &Value| match (value, bound) {
+            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+            (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
+            _ => None,
+        };
+        let same_type =
+            |bound: &Value| std::mem::discriminant(value) == std::mem::discriminant(bound);
+        match self {
+            Self::Eq(b) => value == b,
+            Self::Neq(b) => same_type(b) && value != b,
+            Self::Gt(b) => order(b) == Some(Greater),
+            Self::Gte(b) => matches!(order(b), Some(Greater | Equal)),
+            Self::Lt(b) => order(b) == Some(Less),
+            Self::Lte(b) => matches!(order(b), Some(Less | Equal)),
+            Self::Between(lo, hi) => {
+                matches!(order(lo), Some(Greater | Equal)) && order(hi) == Some(Less)
+            }
+        }
+    }
+}
+
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Edge {
@@ -132,6 +171,69 @@ mod tests {
             PropertyKey::parse(""),
             Err(ParseError::Empty("property key"))
         );
+    }
+
+    /// Given a bound of 30, when values just below, at and just above it are tested,
+    /// then each predicate matches exactly its side of the bound.
+    #[test]
+    fn integer_predicates_hold_at_their_bounds() {
+        use Predicate::*;
+        let int = Value::Int;
+        let cases = [
+            (Eq(int(30)), [false, true, false]),
+            (Neq(int(30)), [true, false, true]),
+            (Gt(int(30)), [false, false, true]),
+            (Gte(int(30)), [false, true, true]),
+            (Lt(int(30)), [true, false, false]),
+            (Lte(int(30)), [true, true, false]),
+            (Between(int(30), int(31)), [false, true, false]),
+            (Between(int(29), int(30)), [true, false, false]),
+        ];
+        for (p, expected) in cases {
+            let got = [29, 30, 31].map(|i| p.test(&int(i)));
+            assert_eq!(got, expected, "{p:?}");
+        }
+        assert!(Lt(int(i64::MIN + 1)).test(&int(i64::MIN)));
+        assert!(Gt(int(-1)).test(&int(0)));
+    }
+
+    /// Given the bound "b", strings compare byte-wise: "a#" and "a" sort below it,
+    /// "b" is equal and "b#" and "ba" above it.
+    #[test]
+    fn string_predicates_compare_byte_wise() {
+        use Predicate::*;
+        let s = |x: &str| Value::Str(x.into());
+        let values = ["a", "a#", "b", "b#", "ba"].map(s);
+        let cases = [
+            (Gt(s("b")), [false, false, false, true, true]),
+            (Gte(s("b")), [false, false, true, true, true]),
+            (Lt(s("b")), [true, true, false, false, false]),
+            (Lte(s("b")), [true, true, true, false, false]),
+            (Between(s("a#"), s("b#")), [false, true, true, false, false]),
+        ];
+        for (p, expected) in cases {
+            assert_eq!(values.clone().map(|v| p.test(&v)), expected, "{p:?}");
+        }
+    }
+
+    /// Given a predicate on one type, when a value of another type is tested,
+    /// then it does not match, not even `Neq`; bools support only `Eq` and `Neq`.
+    #[test]
+    fn a_predicate_on_another_type_does_not_match() {
+        use Predicate::*;
+        let text = Value::Str("42".into());
+        for p in [
+            Eq(Value::Int(42)),
+            Neq(Value::Int(7)),
+            Gte(Value::Int(0)),
+            Lte(Value::Int(100)),
+            Between(Value::Int(0), Value::Str("z".into())),
+        ] {
+            assert!(!p.test(&text), "{p:?}");
+        }
+        assert!(Eq(Value::Bool(true)).test(&Value::Bool(true)));
+        assert!(Neq(Value::Bool(true)).test(&Value::Bool(false)));
+        assert!(!Gt(Value::Bool(false)).test(&Value::Bool(true)));
     }
 
     #[test]
