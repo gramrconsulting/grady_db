@@ -12,16 +12,27 @@ Research and open questions: `reports/Graph index design on DynamoDB.md` (notes 
 
 ## Design decisions
 
-Record decisions here as they are made. Index layout, key design and the query language surface are still open.
+Record decisions here as they are made. The query language surface, vertex items, value indexes and counts are still open.
 
 - **Deployment:** the library must work from both short-lived callers (Lambda, no warm cache) and long-lived processes. Nothing may depend on a warm cache or a background process.
 - **No transactor:** no single serial writer as in Datomic. Writers are independent and use DynamoDB's own conditional writes and transactions where atomicity is needed.
 - **Edge identity:** no parallel edges. An edge is identified by (source, label, target); there is no separate edge id.
 - **Index layout (candidate B in the report):** each edge is two base-table items, always written in one DynamoDB transaction.
-  - Out-edge: partition = source vertex, sort key = label + target.
-  - In-edge: partition = target vertex, sort key = label + source. Target-first, so `in()` works with or without a label.
+  - Out-edge: `pk = V#<source>`, `sk = O#<label>#<target>`.
+  - In-edge: `pk = V#<target>`, `sk = I#<label>#<source>`. Target-first, so `in()` works with or without a label.
+  - `#` is not allowed in vertex ids or labels, and a label prefix ends with `#`, so `knows` never matches `knowsx`.
   - No GSI for the reverse edge. Value indexes and counts are declared, not automatic; their layout is still open.
+- **Provisional (Claude's choice, not yet confirmed by the user):**
+  - Adding an edge that already exists is refused with `EdgeExists`; it is not an idempotent upsert.
+  - `add_edge` does not check that the two vertices exist. There are no vertex items yet.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
+
+## Architecture
+
+- `domain`: `VertexId`, `Label`, `Edge`, `Direction`. Built only through `parse`.
+- `keys`: the item key layout above, as pure functions (encode, prefix, decode).
+- `logic`: graph operations (`add_edge`, `edges`). Storage comes in as closures over `Key`s; unit tests pass an in-memory set.
+- `dynamodb`: the adapter (`create_table`, `put_pair`, `query_prefix`), the only module that names the AWS SDK. Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
 
 ## Commands
 
@@ -30,11 +41,23 @@ cargo build
 cargo test                      # all tests
 cargo test <name_substring>     # tests whose path contains the substring
 cargo test -- --nocapture       # show println! output
-cargo clippy -- -D warnings     # lint; must be clean
+cargo clippy --all-targets -- -D warnings   # lint; must be clean
 cargo fmt
+
+emulator/start.sh               # AWS Emulator in Docker on 127.0.0.1:9297 (foreground, state in memory)
+emulator/test.sh                # all tests incl. the emulator ones; extra args go to cargo test
+emulator/test.sh --test emulator an_existing_edge   # one emulator test
 ```
 
-The check for a step to count as "ready": `cargo test` and `cargo clippy -- -D warnings` both pass.
+The check for a step to count as "ready": `cargo test` and `cargo clippy --all-targets -- -D warnings` both pass, plus `emulator/test.sh` when `dynamodb` or `keys` changed.
+
+### Emulator notes
+
+- `tests/emulator.rs` holds the adapter tests. They are `#[ignore]`d under plain `cargo test` and refuse any endpoint other than `https://127.0.0.1:`.
+- The emulator is AWS Emulator (github.com/aws/aws-emulator), built from `emulator/Dockerfile`; AWS publishes no image. `start.sh` turns its telemetry off.
+- The Rust SDK ignores `AWS_CA_BUNDLE`, so the test client builds its trust store from the emulator's `ca.pem`.
+- A table is `CREATING` right after `CreateTable`; wait for it (`create_table` does).
+- Each test creates its own table, since all tests share one emulator.
 
 ## Tests are the spec
 
