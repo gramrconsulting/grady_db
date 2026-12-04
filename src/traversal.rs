@@ -18,8 +18,8 @@ use std::sync::Arc;
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, PropertyKey, Value,
-    Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, Properties, PropertyKey,
+    Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeItem, Key, KeyRange, Record, edge_label_prefix, edge_prefix, index_prefix, range_of,
@@ -915,6 +915,31 @@ where
     Ok(traversers.collect())
 }
 
+/// The label and properties of each traverser's element, in order; a vertex that does not
+/// exist is left out. Vertices are read through the cache, edges carry their own.
+async fn described<G, GF>(
+    frontier: Frontier,
+    cache: &mut Cache,
+    get_vertices_fn: &G,
+) -> Result<Vec<(Label, Properties)>, GraphError>
+where
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
+    Ok(match frontier {
+        Frontier::Vertices(ids) => {
+            load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+            let vertex = |(id, _): (VertexId, Path)| cache[&id].clone();
+            (ids.into_iter().filter_map(vertex))
+                .map(|v| (v.label, v.properties))
+                .collect()
+        }
+        Frontier::Edges(edges) => (edges.into_iter())
+            .map(|((e, _), _)| (e.edge.label, e.properties))
+            .collect(),
+    })
+}
+
 /// The traversers whose vertex satisfies `keep`.
 async fn filter<G, GF>(
     frontier: Vec<(VertexId, Path)>,
@@ -1483,6 +1508,86 @@ where
     )
     .await?;
     Ok(found.len())
+}
+
+/// Like [`ids`], for vertex and edge traversals alike: the value of the property `key` of each
+/// traverser's element, as Gremlin's `values(key)`: a bag, in the traversers' order (so
+/// specified after [`Traversal::order`]). An element without the key, or a vertex that does
+/// not exist, contributes nothing. Vertices are read once per run; edges need no read.
+pub async fn values<At, E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<At>,
+    key: &PropertyKey,
+    query_edges_fn: E,
+    get_vertices_fn: G,
+    query_prefix_fn: Q,
+    query_range_fn: R,
+) -> Result<Vec<Value>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(
+        traversal,
+        &query_edges_fn,
+        &get_vertices_fn,
+        query_prefix_fn,
+        query_range_fn,
+        &mut cache,
+        false,
+    )
+    .await?;
+    let found = described(found, &mut cache, &get_vertices_fn).await?;
+    Ok(found
+        .into_iter()
+        .filter_map(|(_, mut properties)| properties.remove(key))
+        .collect())
+}
+
+/// Like [`values`] for several keys: one row per traverser whose element exists, holding
+/// the value of each of `keys` in turn, `None` where the element lacks it.
+pub async fn value_rows<At, E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<At>,
+    keys: &[PropertyKey],
+    query_edges_fn: E,
+    get_vertices_fn: G,
+    query_prefix_fn: Q,
+    query_range_fn: R,
+) -> Result<Vec<Vec<Option<Value>>>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(
+        traversal,
+        &query_edges_fn,
+        &get_vertices_fn,
+        query_prefix_fn,
+        query_range_fn,
+        &mut cache,
+        false,
+    )
+    .await?;
+    let found = described(found, &mut cache, &get_vertices_fn).await?;
+    let row = |(_, properties): (Label, Properties)| {
+        keys.iter()
+            .map(|key| properties.get(key).cloned())
+            .collect()
+    };
+    Ok(found.into_iter().map(row).collect())
 }
 
 #[cfg(test)]
@@ -4189,5 +4294,101 @@ mod tests {
             0
         );
         assert_eq!((store.gets.get(), store.queries.get()), (0, 4));
+    }
+
+    impl Store {
+        /// The values of `key` the traversal ends with, as returned.
+        async fn values<At>(&self, traversal: Traversal<At>, key: &PropertyKey) -> Vec<Value> {
+            let found = values(
+                &traversal,
+                key,
+                |k| self.query_edges(k),
+                |keys| self.get(keys),
+                |k| self.query(k),
+                |r| self.range(r),
+            )
+            .await;
+            found.unwrap()
+        }
+
+        /// The rows of `keys` the traversal ends with, sorted.
+        async fn value_rows<At>(
+            &self,
+            traversal: Traversal<At>,
+            keys: &[PropertyKey],
+        ) -> Vec<Vec<Option<Value>>> {
+            let found = value_rows(
+                &traversal,
+                keys,
+                |k| self.query_edges(k),
+                |keys| self.get(keys),
+                |k| self.query(k),
+                |r| self.range(r),
+            )
+            .await;
+            let mut found = found.unwrap();
+            found.sort();
+            found
+        }
+    }
+
+    /// Given bob (30), carol (42) and dave (no age) are alice's neighbours, when their ages are
+    /// asked for, then bob's and carol's come back and dave contributes nothing; after an
+    /// order the values come in that order; an unknown id and an empty result give nothing.
+    #[tokio::test]
+    async fn values_returns_a_property_of_each_vertex() {
+        let store = Store::new();
+        let mut ages = store.values(start(&["alice"]).out(None), &age()).await;
+        ages.sort();
+        assert_eq!(ages, vec![Value::Int(30), Value::Int(42)]);
+        assert_eq!((store.gets.get(), store.queries.get()), (4, 1));
+
+        let sorted = start(&["carol", "dave", "alice", "bob"]).order(age(), Order::Asc);
+        assert_eq!(
+            store.values(sorted, &age()).await,
+            vec![Value::Int(30), Value::Int(42), Value::Int(42)]
+        );
+        let unknown = Traversal::v_unchecked([v("ghost"), v("bob")]);
+        assert_eq!(store.values(unknown, &age()).await, vec![Value::Int(30)]);
+        assert_eq!(
+            store.values(start(&["dave"]).out(None), &age()).await,
+            Vec::<Value>::new()
+        );
+    }
+
+    /// Given alice's edges knows bob (since 2019), knows carol (since 2021, close) and likes
+    /// dave (none), when their since values are asked for, then the two come back from the
+    /// edges themselves, with no vertex read beyond alice.
+    #[tokio::test]
+    async fn values_returns_a_property_of_each_edge_without_reading_vertices() {
+        let store = Store::new();
+        let mut since = store.values(start(&["alice"]).out_e(None), &since()).await;
+        since.sort();
+        assert_eq!(since, vec![Value::Int(2019), Value::Int(2021)]);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+    }
+
+    /// Given the same neighbours and edges, when rows of two keys are asked for, then each
+    /// existing element gives a row, None where it lacks a key; an unknown id gives no row.
+    #[tokio::test]
+    async fn value_rows_return_optional_values_of_several_keys() {
+        let store = Store::new();
+        let colour = PropertyKey::parse("colour").unwrap();
+        let close = PropertyKey::parse("close").unwrap();
+        let people = Traversal::v_unchecked([v("bob"), v("ghost"), v("dave")]);
+        assert_eq!(
+            store.value_rows(people, &[age(), colour]).await,
+            vec![vec![None, None], vec![Some(Value::Int(30)), None]]
+        );
+        assert_eq!(
+            store
+                .value_rows(start(&["alice"]).out_e(None), &[since(), close])
+                .await,
+            vec![
+                vec![None, None],
+                vec![Some(Value::Int(2019)), None],
+                vec![Some(Value::Int(2021)), Some(Value::Bool(true))]
+            ]
+        );
     }
 }
