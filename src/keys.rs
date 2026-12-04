@@ -98,12 +98,13 @@ pub struct EdgeUpdate {
 }
 
 /// One atomic write: both `delete` keys exist and go, each `degree` vertex's degree drops by
-/// the count, and each `detach` holds.
+/// the count, and each `detach` and `stay` holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeDelete {
     pub delete: [Key; 2],
     pub degree: Vec<(Key, u64)>,
     pub detach: Vec<Detach>,
+    pub stay: Vec<Stay>,
 }
 
 /// Part of an edge delete: `child` leaves `parent` in `tree`. The child's ancestors are still
@@ -116,6 +117,15 @@ pub struct Detach {
     pub child: Key,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
+}
+
+/// Part of an edge delete: `child` was read not hanging under the edge in `tree`, so it stays
+/// where it is. Its ancestors there are still `ancestors` (empty: none). It is a `degree` key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stay {
+    pub tree: String,
+    pub child: Key,
+    pub ancestors: Vec<String>,
 }
 
 /// One atomic write: the vertex item at `key` is still at `revision`; its properties become

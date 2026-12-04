@@ -1749,6 +1749,41 @@ async fn an_attach_is_refused_for_a_child_with_children_or_a_stale_read() {
     );
 }
 
+/// Given hall has_sensor m1 added without the org tree in DynamoDB, read for a removal with org
+/// declared (m1 not in the tree), when the edge is removed and attached again before the
+/// write reaches the adapter, then it is refused as a conflict and writes nothing: m1 stays
+/// under hall with its edge and closure item.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_removal_of_an_edge_attached_since_the_read_is_refused() {
+    let (client, table) = plant("remove-attached").await;
+    let sensor = edge("hall", "has_sensor", "m1");
+    add(&client, &table, &sensor).await.unwrap();
+
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
+    let write = |w| async {
+        detach(&client, &table, &sensor).await.unwrap();
+        attach(&client, &table, &sensor).await.unwrap();
+        delete_edge(&client, &table, w).await
+    };
+    let found = remove_edge(&sensor, &org_tree(), get, write).await;
+    assert_eq!(found, Err(GraphError::Conflict));
+    let under_hall = Place {
+        ancestors: vec![ns("hall")],
+        children: 0,
+    };
+    assert_eq!(place(&client, &table, "m1").await, under_hall);
+    assert_eq!(place(&client, &table, "hall").await.children, 1);
+    assert_eq!(
+        closure(&client, &table, "hall", None).await,
+        [format!("sensor#001#{}", ns("m1"))]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::Out, "hall", None).await,
+        vec![sensor]
+    );
+}
+
 /// Given a chain c0 has_ c1 has_ ... c95 in DynamoDB, when c96 is attached under c95, then
 /// its transaction of exactly 100 operations is written; c97 under c96 is refused.
 #[tokio::test]

@@ -234,6 +234,11 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
         }
+        for s in &write.stay {
+            if place(&items, &s.child, &s.tree).ancestors != s.ancestors {
+                return Err(StoreError::Conflict);
+            }
+        }
         for (k, n) in write.degree {
             record(&mut items, &k).degree -= n;
         }

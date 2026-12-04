@@ -19,7 +19,7 @@ use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Read,
-    Record, VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
+    Record, Stay, VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -129,14 +129,15 @@ const UP: &str = "up#";
 const KIDS: &str = "kids#";
 
 /// Adds `n` to the degree of the vertex at `key`, which must exist, and applies the parts of
-/// `attach` and `detach` that concern it, under their conditions. Returns the old item when a
-/// condition fails.
+/// `attach`, `detach` and `stay` that concern it, under their conditions. Returns the old item
+/// when a condition fails.
 fn vertex_update(
     table: &str,
     key: &Key,
     n: i64,
     attach: &[Attach],
     detach: &[Detach],
+    stay: &[Stay],
 ) -> Result<TransactWriteItem, StoreError> {
     let (mut set, mut add, mut remove) = (Vec::new(), vec!["degree :n".to_owned()], Vec::new());
     let mut conditions = vec!["attribute_exists(pk)".to_owned()];
@@ -197,6 +198,19 @@ fn vertex_update(
             names.insert(kids, format!("{KIDS}{}", d.tree));
         }
     }
+    for (i, s) in stay.iter().filter(|s| s.child == *key).enumerate() {
+        let up = format!("#su{i}");
+        if s.ancestors.is_empty() {
+            conditions.push(format!("attribute_not_exists({up})"));
+        } else {
+            conditions.push(format!("{up} = :su{i}"));
+            values.insert(
+                format!(":su{i}"),
+                AttributeValue::S(ancestor_list(&s.ancestors)),
+            );
+        }
+        names.insert(up, format!("{UP}{}", s.tree));
+    }
     let mut expression = format!("ADD {}", add.join(", "));
     if !set.is_empty() {
         expression = format!("SET {} {expression}", set.join(", "));
@@ -224,7 +238,14 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
     // The vertex updates go first, so a missing vertex is the first failure reported.
     let mut items = Vec::new();
     for (key, n) in &write.degree {
-        items.push(vertex_update(table, key, *n as i64, &write.attach, &[])?);
+        items.push(vertex_update(
+            table,
+            key,
+            *n as i64,
+            &write.attach,
+            &[],
+            &[],
+        )?);
     }
     for key in &write.put {
         let mut item = key_item(key.clone());
@@ -306,7 +327,8 @@ pub async fn update_edge(
 
 /// Applies an edge delete in one transaction, each vertex's degree and tree changes in one
 /// update. Nothing is written when it is refused: `Missing` naming the first absent `delete`
-/// key, else the first absent `degree` key, else `Conflict` if a `detach` no longer holds.
+/// key, else the first absent `degree` key, else `Conflict` if a `detach` or `stay` no
+/// longer holds.
 pub async fn delete_edge(
     client: &Client,
     table: &str,
@@ -323,7 +345,8 @@ pub async fn delete_edge(
         items.push(TransactWriteItem::builder().delete(delete).build());
     }
     for (key, n) in &write.degree {
-        items.push(vertex_update(table, key, -(*n as i64), &[], &write.detach)?);
+        let (detach, stay) = (&write.detach, &write.stay);
+        items.push(vertex_update(table, key, -(*n as i64), &[], detach, stay)?);
     }
     for key in write.detach.iter().flat_map(|d| &d.closure) {
         items.push(delete_key(table, key.clone())?);

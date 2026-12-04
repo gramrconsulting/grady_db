@@ -92,6 +92,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 
 - Attach (`add_edge` of an edge whose label is in a declared tree): both ends are read first (one BatchGetItem). The child's update sets `up#<tree>` under the condition that it has no `up#<tree>` and no or zero `kids#<tree>`. The parent's update adds 1 to `kids#<tree>` under the condition that its `up#<tree>` is as read (or absent). One closure item per ancestor of the child, the parent included. Operations: 2 edge items + 2 vertex updates + one per ancestor, so a vertex may be at most 96 levels below its root.
 - Detach (`remove_edge` of the edge through which the child hangs under the parent): the child is read first. The child's update removes `up#<tree>` under the condition that it is as read and the child has no children; the parent's update adds -1 to `kids#<tree>`. Its closure items are deleted.
+- Stay (`remove_edge` of a tree-label edge through which the child was read not hanging: added without the tree declared, or the child missing): the child's update is conditioned on `up#<tree>` being as read (absent if none), so an edge attached since the read is not removed from under its child.
 - A failed tree condition (a vertex changed since the read) is `Conflict`.
 
 ### How refusals are told apart

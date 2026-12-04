@@ -1257,6 +1257,57 @@ mod tests {
         assert_eq!(now.get_vertex("b").await, Ok(None));
     }
 
+    /// Storage over `memory` whose edge deletes first let `other` write: another writer
+    /// acting between a removal's read and its write.
+    fn interleaved(memory: &Memory, other: fn(Graph) -> BoxFuture<'static, ()>) -> Storage {
+        let s = memory.storage();
+        let (delete, memory) = (Arc::new(s.delete_edge), memory.clone());
+        Storage {
+            delete_edge: Box::new(move |w| {
+                let (delete, memory) = (delete.clone(), memory.clone());
+                Box::pin(async move {
+                    other(org_over(memory.storage())).await;
+                    delete(w).await
+                })
+            }),
+            ..s
+        }
+    }
+
+    /// Given hub has s1 added without the tree "org" declared, when the edge is removed through
+    /// a handle declaring org while another writer removes it and adds it again with org
+    /// declared between the read and the write, then the removal is refused as a conflict and
+    /// s1 stays under hub.
+    #[tokio::test]
+    async fn a_removal_of_an_edge_attached_since_the_read_conflicts() {
+        let memory = Memory::new();
+        let none: [(&str, Value); 0] = [];
+        let plain = Graph::builder().storage(memory.storage()).build();
+        for id in ["hub", "s1"] {
+            plain.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+        plain
+            .add_edge("hub", "has", "s1", none.clone())
+            .await
+            .unwrap();
+        let g = org_over(interleaved(&memory, |other| {
+            Box::pin(async move {
+                let none: [(&str, Value); 0] = [];
+                other.remove_edge("hub", "has", "s1").await.unwrap();
+                other.add_edge("hub", "has", "s1", none).await.unwrap();
+            })
+        }));
+
+        assert_eq!(
+            g.remove_edge("hub", "has", "s1").await,
+            Err(GraphError::Conflict)
+        );
+        let now = org_over(memory.storage());
+        let up = now.v(["s1"]).ancestors("org").ids().await;
+        assert_eq!(up, Ok(vec![v("hub")]));
+        assert_eq!(now.v(["hub"]).out("has").ids().await, Ok(vec![v("s1")]));
+    }
+
     /// Given a handle over counted storage, when writes get an empty id, a label or property
     /// key with '#', then each is refused naming the argument, and storage is never called.
     #[tokio::test]
