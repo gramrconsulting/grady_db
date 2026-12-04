@@ -10,10 +10,10 @@ use aws_sdk_dynamodb::types::{
 };
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
-use graph_ddb::domain::{Direction, Edge, Label, VertexId};
-use graph_ddb::dynamodb::{put_pair, query_prefix};
+use graph_ddb::domain::{Direction, Edge, Label, PropertyKey, Value, Vertex, VertexId};
+use graph_ddb::dynamodb::{get_vertex as db_get_vertex, put_pair, put_vertex, query_prefix};
 use graph_ddb::keys::{Key, edge_key};
-use graph_ddb::logic::{GraphError, StoreError, add_edge, edges};
+use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
 
 /// A client that can only reach a local emulator, and a fresh table for one test.
 async fn fresh_table(test: &str) -> (Client, String) {
@@ -110,6 +110,52 @@ async fn read(
     })
     .await
     .unwrap()
+}
+
+fn vertex(id: &str, label: &str, properties: &[(&str, Value)]) -> Vertex {
+    Vertex {
+        id: v(id),
+        label: Label::parse(label).unwrap(),
+        properties: properties
+            .iter()
+            .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+            .collect(),
+    }
+}
+
+async fn add_v(client: &Client, table: &str, vertex: &Vertex) -> Result<(), GraphError> {
+    add_vertex(vertex, |k, r| put_vertex(client, table, k, r)).await
+}
+
+async fn read_v(client: &Client, table: &str, id: &str) -> Option<Vertex> {
+    get_vertex(&v(id), |k| db_get_vertex(client, table, k))
+        .await
+        .unwrap()
+}
+
+/// Given a person alice with a string, a number and a flag in DynamoDB, when she is read,
+/// then she comes back unchanged; a second alice is refused; nobody else is there.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_is_stored_once_and_read_back() {
+    let (client, table) = fresh_table("vertex").await;
+    let alice = vertex(
+        "alice",
+        "person",
+        &[
+            ("name", Value::Str("Alice".into())),
+            ("age", Value::Int(-42)),
+            ("admin", Value::Bool(true)),
+        ],
+    );
+    add_v(&client, &table, &alice).await.unwrap();
+
+    assert_eq!(
+        add_v(&client, &table, &vertex("alice", "robot", &[])).await,
+        Err(GraphError::VertexExists(v("alice")))
+    );
+    assert_eq!(read_v(&client, &table, "alice").await, Some(alice));
+    assert_eq!(read_v(&client, &table, "nobody").await, None);
 }
 
 /// Given alice knows bob and alice knowsx carol in DynamoDB, when each end is asked,
