@@ -800,6 +800,13 @@ impl Frontier {
         }
     }
 
+    fn len(&self) -> usize {
+        match self {
+            Self::Vertices(ids) => ids.len(),
+            Self::Edges(edges) => edges.len(),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         match self {
             Self::Vertices(ids) => ids.is_empty(),
@@ -1443,6 +1450,39 @@ where
     )
     .await?;
     Ok(found.paths())
+}
+
+/// Like [`ids`], for vertex and edge traversals alike: the number of traversers, as
+/// Gremlin's `count()`. It reads no vertex that no step needs.
+pub async fn count<At, E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<At>,
+    query_edges_fn: E,
+    get_vertices_fn: G,
+    query_prefix_fn: Q,
+    query_range_fn: R,
+) -> Result<usize, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(
+        traversal,
+        &query_edges_fn,
+        &get_vertices_fn,
+        query_prefix_fn,
+        query_range_fn,
+        &mut cache,
+        false,
+    )
+    .await?;
+    Ok(found.len())
 }
 
 #[cfg(test)]
@@ -4106,5 +4146,48 @@ mod tests {
         });
         assert_eq!(store.ids(nobody).await, Vec::<String>::new());
         assert_eq!((store.gets.get(), store.queries.get()), (2, 1));
+    }
+
+    impl Store {
+        /// The number of traversers the traversal ends with.
+        async fn count<At>(&self, traversal: Traversal<At>) -> usize {
+            let found = count(
+                &traversal,
+                |k| self.query_edges(k),
+                |keys| self.get(keys),
+                |k| self.query(k),
+                |r| self.range(r),
+            )
+            .await;
+            found.unwrap()
+        }
+    }
+
+    /// Given alice knows bob and carol and likes dave, when alice is started twice and her
+    /// neighbours counted, then all six traversers count, at one query and no vertex read
+    /// beyond the start; unchecked starts count without any read, edges count too, and an
+    /// empty result counts zero.
+    #[tokio::test]
+    async fn count_counts_traversers_without_reading_vertices() {
+        let store = Store::new();
+        assert_eq!(store.count(start(&["alice", "alice"]).out(None)).await, 6);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+
+        let store = Store::new();
+        let unchecked = Traversal::v_unchecked([v("alice"), v("ghost")]).out(knows());
+        assert_eq!(store.count(unchecked).await, 2);
+        assert_eq!(
+            store
+                .count(Traversal::v_unchecked([v("alice")]).out_e(None))
+                .await,
+            3
+        );
+        assert_eq!(
+            store
+                .count(Traversal::v_unchecked([v("dave")]).out(None))
+                .await,
+            0
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (0, 4));
     }
 }
