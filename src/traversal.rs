@@ -36,7 +36,11 @@ enum Start {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Stage {
     Step(Step),
-    Repeat { body: Vec<Step>, times: usize },
+    Repeat {
+        body: Vec<Step>,
+        times: usize,
+        emit: bool,
+    },
 }
 
 /// A traversal, built step by step and run with [`ids`] or [`vertices`].
@@ -128,9 +132,19 @@ impl Traversal {
     /// Applies the body `times` times, each to the traversers the last round left; the result
     /// is what the last round leaves. `times` is mandatory: 0 changes nothing, and the repeat
     /// stops early once no traverser is left.
-    pub fn repeat(mut self, body: impl FnOnce(Body) -> Body, times: usize) -> Self {
+    pub fn repeat(self, body: impl FnOnce(Body) -> Body, times: usize) -> Self {
+        self.repeat_stage(body, times, false)
+    }
+
+    /// Like [`repeat`](Self::repeat), but the result is every round's traversers together: after
+    /// 1, 2, ..., `times` applications, as a bag. The start traversers are not part of it.
+    pub fn repeat_emit(self, body: impl FnOnce(Body) -> Body, times: usize) -> Self {
+        self.repeat_stage(body, times, true)
+    }
+
+    fn repeat_stage(mut self, body: impl FnOnce(Body) -> Body, times: usize, emit: bool) -> Self {
         let body = body(Body(Vec::new())).0;
-        self.stages.push(Stage::Repeat { body, times });
+        self.stages.push(Stage::Repeat { body, times, emit });
         self
     }
 
@@ -341,7 +355,8 @@ where
             Stage::Step(step) => {
                 frontier = apply(step, frontier, query_prefix_fn, get_vertex_fn, cache).await?;
             }
-            Stage::Repeat { body, times } => {
+            Stage::Repeat { body, times, emit } => {
+                let mut emitted = Vec::new();
                 for _ in 0..*times {
                     if frontier.is_empty() {
                         break;
@@ -350,6 +365,12 @@ where
                         frontier =
                             apply(step, frontier, query_prefix_fn, get_vertex_fn, cache).await?;
                     }
+                    if *emit {
+                        emitted.extend(frontier.iter().cloned());
+                    }
+                }
+                if *emit {
+                    frontier = emitted;
                 }
             }
         }
@@ -924,5 +945,67 @@ mod tests {
             store.ids(traversal.dedup().out(knows())).await,
             vec!["bob", "carol"]
         );
+    }
+    /// Given alice knows bob and carol, who both know dave, when out(knows) is repeated with
+    /// emit, then the result is the bag of rounds 1..n, without the start: n = 0 is empty,
+    /// 1 is bob and carol, 2 adds dave twice, and 3 adds nothing (dave knows no one).
+    #[tokio::test]
+    async fn repeat_emit_collects_every_round() {
+        let store = Store::new();
+        let hops = |n| start(&["alice"]).repeat_emit(|b| b.out(knows()), n);
+        assert_eq!(store.ids(hops(0)).await, Vec::<String>::new());
+        assert_eq!(store.ids(hops(1)).await, vec!["bob", "carol"]);
+        assert_eq!(
+            store.ids(hops(2)).await,
+            vec!["bob", "carol", "dave", "dave"]
+        );
+        assert_eq!(
+            store.ids(hops(3)).await,
+            vec!["bob", "carol", "dave", "dave"]
+        );
+    }
+
+    /// Emit reads no more than the plain repeat: the same calls for 3 rounds and for 50.
+    #[tokio::test]
+    async fn repeat_emit_stops_early_on_an_empty_frontier() {
+        let store = Store::new();
+        store
+            .ids(start(&["alice"]).repeat_emit(|b| b.out(knows()), 50))
+            .await;
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 4));
+    }
+
+    /// Given eve knows herself, when repeated with emit, then she comes back once per round;
+    /// with both, a self-loop yields her twice per traverser: 2 in round 1, 4 in round 2.
+    #[tokio::test]
+    async fn repeat_emit_over_a_cycle_ends_at_the_bound() {
+        let store = Store::new();
+        let looped = start(&["eve"]).repeat_emit(|b| b.out(knows()), 3);
+        assert_eq!(store.ids(looped).await, vec!["eve", "eve", "eve"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+
+        let store = Store::new();
+        let both = start(&["eve"]).repeat_emit(|b| b.both(knows()), 2);
+        assert_eq!(store.ids(both).await, vec!["eve"; 6]);
+        // one query per direction in each of the 2 rounds, however many traversers sit on eve
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 4));
+    }
+
+    /// Given the multi-step body of the plain repeat, when emitted, then rounds 1 and 2
+    /// are both in the bag, at the same cost.
+    #[tokio::test]
+    async fn repeat_emit_runs_a_body_with_several_steps() {
+        let store = Store::new();
+        let up = start(&["dave"]).repeat_emit(|b| b.in_(knows()).has_label(label("person")), 2);
+        assert_eq!(store.ids(up).await, vec!["alice", "alice", "bob", "carol"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (4, 3));
+    }
+
+    /// Given a repeat with emit is followed by dedup, then each emitted vertex stays once.
+    #[tokio::test]
+    async fn steps_run_after_a_repeat_emit() {
+        let store = Store::new();
+        let reached = start(&["alice"]).repeat_emit(|b| b.out(None), 2).dedup();
+        assert_eq!(store.ids(reached).await, vec!["bob", "carol", "dave"]);
     }
 }
