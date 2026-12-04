@@ -1,7 +1,6 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
-use crate::domain::{Direction, Edge, Label, PropertyKey, Vertex, VertexId};
-use std::collections::BTreeSet;
+use crate::domain::{Direction, Edge, Indexes, Label, PropertyKey, Vertex, VertexId};
 
 use crate::keys::{
     EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix, index_key,
@@ -44,14 +43,14 @@ pub(crate) fn storage(e: StoreError) -> GraphError {
     }
 }
 
-/// Adds `vertex`, findable afterwards by each of its properties whose key is in `indexed`.
+/// Adds `vertex`, findable afterwards by each of its properties whose key `indexes` declares.
 /// `put_vertex_fn` must apply the write atomically and fail with `StoreError::AlreadyExists`,
 /// writing nothing, if the vertex key exists.
 ///
 /// The index only knows vertices added with the key declared: there is no backfill.
 pub async fn add_vertex<F, Fut>(
     vertex: &Vertex,
-    indexed: &BTreeSet<PropertyKey>,
+    indexes: &Indexes,
     put_vertex_fn: F,
 ) -> Result<(), GraphError>
 where
@@ -61,7 +60,7 @@ where
     let index = vertex
         .properties
         .iter()
-        .filter(|(key, _)| indexed.contains(*key))
+        .filter(|(key, _)| indexes.get(*key).is_some_and(|k| k.equality()))
         .map(|(key, value)| index_key(key, value, &vertex.id))
         .collect();
     let record = Record {
@@ -164,7 +163,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
-    use crate::domain::Value;
+    use crate::domain::{IndexKind, Value};
 
     /// Items by key; only vertex items carry a record.
     #[derive(Default)]
@@ -213,7 +212,7 @@ mod tests {
         async fn add_indexed(&self, vertex: &Vertex, indexed: &[&str]) -> Result<(), GraphError> {
             let indexed = indexed
                 .iter()
-                .map(|k| PropertyKey::parse(k).unwrap())
+                .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Equality))
                 .collect();
             add_vertex(vertex, &indexed, |write| self.put_vertex(write)).await
         }

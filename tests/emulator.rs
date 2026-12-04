@@ -10,7 +10,9 @@ use aws_sdk_dynamodb::types::{
 };
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
-use graph_ddb::domain::{Direction, Edge, Label, PropertyKey, Value, Vertex, VertexId};
+use graph_ddb::domain::{
+    Direction, Edge, IndexKind, Indexes, Label, PropertyKey, Value, Vertex, VertexId,
+};
 use graph_ddb::dynamodb::{get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix};
 use graph_ddb::keys::{EdgeWrite, Key, edge_key};
 use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
@@ -148,7 +150,7 @@ async fn add_indexed(
 ) -> Result<(), GraphError> {
     let indexed = indexed
         .iter()
-        .map(|k| PropertyKey::parse(k).unwrap())
+        .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Equality))
         .collect();
     add_vertex(vertex, &indexed, |write| put_vertex(client, table, write)).await
 }
@@ -424,9 +426,9 @@ async fn a_traversal_runs_against_dynamodb() {
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_traversal_starts_from_the_value_index() {
     let (client, table) = fresh_table("value-index").await;
-    let indexed: std::collections::BTreeSet<PropertyKey> = ["age", "name"]
+    let indexed: Indexes = ["age", "name"]
         .iter()
-        .map(|k| PropertyKey::parse(k).unwrap())
+        .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Equality))
         .collect();
     let person = |id: &str, age, name: &str| {
         vertex(

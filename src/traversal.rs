@@ -3,11 +3,11 @@
 //!
 //! Results are a bag: a vertex reached twice comes back twice. Their order is unspecified.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-use crate::domain::{Direction, Label, PropertyKey, Value, Vertex, VertexId};
+use crate::domain::{Direction, Indexes, Label, PropertyKey, Value, Vertex, VertexId};
 use crate::keys::{Key, Record, index_prefix, vertex_from_index_key};
 use crate::logic::{GraphError, StoreError, edges, get_vertex, storage};
 
@@ -107,15 +107,11 @@ impl Traversal {
     }
 
     /// Starts at every vertex whose property `key` equals `value`, read from the value index.
-    /// Refused unless `key` is in `indexed`: there is no scan to fall back on.
+    /// Refused unless `indexes` declares an equality index on `key`: there is no scan to fall back on.
     ///
     /// Finds only vertices added with `key` declared; reads the whole index partition.
-    pub fn v_has(
-        indexed: &BTreeSet<PropertyKey>,
-        key: PropertyKey,
-        value: Value,
-    ) -> Result<Self, GraphError> {
-        if !indexed.contains(&key) {
+    pub fn v_has(indexes: &Indexes, key: PropertyKey, value: Value) -> Result<Self, GraphError> {
+        if !indexes.get(&key).is_some_and(|k| k.equality()) {
             return Err(GraphError::NotIndexed(key));
         }
         Ok(Self {
@@ -425,7 +421,7 @@ mod tests {
     use std::cell::Cell;
     use std::collections::BTreeMap;
 
-    use crate::domain::Edge;
+    use crate::domain::{Edge, IndexKind};
     use crate::keys::{edge_key, vertex_key};
 
     /// The fixture graph, counting storage calls.
@@ -756,7 +752,7 @@ mod tests {
     }
 
     /// A store filled through `add_vertex`, so the write side and the index start must agree.
-    async fn indexed_people(indexed: &BTreeSet<PropertyKey>) -> Store {
+    async fn indexed_people(indexed: &Indexes) -> Store {
         let mut store = Store::new();
         store.items.clear();
         let items = std::cell::RefCell::new(BTreeMap::new());
@@ -791,9 +787,9 @@ mod tests {
         store
     }
 
-    fn declared(keys: &[&str]) -> BTreeSet<PropertyKey> {
+    fn declared(keys: &[&str]) -> Indexes {
         keys.iter()
-            .map(|k| PropertyKey::parse(k).unwrap())
+            .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Equality))
             .collect()
     }
 

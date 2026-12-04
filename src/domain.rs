@@ -72,6 +72,27 @@ pub enum Value {
 
 pub type Properties = BTreeMap<PropertyKey, Value>;
 
+/// The value indexes a declared property key has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexKind {
+    Equality,
+    Range,
+    Both,
+}
+
+impl IndexKind {
+    pub fn equality(self) -> bool {
+        matches!(self, Self::Equality | Self::Both)
+    }
+
+    pub fn range(self) -> bool {
+        matches!(self, Self::Range | Self::Both)
+    }
+}
+
+/// The caller's index declaration: a plain value passed to each call, never stored.
+pub type Indexes = BTreeMap<PropertyKey, IndexKind>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vertex {
     pub id: VertexId,
