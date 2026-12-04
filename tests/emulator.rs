@@ -1,13 +1,17 @@
 //! Adapter tests against the AWS Emulator. Run with `emulator/test.sh`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
-use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
+use aws_sdk_dynamodb::client::Waiters;
+use aws_sdk_dynamodb::types::{
+    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, PutRequest,
+    ScalarAttributeType, WriteRequest,
+};
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 use graph_ddb::domain::{Direction, Edge, Label, VertexId};
-use graph_ddb::dynamodb::{create_table, put_pair, query_prefix};
+use graph_ddb::dynamodb::{put_pair, query_prefix};
 use graph_ddb::keys::{Key, edge_key};
 use graph_ddb::logic::{GraphError, StoreError, add_edge, edges};
 
@@ -41,8 +45,40 @@ async fn fresh_table(test: &str) -> (Client, String) {
         .unwrap()
         .as_nanos();
     let table = format!("{test}-{nanos}");
-    create_table(&client, &table).await.unwrap();
+    create_table(&client, &table).await;
     (client, table)
+}
+
+/// The table the library expects: string `pk` and `sk`, on-demand.
+async fn create_table(client: &Client, table: &str) {
+    let mut request = client
+        .create_table()
+        .table_name(table)
+        .billing_mode(BillingMode::PayPerRequest);
+    for (name, key_type) in [("pk", KeyType::Hash), ("sk", KeyType::Range)] {
+        request = request
+            .attribute_definitions(
+                AttributeDefinition::builder()
+                    .attribute_name(name)
+                    .attribute_type(ScalarAttributeType::S)
+                    .build()
+                    .unwrap(),
+            )
+            .key_schema(
+                KeySchemaElement::builder()
+                    .attribute_name(name)
+                    .key_type(key_type)
+                    .build()
+                    .unwrap(),
+            );
+    }
+    request.send().await.unwrap();
+    client
+        .wait_until_table_exists()
+        .table_name(table)
+        .wait(Duration::from_secs(60))
+        .await
+        .unwrap();
 }
 
 fn v(id: &str) -> VertexId {

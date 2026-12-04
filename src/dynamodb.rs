@@ -1,59 +1,15 @@
 //! DynamoDB adapter: the only module that names the AWS SDK. Wrap these in closures for `logic`.
 
-use std::time::Duration;
-
 use aws_sdk_dynamodb::Client;
-use aws_sdk_dynamodb::client::Waiters;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
-use aws_sdk_dynamodb::types::{
-    AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType, Put,
-    ScalarAttributeType, TransactWriteItem,
-};
+use aws_sdk_dynamodb::types::{AttributeValue, Put, TransactWriteItem};
 
 use crate::keys::Key;
 use crate::logic::StoreError;
 
 fn other<E: std::error::Error>(e: E) -> StoreError {
     StoreError::Other(DisplayErrorContext(e).to_string())
-}
-
-/// Creates the graph table (string `pk` and `sk`, on-demand) and waits until it is usable.
-pub async fn create_table(client: &Client, table: &str) -> Result<(), StoreError> {
-    let attr = |name, key_type| {
-        Ok::<_, StoreError>((
-            AttributeDefinition::builder()
-                .attribute_name(name)
-                .attribute_type(ScalarAttributeType::S)
-                .build()
-                .map_err(other)?,
-            KeySchemaElement::builder()
-                .attribute_name(name)
-                .key_type(key_type)
-                .build()
-                .map_err(other)?,
-        ))
-    };
-    let (pk_def, pk_key) = attr("pk", KeyType::Hash)?;
-    let (sk_def, sk_key) = attr("sk", KeyType::Range)?;
-    client
-        .create_table()
-        .table_name(table)
-        .billing_mode(BillingMode::PayPerRequest)
-        .attribute_definitions(pk_def)
-        .attribute_definitions(sk_def)
-        .key_schema(pk_key)
-        .key_schema(sk_key)
-        .send()
-        .await
-        .map_err(other)?;
-    client
-        .wait_until_table_exists()
-        .table_name(table)
-        .wait(Duration::from_secs(60))
-        .await
-        .map_err(other)?;
-    Ok(())
 }
 
 /// Writes both keys in one transaction; `AlreadyExists`, with nothing written, if either exists.
