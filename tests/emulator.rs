@@ -160,7 +160,7 @@ fn props(properties: &[(&str, Value)]) -> Properties {
 /// The ids a traversal ends on, sorted: result order is unspecified.
 async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<VertexId> {
     let edges = |k| query_edges(client, table, k);
-    let get = |k| db_get_vertex(client, table, k);
+    let get = |keys| get_vertices(client, table, keys);
     let query = |k| query_prefix(client, table, k);
     let range = |r| query_range(client, table, r);
     let mut found = ids(traversal, edges, get, query, range).await.unwrap();
@@ -812,7 +812,7 @@ async fn a_traversal_runs_against_dynamodb() {
     }
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
-    let get = |k| db_get_vertex(&client, &table, k);
+    let get = |keys| get_vertices(&client, &table, keys);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
 
@@ -872,7 +872,7 @@ async fn an_edge_traversal_runs_against_dynamodb() {
     let key = |k: &str| PropertyKey::parse(k).unwrap();
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
-    let get = |k| db_get_vertex(&client, &table, k);
+    let get = |keys| get_vertices(&client, &table, keys);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
 
@@ -959,7 +959,7 @@ async fn a_traversal_starts_from_the_value_index() {
 
     let friends = aged(42).out(Label::parse("knows").unwrap());
     let edges = |k| query_edges(&client, &table, k);
-    let get = |k| db_get_vertex(&client, &table, k);
+    let get = |keys| get_vertices(&client, &table, keys);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     assert_eq!(
@@ -1025,7 +1025,7 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
     let key = |k: &str| PropertyKey::parse(k).unwrap();
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
-    let get = |k| db_get_vertex(&client, &table, k);
+    let get = |keys| get_vertices(&client, &table, keys);
     let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     let vertex_at = |id: &str| Element::Vertex(v(id));
@@ -1226,4 +1226,27 @@ async fn a_batch_read_over_16_mb_returns_every_vertex() {
     for (_, record) in &found {
         assert_eq!(record.properties.get("blob"), Some(&blob));
     }
+}
+
+/// Given 250 people, each with their number, in DynamoDB, when the vertices terminal returns
+/// them all, then each comes back with its properties, read over three batches.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn vertices_beyond_one_batch_are_all_read() {
+    let (client, table) = fresh_table("batches").await;
+    let people: Vec<Vertex> = (0..250)
+        .map(|i| vertex(&format!("p{i:03}"), "person", &[("n", Value::Int(i))]))
+        .collect();
+    for person in &people {
+        add_v(&client, &table, person).await.unwrap();
+    }
+
+    let all = Traversal::v(people.iter().map(|p| p.id.clone()));
+    let edges = |k| query_edges(&client, &table, k);
+    let get = |keys| get_vertices(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k);
+    let range = |r| query_range(&client, &table, r);
+    let mut found = vertices(&all, edges, get, query, range).await.unwrap();
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(found, people);
 }

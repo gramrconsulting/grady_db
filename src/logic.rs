@@ -1,6 +1,6 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Predicate, Properties, PropertyKey, Value,
@@ -231,6 +231,29 @@ where
 {
     let record = get_vertex_fn(vertex_key(id)).await.map_err(storage)?;
     record.map(|r| parse_vertex(id, r)).transpose()
+}
+
+/// The vertices of `ids`, distinct, read in one call; `None` for an id with no vertex.
+pub(crate) async fn get_vertices<F, Fut>(
+    ids: &[&VertexId],
+    get_vertices_fn: F,
+) -> Result<Vec<(VertexId, Option<Vertex>)>, GraphError>
+where
+    F: FnOnce(Vec<Key>) -> Fut,
+    Fut: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
+    let keys = ids.iter().map(|id| vertex_key(id)).collect();
+    let found = get_vertices_fn(keys).await.map_err(storage)?;
+    let mut found: HashMap<Key, Record> = found.into_iter().collect();
+    ids.iter()
+        .map(|id| {
+            let record = found.remove(&vertex_key(id));
+            Ok((
+                (*id).clone(),
+                record.map(|r| parse_vertex(id, r)).transpose()?,
+            ))
+        })
+        .collect()
 }
 
 fn parse_vertex(id: &VertexId, record: Record) -> Result<Vertex, GraphError> {
@@ -484,6 +507,15 @@ mod tests {
             })
         }
 
+        async fn get_vertices(&self, keys: Vec<Key>) -> Result<Vec<(Key, Record)>, StoreError> {
+            let items = self.0.borrow();
+            let vertex = |key: Key| match items.get(&key) {
+                Some(Item::Vertex(record)) => Some((key, record.clone())),
+                _ => None,
+            };
+            Ok(keys.into_iter().filter_map(vertex).collect())
+        }
+
         async fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
             let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
@@ -577,7 +609,7 @@ mod tests {
         /// The ids a traversal ends on, sorted: result order is unspecified.
         async fn found(&self, traversal: Result<Traversal, GraphError>) -> Vec<VertexId> {
             let edges = |k| self.query_edges(k);
-            let get = |k| self.get_vertex(k);
+            let get = |keys| self.get_vertices(keys);
             let query = |k| self.query_prefix(k);
             let range = |r| self.query_range(r);
             let found = ids(&traversal.unwrap(), edges, get, query, range).await;

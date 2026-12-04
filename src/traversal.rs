@@ -25,10 +25,13 @@ use crate::keys::{
     EdgeItem, Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key,
     vertex_from_range_key,
 };
-use crate::logic::{self, GraphError, StoreError, get_vertex, storage};
+use crate::logic::{self, GraphError, StoreError, get_vertices, storage};
 
 /// Storage calls in flight at once while a frontier is expanded or loaded.
 const CONCURRENCY: usize = 16;
+
+/// Most vertices read in one storage call: DynamoDB's limit for BatchGetItem.
+const BATCH_SIZE: usize = 100;
 
 const OUT: &[Direction] = &[Direction::Out];
 const IN: &[Direction] = &[Direction::In];
@@ -513,29 +516,25 @@ fn distinct<'a>(ids: impl IntoIterator<Item = &'a VertexId>) -> Vec<&'a VertexId
     ids
 }
 
-/// Reads the vertices of `ids` that are not cached yet, each once.
-// shortcut: one GetItem per vertex; move to BatchGetItem when frontiers get wide.
+/// Reads the vertices of `ids` that are not cached yet, each once, in batches of distinct ids.
 async fn load<'a, G, GF>(
     cache: &mut Cache,
     ids: impl IntoIterator<Item = &'a VertexId>,
-    get_vertex_fn: &G,
+    get_vertices_fn: &G,
 ) -> Result<(), GraphError>
 where
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
-    let missing = distinct(ids)
-        .into_iter()
-        .filter(|id| !cache.contains_key(*id));
-    let read: Vec<(VertexId, Option<Vertex>)> =
-        stream::iter(missing)
-            .map(|id| async move {
-                Ok::<_, GraphError>((id.clone(), get_vertex(id, get_vertex_fn).await?))
-            })
-            .buffer_unordered(CONCURRENCY)
-            .try_collect()
-            .await?;
-    cache.extend(read);
+    let missing: Vec<&VertexId> = (distinct(ids).into_iter())
+        .filter(|id| !cache.contains_key(*id))
+        .collect();
+    let read: Vec<Vec<(VertexId, Option<Vertex>)>> = stream::iter(missing.chunks(BATCH_SIZE))
+        .map(|batch| get_vertices(batch, get_vertices_fn))
+        .buffer_unordered(CONCURRENCY)
+        .try_collect()
+        .await?;
+    cache.extend(read.into_iter().flatten());
     Ok(())
 }
 
@@ -584,14 +583,14 @@ where
 async fn filter<G, GF>(
     frontier: Vec<(VertexId, Path)>,
     cache: &mut Cache,
-    get_vertex_fn: &G,
+    get_vertices_fn: &G,
     keep: impl Fn(&Vertex) -> bool,
 ) -> Result<Vec<(VertexId, Path)>, GraphError>
 where
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
-    load(cache, frontier.iter().map(|(id, _)| id), get_vertex_fn).await?;
+    load(cache, frontier.iter().map(|(id, _)| id), get_vertices_fn).await?;
     Ok(frontier
         .into_iter()
         .filter(|(id, _)| cache[id].as_ref().is_some_and(&keep))
@@ -616,14 +615,14 @@ async fn apply<E, EF, G, GF>(
     step: &Step,
     frontier: Frontier,
     query_edges_fn: &E,
-    get_vertex_fn: &G,
+    get_vertices_fn: &G,
     cache: &mut Cache,
 ) -> Result<Frontier, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
     use Frontier::{Edges, Vertices};
     let keep = |edges: Vec<(EdgeAt, Path)>, test: &dyn Fn(&EdgeWithProperties) -> bool| {
@@ -686,7 +685,7 @@ where
             Edges(edges)
         }
         (Step::Order(key, order), Vertices(ids)) => {
-            load(cache, ids.iter().map(|(id, _)| id), get_vertex_fn).await?;
+            load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
             let value =
                 |(id, _): &(VertexId, Path)| cache[id].as_ref()?.properties.get(key).cloned();
             Vertices(sorted(ids, value, *order))
@@ -715,15 +714,15 @@ where
             e.properties.get(key).is_some_and(|x| predicate.test(x))
         }),
         (Step::HasLabel(label), Vertices(ids)) => {
-            Vertices(filter(ids, cache, get_vertex_fn, |v| v.label == *label).await?)
+            Vertices(filter(ids, cache, get_vertices_fn, |v| v.label == *label).await?)
         }
         (Step::Has(key, value), Vertices(ids)) => {
             let keep = |v: &Vertex| v.properties.get(key) == Some(value);
-            Vertices(filter(ids, cache, get_vertex_fn, keep).await?)
+            Vertices(filter(ids, cache, get_vertices_fn, keep).await?)
         }
         (Step::HasWhere(key, predicate), Vertices(ids)) => {
             let keep = |v: &Vertex| v.properties.get(key).is_some_and(|x| predicate.test(x));
-            Vertices(filter(ids, cache, get_vertex_fn, keep).await?)
+            Vertices(filter(ids, cache, get_vertices_fn, keep).await?)
         }
         (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
     })
@@ -732,7 +731,7 @@ where
 async fn run<At, E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: &E,
-    get_vertex_fn: &G,
+    get_vertices_fn: &G,
     query_prefix_fn: Q,
     query_range_fn: R,
     cache: &mut Cache,
@@ -741,8 +740,8 @@ async fn run<At, E, EF, G, GF, Q, QF, R, RF>(
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     Q: FnOnce(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
@@ -750,7 +749,7 @@ where
 {
     let start: Vec<VertexId> = match &traversal.start {
         Start::Ids(ids) => {
-            load(cache, ids, get_vertex_fn).await?;
+            load(cache, ids, get_vertices_fn).await?;
             ids.iter()
                 .filter(|id| cache[*id].is_some())
                 .cloned()
@@ -780,7 +779,7 @@ where
     for stage in &traversal.stages {
         match stage {
             Stage::Step(step) => {
-                frontier = apply(step, frontier, query_edges_fn, get_vertex_fn, cache).await?;
+                frontier = apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
             }
             Stage::Repeat { body, times, emit } => {
                 let mut emitted = Vec::new();
@@ -790,7 +789,7 @@ where
                     }
                     for step in body {
                         frontier =
-                            apply(step, frontier, query_edges_fn, get_vertex_fn, cache).await?;
+                            apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
                     }
                     if *emit {
                         let Frontier::Vertices(ids) = &frontier else {
@@ -808,23 +807,24 @@ where
     Ok(frontier)
 }
 
-/// Runs `traversal` and returns the ids of the vertices it ends on. `query_edges_fn` and
-/// `get_vertex_fn` are the storage closures of `logic::edges` and `logic::get_vertex`;
-/// they are called many times. `query_prefix_fn` returns every key under a prefix and
+/// Runs `traversal` and returns the ids of the vertices it ends on. `query_edges_fn` is the
+/// storage closure of `logic::edges`; `get_vertices_fn` takes at most 100 distinct vertex
+/// keys and returns the records of those that exist, each with its key. Both are called many
+/// times, never with no key. `query_prefix_fn` returns every key under a prefix and
 /// `query_range_fn` every key of a [`KeyRange`]; each is called at most once, for an index
 /// or a range start.
 pub async fn ids<E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal,
     query_edges_fn: E,
-    get_vertex_fn: G,
+    get_vertices_fn: G,
     query_prefix_fn: Q,
     query_range_fn: R,
 ) -> Result<Vec<VertexId>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     Q: FnOnce(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
@@ -834,7 +834,7 @@ where
     let found = run(
         traversal,
         &query_edges_fn,
-        &get_vertex_fn,
+        &get_vertices_fn,
         query_prefix_fn,
         query_range_fn,
         &mut cache,
@@ -848,15 +848,15 @@ where
 pub async fn vertices<E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal,
     query_edges_fn: E,
-    get_vertex_fn: G,
+    get_vertices_fn: G,
     query_prefix_fn: Q,
     query_range_fn: R,
 ) -> Result<Vec<Vertex>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     Q: FnOnce(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
@@ -866,7 +866,7 @@ where
     let found = run(
         traversal,
         &query_edges_fn,
-        &get_vertex_fn,
+        &get_vertices_fn,
         query_prefix_fn,
         query_range_fn,
         &mut cache,
@@ -874,7 +874,7 @@ where
     )
     .await?
     .vertices();
-    load(&mut cache, found.iter().map(|(id, _)| id), &get_vertex_fn).await?;
+    load(&mut cache, found.iter().map(|(id, _)| id), &get_vertices_fn).await?;
     Ok(found
         .iter()
         .filter_map(|(id, _)| cache[id].clone())
@@ -886,15 +886,15 @@ where
 pub async fn edges<E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal<OnEdge>,
     query_edges_fn: E,
-    get_vertex_fn: G,
+    get_vertices_fn: G,
     query_prefix_fn: Q,
     query_range_fn: R,
 ) -> Result<Vec<EdgeWithProperties>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     Q: FnOnce(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
@@ -904,7 +904,7 @@ where
     let found = run(
         traversal,
         &query_edges_fn,
-        &get_vertex_fn,
+        &get_vertices_fn,
         query_prefix_fn,
         query_range_fn,
         &mut cache,
@@ -925,15 +925,15 @@ where
 pub async fn paths<At, E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: E,
-    get_vertex_fn: G,
+    get_vertices_fn: G,
     query_prefix_fn: Q,
     query_range_fn: R,
 ) -> Result<Vec<Vec<Element>>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Key) -> GF,
-    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     Q: FnOnce(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
@@ -943,7 +943,7 @@ where
     let found = run(
         traversal,
         &query_edges_fn,
-        &get_vertex_fn,
+        &get_vertices_fn,
         query_prefix_fn,
         query_range_fn,
         &mut cache,
@@ -956,8 +956,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-    use std::collections::BTreeMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{BTreeMap, BTreeSet};
 
     use crate::domain::{Edge, IndexKind};
     use crate::keys::{edge_key, vertex_key};
@@ -974,7 +974,10 @@ mod tests {
         items: BTreeMap<Key, Item>,
         /// Prefix queries, for edges and for the value index alike.
         queries: Cell<usize>,
+        /// Vertices read, one per key of a batch.
         gets: Cell<usize>,
+        /// The size of each batch read, in call order.
+        batches: RefCell<Vec<usize>>,
         ranges: Cell<usize>,
     }
 
@@ -1056,6 +1059,7 @@ mod tests {
                 items,
                 queries: Cell::new(0),
                 gets: Cell::new(0),
+                batches: RefCell::new(Vec::new()),
                 ranges: Cell::new(0),
             }
         }
@@ -1081,12 +1085,18 @@ mod tests {
             Ok(self.under(&prefix).filter_map(edge).collect())
         }
 
-        async fn get(&self, key: Key) -> Result<Option<Record>, StoreError> {
-            self.gets.set(self.gets.get() + 1);
-            Ok(match self.items.get(&key) {
-                Some(Item::Vertex(record)) => Some(record.clone()),
+        /// Refuses what BatchGetItem refuses: no key, more than 100, or a key twice.
+        async fn get(&self, keys: Vec<Key>) -> Result<Vec<(Key, Record)>, StoreError> {
+            assert!((1..=100).contains(&keys.len()), "{} keys", keys.len());
+            let distinct: BTreeSet<&Key> = keys.iter().collect();
+            assert_eq!(distinct.len(), keys.len(), "a key twice in {keys:?}");
+            self.gets.set(self.gets.get() + keys.len());
+            self.batches.borrow_mut().push(keys.len());
+            let vertex = |key: Key| match self.items.get(&key) {
+                Some(Item::Vertex(record)) => Some((key, record.clone())),
                 _ => None,
-            })
+            };
+            Ok(keys.into_iter().filter_map(vertex).collect())
         }
 
         async fn range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
@@ -1113,7 +1123,7 @@ mod tests {
             let found = ids(
                 &traversal,
                 |k| self.query_edges(k),
-                |k| self.get(k),
+                |keys| self.get(keys),
                 |k| self.query(k),
                 |r| self.range(r),
             )
@@ -1134,7 +1144,7 @@ mod tests {
             let found = edges(
                 &traversal,
                 |k| self.query_edges(k),
-                |k| self.get(k),
+                |keys| self.get(keys),
                 |k| self.query(k),
                 |r| self.range(r),
             )
@@ -1161,7 +1171,7 @@ mod tests {
             let found = paths(
                 &traversal,
                 |k| self.query_edges(k),
-                |k| self.get(k),
+                |keys| self.get(keys),
                 |k| self.query(k),
                 |r| self.range(r),
             )
@@ -1303,7 +1313,7 @@ mod tests {
         let failed = ids(
             &start(&["alice"]).out(None),
             |_| async { Err(StoreError::Other("throttled".into())) },
-            |k| store.get(k),
+            |keys| store.get(keys),
             |k| store.query(k),
             |r| store.range(r),
         )
@@ -1417,7 +1427,7 @@ mod tests {
         let mut found = vertices(
             &traversal,
             |k| store.query_edges(k),
-            |k| store.get(k),
+            |keys| store.get(keys),
             |k| store.query(k),
             |r| store.range(r),
         )
@@ -2136,7 +2146,7 @@ mod tests {
         let found = vertices(
             &reached(),
             |k| store.query_edges(k),
-            |k| store.get(k),
+            |keys| store.get(keys),
             |k| store.query(k),
             |r| store.range(r),
         )
@@ -2770,7 +2780,7 @@ mod tests {
         let found = vertices(
             &sorted,
             |k| store.query_edges(k),
-            |k| store.get(k),
+            |keys| store.get(keys),
             |k| store.query(k),
             |r| store.range(r),
         )
@@ -2779,5 +2789,134 @@ mod tests {
         let found: Vec<&str> = found.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(found, vec!["carol", "carol", "bob", "bob"]);
         assert_eq!((store.gets.get(), store.queries.get()), (4, 1));
+    }
+
+    impl Store {
+        /// The fixture plus `n` people p000, p001, ... without properties or edges.
+        fn with_people(n: usize) -> Self {
+            let mut store = Store::new();
+            for i in 0..n {
+                let record = Record {
+                    label: "person".into(),
+                    properties: BTreeMap::new(),
+                    degree: 0,
+                    revision: 0,
+                };
+                let key = vertex_key(&v(&format!("p{i:03}")));
+                store.items.insert(key, Item::Vertex(record));
+            }
+            store
+        }
+
+        /// The size of each batch read, largest first: batches may run in any order.
+        fn batch_sizes(&self) -> Vec<usize> {
+            let mut sizes = self.batches.borrow().clone();
+            sizes.sort_by(|a, b| b.cmp(a));
+            sizes
+        }
+    }
+
+    fn people(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("p{i:03}")).collect()
+    }
+
+    /// Given alice knows bob and carol and likes dave, when out(None) is filtered by label,
+    /// then alice is read in one batch and bob, carol and dave together in a second.
+    #[tokio::test]
+    async fn a_frontier_is_read_in_one_batch() {
+        let store = Store::new();
+        let people = start(&["alice"]).out(None).has_label(label("person"));
+        assert_eq!(store.ids(people).await, vec!["bob", "carol"]);
+        assert_eq!(*store.batches.borrow(), vec![1, 3]);
+        assert_eq!(store.gets.get(), 4);
+    }
+
+    /// Given 250 more people, when a traversal starts from all of them, then they are read in
+    /// three batches of 100, 100 and 50.
+    #[tokio::test]
+    async fn vertices_beyond_one_batch_are_read_in_batches_of_100() {
+        let store = Store::with_people(250);
+        let all = Traversal::v(people(250).iter().map(|id| v(id)));
+        assert_eq!(store.ids(all).await, people(250));
+        assert_eq!(store.batch_sizes(), vec![100, 100, 50]);
+        assert_eq!(store.gets.get(), 250);
+    }
+
+    /// Given two paths from alice to dave, when dave's two traversers are filtered by label,
+    /// then dave is in his batch once (the fake refuses a key twice) and both traversers stay.
+    #[tokio::test]
+    async fn a_vertex_reached_twice_is_in_its_batch_once() {
+        let store = Store::new();
+        let robots = start(&["alice"])
+            .out(knows())
+            .out(knows())
+            .has_label(label("robot"));
+        assert_eq!(store.ids(robots).await, vec!["dave", "dave"]);
+        assert_eq!(*store.batches.borrow(), vec![1, 1]);
+    }
+
+    /// Given bob and carol were read by a label filter, when a property filter follows,
+    /// then it makes no further batch read.
+    #[tokio::test]
+    async fn a_second_filter_reads_no_vertex_again() {
+        let store = Store::new();
+        let aged = start(&["alice"])
+            .out(knows())
+            .has_label(label("person"))
+            .has(age(), Value::Int(42));
+        assert_eq!(store.ids(aged).await, vec!["carol"]);
+        assert_eq!(*store.batches.borrow(), vec![1, 2]);
+    }
+
+    /// Given no start ids, or dave without outgoing edges, when a filter follows, then the
+    /// empty frontier makes no batch read; an index start followed by a hop makes none either.
+    #[tokio::test]
+    async fn an_empty_frontier_or_no_vertex_step_reads_no_batch() {
+        let store = Store::new();
+        let nobody = start(&[]).has_label(label("person"));
+        assert_eq!(store.ids(nobody).await, Vec::<String>::new());
+        assert_eq!(store.batches.borrow().len(), 0);
+
+        let after_dave = start(&["dave"]).out(None).has_label(label("person"));
+        assert_eq!(store.ids(after_dave).await, Vec::<String>::new());
+        assert_eq!(*store.batches.borrow(), vec![1]);
+
+        let mut store = Store::new();
+        store.items.insert(
+            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")),
+            Item::Index,
+        );
+        let friends = Traversal::v_has(&declared(&["age"]), age(), Value::Int(42))
+            .unwrap()
+            .out(knows());
+        assert_eq!(store.ids(friends).await, vec!["bob", "carol"]);
+        assert_eq!(store.batches.borrow().len(), 0);
+    }
+
+    /// Given 250 more people and a store that fails the batch holding p150, when a traversal
+    /// starts from all of them, then it fails with that storage error.
+    #[tokio::test]
+    async fn a_failed_batch_fails_the_traversal() {
+        let store = Store::with_people(250);
+        let all = Traversal::v(people(250).iter().map(|id| v(id)));
+        let p150 = vertex_key(&v("p150"));
+        let get = |keys: Vec<Key>| {
+            let (fails, store) = (keys.contains(&p150), &store);
+            async move {
+                match fails {
+                    true => Err(StoreError::Other("throttled".into())),
+                    false => store.get(keys).await,
+                }
+            }
+        };
+        let found = ids(
+            &all,
+            |k| store.query_edges(k),
+            get,
+            |k| store.query(k),
+            |r| store.range(r),
+        )
+        .await;
+        assert_eq!(found, Err(GraphError::Storage("throttled".into())));
     }
 }
