@@ -11,12 +11,12 @@ use aws_sdk_dynamodb::types::{
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 use graph_ddb::domain::{
-    Direction, Edge, IndexKind, Indexes, Label, PropertyKey, Value, Vertex, VertexId,
+    Direction, Edge, IndexKind, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
     get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix, query_range,
 };
-use graph_ddb::keys::{EdgeWrite, Key, edge_key};
+use graph_ddb::keys::{EdgeWrite, Key, edge_key, range_key};
 use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
 use graph_ddb::traversal::{Traversal, ids, vertices};
 
@@ -516,4 +516,117 @@ async fn a_repeat_runs_against_dynamodb() {
         run_ids(&client, &table, &every).await,
         vec![v("alice"), v("bob"), v("bob"), v("carol")]
     );
+}
+
+/// Given a, b, c and d aged -5, -1, 0 and 3 and named "a", "a#", "a#b" and "ab" in DynamoDB,
+/// with age range-indexed and name both, when traversals start from range predicates,
+/// then they find exactly the vertices on the right side of each bound.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_traversal_starts_from_the_range_index() {
+    let (client, table) = fresh_table("range-index").await;
+    let key = |k: &str| PropertyKey::parse(k).unwrap();
+    let indexes: Indexes = [
+        (key("age"), IndexKind::Range),
+        (key("name"), IndexKind::Both),
+    ]
+    .into();
+    let person = |id: &str, age, name: &str| {
+        vertex(
+            id,
+            "person",
+            &[("age", Value::Int(age)), ("name", Value::Str(name.into()))],
+        )
+    };
+    for p in [
+        person("a", -5, "a"),
+        person("b", -1, "a#"),
+        person("c", 0, "a#b"),
+        person("d", 3, "ab"),
+    ] {
+        add_vertex(&p, &indexes, |write| put_vertex(&client, &table, write))
+            .await
+            .unwrap();
+    }
+    let int = Value::Int;
+    let s = |x: &str| Value::Str(x.into());
+    let found = async |k: &str, predicate| {
+        let traversal = Traversal::v_has_where(&indexes, key(k), predicate).unwrap();
+        run_ids(&client, &table, &traversal).await
+    };
+
+    assert_eq!(
+        found("age", Predicate::Lt(int(0))).await,
+        vec![v("a"), v("b")]
+    );
+    assert_eq!(
+        found("age", Predicate::Gte(int(-1))).await,
+        vec![v("b"), v("c"), v("d")]
+    );
+    assert_eq!(
+        found("age", Predicate::Between(int(-5), int(0))).await,
+        vec![v("a"), v("b")]
+    );
+    assert_eq!(found("age", Predicate::Gt(int(3))).await, vec![]);
+    assert_eq!(
+        found("name", Predicate::Gt(s("a#"))).await,
+        vec![v("c"), v("d")]
+    );
+    assert_eq!(
+        found("name", Predicate::Lte(s("a#"))).await,
+        vec![v("a"), v("b")]
+    );
+    assert_eq!(found("name", Predicate::Eq(s("a#"))).await, vec![v("b")]);
+    let equal = Traversal::v_has(&indexes, key("name"), s("a#")).unwrap();
+    assert_eq!(run_ids(&client, &table, &equal).await, vec![v("b")]);
+}
+
+/// Given range items whose matches exceed one 1 MB query page, when a range start reads them,
+/// then all of them come back, bounded exactly.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_range_beyond_one_query_page_is_all_read() {
+    let (client, table) = fresh_table("range-paging").await;
+    let bulk = PropertyKey::parse("bulk").unwrap();
+    // About 1 KB per item, so 1,500 items need more than one page.
+    let ids: Vec<String> = (0..1500).map(|i| format!("p{i:04}")).collect();
+    for chunk in ids.chunks(25) {
+        let writes = chunk.iter().map(|id| {
+            let value = Value::Str(format!("{}{}", &id[1..], "t".repeat(980)));
+            let key = range_key(&bulk, &value, &v(id)).unwrap();
+            let put = PutRequest::builder()
+                .item("pk", AttributeValue::S(key.pk))
+                .item("sk", AttributeValue::S(key.sk))
+                .build()
+                .unwrap();
+            WriteRequest::builder().put_request(put).build()
+        });
+        let out = client
+            .batch_write_item()
+            .request_items(&table, writes.collect())
+            .send()
+            .await
+            .unwrap();
+        assert!(out.unprocessed_items().is_none_or(|u| u.is_empty()));
+    }
+    let first_page = client
+        .query()
+        .table_name(&table)
+        .key_condition_expression("pk = :pk")
+        .expression_attribute_values(":pk", AttributeValue::S("R#bulk#S".into()))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        first_page.last_evaluated_key().is_some(),
+        "the data must span several pages for this test to mean anything"
+    );
+
+    let indexes: Indexes = [(bulk.clone(), IndexKind::Range)].into();
+    let between = Predicate::Between(Value::Str("0100".into()), Value::Str("1400".into()));
+    let traversal = Traversal::v_has_where(&indexes, bulk, between).unwrap();
+    let got = run_ids(&client, &table, &traversal).await;
+
+    let got: Vec<&str> = got.iter().map(|id| id.as_str()).collect();
+    assert_eq!(got, ids[100..1400]);
 }
