@@ -3,6 +3,7 @@
 //! `traversal`: it parses plain arguments and passes the storage closures on, nothing more.
 
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 use futures_util::future::BoxFuture;
 use typed_builder::TypedBuilder;
@@ -16,7 +17,7 @@ use crate::keys::{
     VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
-use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Traversal, Union};
+use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
 
 /// What a storage operation returns: a boxed future, so one [`Storage`] holds any backend.
 pub type Stored<T> = BoxFuture<'static, Result<T, StoreError>>;
@@ -772,6 +773,163 @@ impl<'g> Query<'g> {
 
 impl<'g> Query<'g, OnEdge> {
     edge_steps!(Query<'g>);
+}
+
+/// The condition of [`Repeating::until`]: vertex filters that must all hold, as [`Until`].
+#[must_use]
+pub struct Cond(Result<Until, GraphError>);
+
+impl Cond {
+    fn map(self, step: impl FnOnce(Until) -> Result<Until, GraphError>) -> Self {
+        Self(self.0.and_then(step))
+    }
+
+    /// Holds for a vertex with this label.
+    pub fn has_label(self, label: impl Arg<Label>) -> Self {
+        self.map(|c| Ok(c.has_label(parsed(label)?)))
+    }
+
+    /// Holds for a vertex whose property `key` equals a value or satisfies a predicate.
+    pub fn has(self, key: impl Arg<PropertyKey>, test: impl Arg<Has>) -> Self {
+        self.map(|c| {
+            let key = parsed(key)?;
+            Ok(match parsed(test)? {
+                Has::Value(value) => c.has(key, value),
+                Has::Predicate(predicate) => c.has_where(key, predicate),
+            })
+        })
+    }
+
+    /// Holds for a vertex whose property `key` satisfies `predicate`.
+    pub fn has_where(self, key: impl Arg<PropertyKey>, predicate: impl Arg<Predicate>) -> Self {
+        self.map(|c| Ok(c.has_where(parsed(key)?, parsed(predicate)?)))
+    }
+
+    /// Holds for a vertex that has the property `key`.
+    pub fn has_key(self, key: impl Arg<PropertyKey>) -> Self {
+        self.map(|c| Ok(c.has_key(parsed(key)?)))
+    }
+
+    /// Holds for a vertex that lacks the property `key`.
+    pub fn has_not(self, key: impl Arg<PropertyKey>) -> Self {
+        self.map(|c| Ok(c.has_not(parsed(key)?)))
+    }
+
+    /// Holds for a vertex whose id is one of `ids`; reads nothing.
+    pub fn has_id(self, ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Self {
+        self.map(|c| Ok(c.has_id(args(ids)?)))
+    }
+}
+
+/// A repeat that may still take `emit` or `until`.
+pub struct Open;
+
+/// A repeat whose ending is chosen: only `visit_once` and `times` are left.
+pub struct Chosen;
+
+/// How a repeat ends, as [`Repeat`] has it, before its bound is known.
+enum Ending {
+    Last,
+    Emit,
+    EmitFirst,
+    Until(Result<Until, GraphError>),
+}
+
+/// A repeat without its bound yet. It offers only its modifiers and `times`, which closes it,
+/// so an unbounded repeat cannot take more steps, run or be awaited.
+#[must_use = "a repeat runs only once closed with times(n)"]
+pub struct Repeating<'g, S = Open> {
+    query: Query<'g>,
+    body: Result<Body, GraphError>,
+    ending: Ending,
+    once: bool,
+    state: PhantomData<S>,
+}
+
+/// Gremlin's `emit()` before `repeat`: the start traversers are part of the result.
+#[must_use = "emit() only goes on with repeat(..)"]
+pub struct EmitFirst<'g>(Query<'g>);
+
+impl<'g> EmitFirst<'g> {
+    /// The body of the repeat, as [`Query::repeat`].
+    pub fn repeat(self, body: impl FnOnce(Sub) -> Sub) -> Repeating<'g, Chosen> {
+        self.0.repeating(body, Ending::EmitFirst)
+    }
+}
+
+impl<'g> Repeating<'g, Open> {
+    /// Returns every round's traversers, as Gremlin's `repeat(..).emit()` ([`Repeat::emit`]).
+    pub fn emit(self) -> Repeating<'g, Chosen> {
+        self.ending(Ending::Emit)
+    }
+
+    /// Lets the traversers whose vertex passes `condition` leave after each round, as
+    /// [`Repeat::until`]; `times` stays the bound.
+    pub fn until(self, condition: impl FnOnce(Cond) -> Cond) -> Repeating<'g, Chosen> {
+        let condition = condition(Cond(Ok(Until::empty()))).0;
+        self.ending(Ending::Until(condition))
+    }
+
+    fn ending(self, ending: Ending) -> Repeating<'g, Chosen> {
+        Repeating {
+            query: self.query,
+            body: self.body,
+            ending,
+            once: self.once,
+            state: PhantomData,
+        }
+    }
+}
+
+impl<'g, S> Repeating<'g, S> {
+    /// Takes each vertex at most once over the whole repeat, as [`Repeat::visit_once`].
+    pub fn visit_once(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
+    /// Closes the repeat with its bound: at most `rounds` rounds.
+    pub fn times(self, rounds: usize) -> Query<'g> {
+        let (body, ending, once) = (self.body, self.ending, self.once);
+        self.query.map(|t| {
+            let body = body?;
+            let repeat = match ending {
+                Ending::Last => Repeat::times(rounds),
+                Ending::Emit => Repeat::emit(rounds),
+                Ending::EmitFirst => Repeat::emit_first(rounds),
+                Ending::Until(condition) => {
+                    let condition = condition?;
+                    Repeat::until(|_| condition, rounds)
+                }
+            };
+            let repeat = if once { repeat.visit_once() } else { repeat };
+            Ok(t.repeat_with(|_| body, repeat))
+        })
+    }
+}
+
+impl<'g> Query<'g> {
+    /// Applies `body` round after round, as Gremlin's `repeat`; the bound is mandatory:
+    /// `repeat(|b| b.out("knows")).times(3)`, with `emit()`, `until(..)` or `visit_once()`
+    /// before it. The body holds no repeat and no `order`.
+    pub fn repeat(self, body: impl FnOnce(Sub) -> Sub) -> Repeating<'g, Open> {
+        self.repeating(body, Ending::Last)
+    }
+
+    /// Gremlin's emit-first form: `emit().repeat(body).times(n)` returns the start too.
+    pub fn emit(self) -> EmitFirst<'g> {
+        EmitFirst(self)
+    }
+
+    fn repeating<S>(self, body: impl FnOnce(Sub) -> Sub, ending: Ending) -> Repeating<'g, S> {
+        Repeating {
+            query: self,
+            body: sub(body),
+            ending,
+            once: false,
+            state: PhantomData,
+        }
+    }
 }
 
 /// Runs a core terminal over the handle's storage; a key argument goes after the traversal.
@@ -1678,5 +1836,98 @@ mod tests {
         let g = Graph::builder().storage(Memory::new().storage()).build();
         send(g.add_vertex("a", "person", [] as [(&str, Value); 0]));
         send(g.remove_edge("a", "knows", "b"));
+    }
+
+    /// Given the fixture, then each repeat form reaches the core form with the same results
+    /// and calls: two rounds from alice end on dave twice; emitted, every round; emitted first,
+    /// alice too; visited once, each person once; down from hub until a sensor, the four
+    /// sensors; until a name above "S-b", only room's sensors.
+    #[tokio::test]
+    async fn repeat_forms_reach_the_core() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let alice = || g.v(["alice"]);
+        let hub = || g.v(["hub"]);
+        let core_alice = || Traversal::v([v("alice")]);
+        let core_hub = || Traversal::v([v("hub")]);
+        let knows = |b: Sub| b.out("knows");
+        let core_knows = |b: Body| b.out(label("knows"));
+        let cases = [
+            (
+                alice().repeat(knows).times(2),
+                core_alice().repeat_with(core_knows, Repeat::times(2)),
+                vec!["dave", "dave"],
+            ),
+            (
+                alice().repeat(knows).emit().times(2),
+                core_alice().repeat_with(core_knows, Repeat::emit(2)),
+                vec!["bob", "carol", "dave", "dave"],
+            ),
+            (
+                alice().emit().repeat(knows).times(2),
+                core_alice().repeat_with(core_knows, Repeat::emit_first(2)),
+                vec!["alice", "bob", "carol", "dave", "dave"],
+            ),
+            (
+                alice().emit().repeat(knows).visit_once().times(5),
+                core_alice().repeat_with(core_knows, Repeat::emit_first(5).visit_once()),
+                vec!["alice", "bob", "carol", "dave"],
+            ),
+            (
+                hub()
+                    .repeat(|b| b.out("has"))
+                    .until(|c| c.has_label("sensor"))
+                    .times(9),
+                core_hub().repeat_with(
+                    |b| b.out(label("has")),
+                    Repeat::until(|c| c.has_label(label("sensor")), 9),
+                ),
+                vec!["s1", "s2", "s3", "s4"],
+            ),
+            (
+                hub()
+                    .repeat(|b| b.out("has"))
+                    .until(|c| c.has("name", gt("S-b")))
+                    .visit_once()
+                    .times(9),
+                core_hub().repeat_with(
+                    |b| b.out(label("has")),
+                    Repeat::until(|c| c.has_where(key("name"), Predicate::Gt("S-b".into())), 9)
+                        .visit_once(),
+                ),
+                vec!["s3", "s4"],
+            ),
+        ];
+        for (front, core, expected) in cases {
+            assert_eq!(
+                same_ids(&calls, front.ids(), core!(traversal::ids, g, core)).await,
+                expected
+            );
+        }
+    }
+
+    /// Given a repeat with an invalid argument in its body or its condition, then the terminal
+    /// returns it before any storage call.
+    #[tokio::test]
+    async fn repeat_argument_errors_are_returned_by_the_terminal() {
+        let calls = Arc::new(Calls::default());
+        let g = fixture(&calls).await;
+        let body = g
+            .v(["alice"])
+            .repeat(|b| b.out(""))
+            .emit()
+            .times(2)
+            .count()
+            .await;
+        assert_eq!(body, Err(GraphError::Invalid(ParseError::Empty("label"))));
+        let until = g
+            .v(["hub"])
+            .repeat(|b| b.out(None))
+            .until(|c| c.has_key("#"))
+            .times(2);
+        let until = until.count().await;
+        let separator = ParseError::ContainsSeparator("property key", "#".into());
+        assert_eq!(until, Err(GraphError::Invalid(separator)));
+        assert_eq!(calls.take(), [0; 7]);
     }
 }

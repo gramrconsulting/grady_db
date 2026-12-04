@@ -151,6 +151,10 @@ enum Ends {
 pub struct Until(Vec<Step>);
 
 impl Until {
+    pub(crate) fn empty() -> Self {
+        Self(Vec::new())
+    }
+
     /// Holds for a vertex with this label.
     pub fn has_label(self, label: Label) -> Self {
         self.then(Step::HasLabel(label))
