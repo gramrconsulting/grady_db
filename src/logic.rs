@@ -1,7 +1,9 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
+use std::collections::BTreeMap;
+
 use crate::domain::{
-    Direction, Edge, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId,
+    Direction, Edge, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex, VertexId,
 };
 
 use crate::keys::{
@@ -78,28 +80,14 @@ where
 {
     let mut index = Vec::new();
     for (key, value) in &vertex.properties {
-        let Some(kind) = indexes.get(key) else {
-            continue;
-        };
-        if kind.equality() {
-            index.push(index_key(key, value, &vertex.id));
-        }
-        if kind.range() {
-            if matches!(value, Value::Str(s) if s.contains(END)) {
-                return Err(GraphError::NulInRangeText(key.clone()));
-            }
-            index.extend(range_key(key, value, &vertex.id));
-        }
+        check_range_text(indexes, key, value)?;
+        index.extend(index_items(indexes, &vertex.id, key, value));
     }
     let record = Record {
         label: vertex.label.as_str().to_owned(),
         degree: 0,
         revision: 0,
-        properties: vertex
-            .properties
-            .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
-            .collect(),
+        properties: stored(&vertex.properties),
     };
     let write = VertexWrite {
         key: vertex_key(&vertex.id),
@@ -121,11 +109,13 @@ where
     F: FnOnce(Key) -> Fut,
     Fut: Future<Output = Result<Option<Record>, StoreError>>,
 {
-    let Some(record) = get_vertex_fn(vertex_key(id)).await.map_err(storage)? else {
-        return Ok(None);
-    };
+    let record = get_vertex_fn(vertex_key(id)).await.map_err(storage)?;
+    record.map(|r| parse_vertex(id, r)).transpose()
+}
+
+fn parse_vertex(id: &VertexId, record: Record) -> Result<Vertex, GraphError> {
     let corrupt = |_| GraphError::CorruptVertex(id.clone());
-    Ok(Some(Vertex {
+    Ok(Vertex {
         id: id.clone(),
         label: Label::parse(&record.label).map_err(corrupt)?,
         properties: record
@@ -133,7 +123,33 @@ where
             .into_iter()
             .map(|(k, v)| Ok((PropertyKey::parse(&k).map_err(corrupt)?, v)))
             .collect::<Result<_, GraphError>>()?,
-    }))
+    })
+}
+
+fn stored(properties: &Properties) -> BTreeMap<String, Value> {
+    properties
+        .iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
+        .collect()
+}
+
+/// The index items `indexes` asks for to make `id` findable by `key = value`.
+fn index_items(indexes: &Indexes, id: &VertexId, key: &PropertyKey, value: &Value) -> Vec<Key> {
+    let Some(kind) = indexes.get(key) else {
+        return Vec::new();
+    };
+    let equality = kind.equality().then(|| index_key(key, value, id));
+    let range = kind.range().then(|| range_key(key, value, id)).flatten();
+    equality.into_iter().chain(range).collect()
+}
+
+/// Refuses text containing NUL under a range-declared key: NUL ends a range index value.
+fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Result<(), GraphError> {
+    let range = indexes.get(key).is_some_and(|kind| kind.range());
+    if range && matches!(value, Value::Str(s) if s.contains(END)) {
+        return Err(GraphError::NulInRangeText(key.clone()));
+    }
+    Ok(())
 }
 
 /// Adds `edge` between two existing vertices, counting it in their degrees. `put_edge_fn` must
