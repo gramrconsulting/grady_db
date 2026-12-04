@@ -56,6 +56,15 @@ pub struct VertexUpdate {
     pub put: Vec<Key>,
 }
 
+/// One atomic write: the vertex item at `key` is still at `revision` and counts no edge items;
+/// it goes with its `index` items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexDelete {
+    pub key: Key,
+    pub revision: u64,
+    pub index: Vec<Key>,
+}
+
 /// One atomic write: the vertex item is new, and its index items go in with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexWrite {

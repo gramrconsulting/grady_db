@@ -7,8 +7,8 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    END, EdgeDelete, EdgeWrite, Key, Record, VertexUpdate, VertexWrite, edge_from_key, edge_key,
-    edge_prefix, index_key, range_key, vertex_key,
+    END, EdgeDelete, EdgeWrite, Key, Record, VertexDelete, VertexUpdate, VertexWrite,
+    edge_from_key, edge_key, edge_prefix, index_key, range_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -16,6 +16,8 @@ use crate::keys::{
 pub enum StoreError {
     #[error("an item with that key already exists")]
     AlreadyExists,
+    #[error("the vertex still has edge items")]
+    HasEdges,
     /// Another write got there first; nothing was written.
     #[error("a concurrent write conflicted")]
     Conflict,
@@ -41,6 +43,8 @@ pub enum GraphError {
     EdgeExists(Edge),
     #[error("edge {0:?} does not exist")]
     EdgeMissing(Edge),
+    #[error("vertex {0:?} still has edges; remove them first")]
+    VertexHasEdges(VertexId),
     #[error(
         "the text of range-indexed property {0:?} contains NUL, which ends a range index value"
     )]
@@ -167,6 +171,46 @@ where
     };
     update_vertex_fn(write).await.map_err(|e| match e {
         StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
+        e => storage(e),
+    })
+}
+
+/// Deletes vertex `id` and its index items. Reads the vertex with `get_vertex_fn`, then
+/// `delete_vertex_fn` must apply the delete atomically, writing nothing and failing with
+/// `StoreError::Missing` if the vertex is gone, `StoreError::Conflict` if its revision moved on,
+/// else `StoreError::HasEdges` if it counts edge items. Edges are not removed with it: more than
+/// 100 items cannot go in one transaction.
+///
+/// Index items follow `indexes` as passed now, as in [`update_vertex`].
+pub async fn delete_vertex<G, GF, D, DF>(
+    id: &VertexId,
+    indexes: &Indexes,
+    get_vertex_fn: G,
+    delete_vertex_fn: D,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    D: FnOnce(VertexDelete) -> DF,
+    DF: Future<Output = Result<(), StoreError>>,
+{
+    let key = vertex_key(id);
+    let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
+        return Err(GraphError::VertexMissing(id.clone()));
+    };
+    let revision = record.revision;
+    let vertex = parse_vertex(id, record)?;
+    let index = (vertex.properties.iter())
+        .flat_map(|(k, value)| index_items(indexes, id, k, value))
+        .collect();
+    let write = VertexDelete {
+        key,
+        revision,
+        index,
+    };
+    delete_vertex_fn(write).await.map_err(|e| match e {
+        StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
+        StoreError::HasEdges => GraphError::VertexHasEdges(id.clone()),
         e => storage(e),
     })
 }
@@ -352,6 +396,29 @@ mod tests {
             }
             items.extend(write.put.into_iter().map(|k| (k, None)));
             Ok(())
+        }
+
+        async fn delete_vertex(&self, write: VertexDelete) -> Result<(), StoreError> {
+            let mut items = self.0.borrow_mut();
+            let Some(Some(record)) = items.get(&write.key) else {
+                return Err(StoreError::Missing(write.key));
+            };
+            if record.revision != write.revision {
+                return Err(StoreError::Conflict);
+            }
+            if record.degree != 0 {
+                return Err(StoreError::HasEdges);
+            }
+            items.remove(&write.key);
+            for k in write.index {
+                items.remove(&k);
+            }
+            Ok(())
+        }
+
+        async fn delete(&self, id: &str, indexes: &Indexes) -> Result<(), GraphError> {
+            let get = |k| self.get_vertex(k);
+            delete_vertex(&v(id), indexes, get, |w| self.delete_vertex(w)).await
         }
 
         async fn get_vertex(&self, key: Key) -> Result<Option<Record>, StoreError> {
@@ -1117,6 +1184,117 @@ mod tests {
             .await
             .unwrap();
         assert!(store.has_item("P#k48#I#1", "V#alice"));
+    }
+
+    /// Given alice, named Al with name indexed, knows bob, when she is deleted, then it is
+    /// refused and nothing changes; once the edge is removed, she and her index item are gone.
+    #[tokio::test]
+    async fn a_vertex_is_deleted_only_once_its_edges_are_removed() {
+        let store = Store::default();
+        let indexes = declare(&[("name", IndexKind::Both)]);
+        let alice = vertex("alice", "person", &[("name", Value::Str("Al".into()))]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+        store
+            .add_vertex(&vertex("bob", "person", &[]))
+            .await
+            .unwrap();
+        store.add("alice", "knows", "bob").await.unwrap();
+        let before = store.0.borrow().clone();
+
+        assert_eq!(
+            store.delete("alice", &indexes).await,
+            Err(GraphError::VertexHasEdges(v("alice")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+
+        store.remove("alice", "knows", "bob").await.unwrap();
+        store.delete("alice", &indexes).await.unwrap();
+
+        assert_eq!(store.vertex("alice").await, None);
+        let named = Traversal::v_has(&indexes, key("name"), Value::Str("Al".into()));
+        assert_eq!(store.found(named).await, []);
+        let ranged = Traversal::v_has_where(
+            &indexes,
+            key("name"),
+            Predicate::Gte(Value::Str("A".into())),
+        );
+        assert_eq!(store.found(ranged).await, []);
+        assert_eq!(
+            store.0.borrow().keys().cloned().collect::<Vec<_>>(),
+            [vertex_key(&v("bob"))]
+        );
+    }
+
+    /// Given alice with only a self-loop, when she is deleted, then it is refused.
+    #[tokio::test]
+    async fn a_self_loop_keeps_its_vertex() {
+        let store = people();
+        store.add("alice", "knows", "alice").await.unwrap();
+        assert_eq!(
+            store.delete("alice", &Indexes::new()).await,
+            Err(GraphError::VertexHasEdges(v("alice")))
+        );
+    }
+
+    /// Given no vertex zed, when zed is deleted, then it is refused as missing.
+    #[tokio::test]
+    async fn deleting_a_missing_vertex_is_refused() {
+        assert_eq!(
+            Store::default().delete("zed", &Indexes::new()).await,
+            Err(GraphError::VertexMissing(v("zed")))
+        );
+    }
+
+    /// Given alice is read for a delete, when someone else sets her age before the write,
+    /// then the delete is refused as a conflict and nothing is written.
+    #[tokio::test]
+    async fn a_delete_based_on_a_stale_read_is_refused() {
+        let store = people();
+        let theirs = [("age", Some(Value::Int(43)))];
+        let none = Indexes::new();
+        let before = RefCell::new(BTreeMap::new());
+
+        let got = delete_vertex(
+            &v("alice"),
+            &none,
+            |k| store.get_vertex(k),
+            |write| async {
+                store.update("alice", &theirs, &none).await.unwrap();
+                *before.borrow_mut() = store.0.borrow().clone();
+                store.delete_vertex(write).await
+            },
+        )
+        .await;
+
+        assert_eq!(got, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.into_inner());
+    }
+
+    /// Given alice (age 42, indexed) was deleted, when an edge to her is added, then it is
+    /// refused; when she is added again aged 30, then she is back, found by 30 only, with edges.
+    #[tokio::test]
+    async fn a_deleted_vertex_can_be_added_again() {
+        let store = people();
+        let indexes = declare(&[("age", IndexKind::Equality)]);
+        store
+            .update("alice", &[("age", Some(Value::Int(42)))], &indexes)
+            .await
+            .unwrap();
+        store.delete("alice", &indexes).await.unwrap();
+
+        assert_eq!(
+            store.add("bob", "knows", "alice").await,
+            Err(GraphError::VertexMissing(v("alice")))
+        );
+
+        let again = vertex("alice", "person", &[("age", Value::Int(30))]);
+        store.add_declared(&again, &indexes).await.unwrap();
+        store.add("bob", "knows", "alice").await.unwrap();
+        assert_eq!(store.vertex("alice").await, Some(again));
+        let aged = |age| Traversal::v_has(&indexes, key("age"), Value::Int(age));
+        assert_eq!(store.found(aged(30)).await, [v("alice")]);
+        assert_eq!(store.found(aged(42)).await, []);
+        assert_eq!(store.degree("alice"), 1);
     }
 
     #[tokio::test]
