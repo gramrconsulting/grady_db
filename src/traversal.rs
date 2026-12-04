@@ -26,7 +26,7 @@ enum Step {
     Has(PropertyKey, Value),
 }
 
-/// A traversal, built step by step and run with [`ids`].
+/// A traversal, built step by step and run with [`ids`] or [`vertices`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Traversal {
     start: Vec<VertexId>,
@@ -250,6 +250,24 @@ where
         &mut Cache::new(),
     )
     .await
+}
+
+/// Like [`ids`], but returns the vertices with their labels and properties.
+pub async fn vertices<Q, QF, G, GF>(
+    traversal: &Traversal,
+    query_prefix_fn: Q,
+    get_vertex_fn: G,
+) -> Result<Vec<Vertex>, GraphError>
+where
+    Q: Fn(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    G: Fn(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(traversal, &query_prefix_fn, &get_vertex_fn, &mut cache).await?;
+    load(&mut cache, &found, &get_vertex_fn).await?;
+    Ok(found.iter().filter_map(|id| cache[id].clone()).collect())
 }
 
 #[cfg(test)]
@@ -559,5 +577,24 @@ mod tests {
             .has(age(), Value::Int(42));
         assert_eq!(store.ids(filtered).await, vec!["carol"]);
         assert_eq!(store.gets.get(), 4);
+    }
+
+    /// Given alice knows bob and carol, when the traversal is run for vertices,
+    /// then both come back with label and properties, each read once.
+    #[tokio::test]
+    async fn vertices_returns_labels_and_properties() {
+        let store = Store::new();
+        let traversal = start(&["alice"]).out(label("knows"));
+        let found = vertices(&traversal, |k| store.query(k), |k| store.get(k))
+            .await
+            .unwrap();
+
+        let person = |id: &str, years| Vertex {
+            id: v(id),
+            label: label("person"),
+            properties: [(age(), Value::Int(years))].into(),
+        };
+        assert_eq!(found, vec![person("bob", 30), person("carol", 42)]);
+        assert_eq!(store.gets.get(), 3);
     }
 }
