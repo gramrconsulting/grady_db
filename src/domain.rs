@@ -1,5 +1,7 @@
 //! Domain types. Values are parsed once at the boundary; holding one proves it is valid.
 
+use std::collections::BTreeMap;
+
 /// Separates key segments; ids and labels may not contain it, so prefix queries cannot over-match.
 pub const SEP: char = '#';
 
@@ -47,6 +49,36 @@ impl Label {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PropertyKey(String);
+
+impl PropertyKey {
+    pub fn parse(s: &str) -> Result<Self, ParseError> {
+        segment("property key", s).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+// shortcut: no floats, a DynamoDB number would not round-trip to Int or Float; add a variant when needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+}
+
+pub type Properties = BTreeMap<PropertyKey, Value>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vertex {
+    pub id: VertexId,
+    pub label: Label,
+    pub properties: Properties,
+}
+
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Edge {
@@ -75,6 +107,10 @@ mod tests {
     fn an_empty_id_or_label_is_rejected() {
         assert_eq!(VertexId::parse(""), Err(ParseError::Empty("vertex id")));
         assert_eq!(Label::parse(""), Err(ParseError::Empty("label")));
+        assert_eq!(
+            PropertyKey::parse(""),
+            Err(ParseError::Empty("property key"))
+        );
     }
 
     #[test]

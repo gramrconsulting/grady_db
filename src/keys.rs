@@ -1,15 +1,32 @@
 //! Key layout of the two items that make up an edge. Pure: no DynamoDB types.
 //!
+//! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label` and `props`
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`
 
-use crate::domain::{Direction, Edge, Label, SEP, VertexId};
+use std::collections::BTreeMap;
+
+use crate::domain::{Direction, Edge, Label, SEP, Value, VertexId};
 
 /// A full item key, or a partition key plus sort-key prefix for a query.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Key {
     pub pk: String,
     pub sk: String,
+}
+
+/// The attributes of a vertex item as stored: not yet validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub label: String,
+    pub properties: BTreeMap<String, Value>,
+}
+
+pub fn vertex_key(vertex: &VertexId) -> Key {
+    Key {
+        pk: partition(vertex),
+        sk: "V".into(),
+    }
 }
 
 fn tag(direction: Direction) -> char {
@@ -131,6 +148,18 @@ mod tests {
         assert_eq!(incoming.pk, prefix.pk);
         assert!(incoming.sk.starts_with(&prefix.sk));
         assert!(!outgoing.sk.starts_with(&prefix.sk));
+    }
+
+    #[test]
+    fn the_vertex_item_shares_its_partition_with_its_edges_but_matches_no_edge_prefix() {
+        let alice = VertexId::parse("alice").unwrap();
+        let vertex = vertex_key(&alice);
+        assert_eq!(vertex, key("V#alice", "V"));
+        for direction in [Direction::Out, Direction::In] {
+            let prefix = edge_prefix(direction, &alice, None);
+            assert_eq!(vertex.pk, prefix.pk);
+            assert!(!vertex.sk.starts_with(&prefix.sk));
+        }
     }
 
     #[test]
