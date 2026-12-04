@@ -107,12 +107,15 @@ cargo fmt
 emulator/start.sh               # AWS Emulator in Docker on 127.0.0.1:9297 (foreground, state in memory)
 emulator/test.sh                # all tests incl. the emulator ones; extra args go to cargo test
 emulator/test.sh --test emulator an_existing_edge   # one emulator test
+emulator/test-aws.sh <profile> <region>   # the adapter tests against real DynamoDB; creates and deletes graph-ddb-test-* tables
 ```
 
 The check for a step to count as "ready": `cargo test` and `cargo clippy --all-targets -- -D warnings` both pass, plus `emulator/test.sh` when `dynamodb` or `keys` changed.
 
 ### Emulator notes
 
+- Real DynamoDB: `emulator/test-aws.sh` sets `GRAPH_DDB_REAL_AWS=1`, which is the only way the tests leave the emulator. Run it before relying on behaviour the emulator might not share. All adapter tests passed on real DynamoDB on 2026-12-04.
+- Real DynamoDB throttles a new table: raw batch writes in test setup must resend unprocessed items (`write_all`).
 - `tests/emulator.rs` holds the adapter tests. They are `#[ignore]`d under plain `cargo test` and refuse any endpoint other than `https://127.0.0.1:`.
 - The emulator is AWS Emulator (github.com/aws/aws-emulator), built from `emulator/Dockerfile`; AWS publishes no image. `start.sh` turns its telemetry off.
 - The Rust SDK ignores `AWS_CA_BUNDLE`, so the test client builds its trust store from the emulator's `ca.pem`.
