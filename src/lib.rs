@@ -1,4 +1,4 @@
-//! A graph database on top of DynamoDB, queried with a Gremlin-like traversal language.
+#![doc = include_str!("../README.md")]
 
 pub mod domain;
 pub mod dynamodb;
