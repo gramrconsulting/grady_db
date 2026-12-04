@@ -3,13 +3,13 @@
 //!
 //! Results are a bag: a vertex reached twice comes back twice. Their order is unspecified.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use crate::domain::{Direction, Label, PropertyKey, Value, Vertex, VertexId};
-use crate::keys::{Key, Record};
-use crate::logic::{GraphError, StoreError, edges, get_vertex};
+use crate::keys::{Key, Record, index_prefix, vertex_from_index_key};
+use crate::logic::{GraphError, StoreError, edges, get_vertex, storage};
 
 /// Storage calls in flight at once while a frontier is expanded or loaded.
 const CONCURRENCY: usize = 16;
@@ -25,10 +25,16 @@ enum Step {
     Has(PropertyKey, Value),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Start {
+    Ids(Vec<VertexId>),
+    Has(PropertyKey, Value),
+}
+
 /// A traversal, built step by step and run with [`ids`] or [`vertices`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Traversal {
-    start: Vec<VertexId>,
+    start: Start,
     steps: Vec<Step>,
 }
 
@@ -36,9 +42,27 @@ impl Traversal {
     /// Starts at the vertices with these ids; ids of vertices that do not exist are dropped.
     pub fn v(ids: impl IntoIterator<Item = VertexId>) -> Self {
         Self {
-            start: ids.into_iter().collect(),
+            start: Start::Ids(ids.into_iter().collect()),
             steps: Vec::new(),
         }
+    }
+
+    /// Starts at every vertex whose property `key` equals `value`, read from the value index.
+    /// Refused unless `key` is in `indexed`: there is no scan to fall back on.
+    ///
+    /// Finds only vertices added with `key` declared; reads the whole index partition.
+    pub fn v_has(
+        indexed: &BTreeSet<PropertyKey>,
+        key: PropertyKey,
+        value: Value,
+    ) -> Result<Self, GraphError> {
+        if !indexed.contains(&key) {
+            return Err(GraphError::NotIndexed(key));
+        }
+        Ok(Self {
+            start: Start::Has(key, value),
+            steps: Vec::new(),
+        })
     }
 
     fn then(mut self, step: Step) -> Self {
@@ -186,13 +210,22 @@ where
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
 {
-    load(cache, &traversal.start, get_vertex_fn).await?;
-    let mut frontier: Vec<VertexId> = traversal
-        .start
-        .iter()
-        .filter(|id| cache[*id].is_some())
-        .cloned()
-        .collect();
+    let mut frontier: Vec<VertexId> = match &traversal.start {
+        Start::Ids(ids) => {
+            load(cache, ids, get_vertex_fn).await?;
+            ids.iter()
+                .filter(|id| cache[*id].is_some())
+                .cloned()
+                .collect()
+        }
+        // Index items are written with their vertex, so the vertices need no existence read.
+        Start::Has(key, value) => query_prefix_fn(index_prefix(key, value))
+            .await
+            .map_err(storage)?
+            .into_iter()
+            .map(|k| vertex_from_index_key(&k).ok_or(GraphError::CorruptKey(k)))
+            .collect::<Result<_, _>>()?,
+    };
     for step in &traversal.steps {
         frontier = match step {
             Step::Out(label) => {
@@ -603,5 +636,104 @@ mod tests {
         };
         assert_eq!(found, vec![person("bob", 30), person("carol", 42)]);
         assert_eq!(store.gets.get(), 3);
+    }
+
+    /// A store filled through `add_vertex`, so the write side and the index start must agree.
+    async fn indexed_people(indexed: &BTreeSet<PropertyKey>) -> Store {
+        let mut store = Store::new();
+        store.items.clear();
+        let items = std::cell::RefCell::new(BTreeMap::new());
+        let people = [
+            ("alice", Value::Int(42), "Alice"),
+            ("bob", Value::Int(30), "Bob #1"),
+            ("carol", Value::Int(42), "Carol"),
+            ("dan", Value::Str("42".into()), "Dan"),
+        ];
+        for (id, years, name) in people {
+            let vertex = Vertex {
+                id: v(id),
+                label: label("person"),
+                properties: [
+                    (age(), years),
+                    (PropertyKey::parse("name").unwrap(), Value::Str(name.into())),
+                    (PropertyKey::parse("shoe").unwrap(), Value::Int(44)),
+                ]
+                .into(),
+            };
+            let put = |write: crate::keys::VertexWrite| async {
+                let mut items = items.borrow_mut();
+                items.insert(write.key, Some(write.record));
+                items.extend(write.index.into_iter().map(|k| (k, None)));
+                Ok(())
+            };
+            crate::logic::add_vertex(&vertex, indexed, put)
+                .await
+                .unwrap();
+        }
+        store.items = items.into_inner();
+        store
+    }
+
+    fn declared(keys: &[&str]) -> BTreeSet<PropertyKey> {
+        keys.iter()
+            .map(|k| PropertyKey::parse(k).unwrap())
+            .collect()
+    }
+
+    /// Given alice and carol are 42, bob is 30 and dan's age is the text "42", with age indexed,
+    /// when a traversal starts from age = 42, then alice and carol are found
+    /// with one query and no vertex reads.
+    #[tokio::test]
+    async fn an_index_start_finds_the_vertices_with_that_value() {
+        let indexed = declared(&["age", "name"]);
+        let store = indexed_people(&indexed).await;
+
+        let aged = |value| Traversal::v_has(&indexed, age(), value).unwrap();
+        assert_eq!(
+            store.ids(aged(Value::Int(42))).await,
+            vec!["alice", "carol"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (0, 1));
+        assert_eq!(store.ids(aged(Value::Str("42".into()))).await, vec!["dan"]);
+        assert_eq!(store.ids(aged(Value::Int(7))).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_index_start_finds_a_text_value_containing_the_separator() {
+        let indexed = declared(&["age", "name"]);
+        let store = indexed_people(&indexed).await;
+        let name = PropertyKey::parse("name").unwrap();
+
+        let named = Traversal::v_has(&indexed, name, Value::Str("Bob #1".into())).unwrap();
+        assert_eq!(store.ids(named).await, vec!["bob"]);
+    }
+
+    /// Given shoe size is stored but not declared, when a traversal starts from it,
+    /// then it is refused instead of returning nothing.
+    #[tokio::test]
+    async fn an_index_start_on_an_undeclared_key_is_refused() {
+        let shoe = PropertyKey::parse("shoe").unwrap();
+        assert_eq!(
+            Traversal::v_has(&declared(&["age"]), shoe.clone(), Value::Int(44)),
+            Err(GraphError::NotIndexed(shoe))
+        );
+    }
+
+    /// Given the fixture graph plus an index item for alice, when steps follow an index start,
+    /// then they run from the vertices it found.
+    #[tokio::test]
+    async fn steps_follow_an_index_start() {
+        let mut store = Store::new();
+        store.items.insert(
+            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")),
+            None,
+        );
+
+        let indexed = declared(&["age"]);
+        let friends = Traversal::v_has(&indexed, age(), Value::Int(42))
+            .unwrap()
+            .out(label("knows"))
+            .has(age(), Value::Int(30));
+        assert_eq!(store.ids(friends).await, vec!["bob"]);
     }
 }

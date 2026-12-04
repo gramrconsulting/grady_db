@@ -27,6 +27,8 @@ pub enum GraphError {
     CorruptVertex(VertexId),
     #[error("vertex {0:?} does not exist")]
     VertexMissing(VertexId),
+    #[error("property key {0:?} is not indexed")]
+    NotIndexed(PropertyKey),
     #[error("edge {0:?} already exists")]
     EdgeExists(Edge),
     #[error("item {0:?} is not a valid key of its kind")]
