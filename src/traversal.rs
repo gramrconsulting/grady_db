@@ -147,6 +147,7 @@ enum EdgeInPath {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Start {
     Ids(Vec<VertexId>),
+    Unchecked(Vec<VertexId>),
     Has(PropertyKey, Value),
     Range(KeyRange),
 }
@@ -366,6 +367,13 @@ impl Traversal {
     /// Starts at the vertices with these ids; ids of vertices that do not exist are dropped.
     pub fn v(ids: impl IntoIterator<Item = VertexId>) -> Self {
         Self::starting(Start::Ids(ids.into_iter().collect()))
+    }
+
+    /// Starts at the vertices with these ids without reading them: for ids known to exist.
+    /// An unknown id flows on as if it existed until a step reads it: a hop finds no edges for
+    /// it, a vertex filter and `vertices` drop it, but `ids` and `paths` return it as it is.
+    pub fn v_unchecked(ids: impl IntoIterator<Item = VertexId>) -> Self {
+        Self::starting(Start::Unchecked(ids.into_iter().collect()))
     }
 
     /// Starts at every vertex whose property `key` equals `value`, read from the value index.
@@ -841,6 +849,7 @@ where
                 .cloned()
                 .collect()
         }
+        Start::Unchecked(ids) => ids.clone(),
         // Index items are written with their vertex, so the vertices need no existence read.
         Start::Has(key, value) => query_prefix_fn(index_prefix(key, value))
             .await
@@ -1323,6 +1332,41 @@ mod tests {
             store.ids(start(&["dave"]).out(None)).await,
             Vec::<String>::new()
         );
+    }
+
+    /// Given alice exists and ghost does not, when both are started from unchecked, then nothing
+    /// is read at the start and ghost flows on: ids and paths return it, a hop finds no edges for
+    /// it, and a vertex filter or the vertices terminal drops it.
+    #[tokio::test]
+    async fn an_unchecked_start_reads_nothing_and_keeps_unknown_ids() {
+        let unchecked = || Traversal::v_unchecked([v("alice"), v("ghost")]);
+        let store = Store::new();
+        assert_eq!(store.ids(unchecked()).await, vec!["alice", "ghost"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (0, 0));
+        assert_eq!(store.paths(unchecked()).await, vec!["alice", "ghost"]);
+
+        let store = Store::new();
+        assert_eq!(
+            store.ids(unchecked().out(knows())).await,
+            vec!["bob", "carol"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (0, 2));
+
+        let store = Store::new();
+        let people = unchecked().has_label(label("person"));
+        assert_eq!(store.ids(people).await, vec!["alice"]);
+        assert_eq!(store.gets.get(), 2);
+        let found = vertices(
+            &unchecked(),
+            |k| store.query_edges(k),
+            |keys| store.get(keys),
+            |k| store.query(k),
+            |r| store.range(r),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, v("alice"));
     }
 
     /// Given alice knows bob and carol and likes dave, when out takes the labels knows and likes,
