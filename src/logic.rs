@@ -368,9 +368,17 @@ mod tests {
         PropertyKey::parse(k).unwrap()
     }
 
-    /// Items by key; only vertex items carry a record.
+    /// An item as the fake stores it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Item {
+        Vertex(Record),
+        Edge,
+        Index,
+    }
+
+    /// Items by key.
     #[derive(Default)]
-    struct Store(RefCell<BTreeMap<Key, Option<Record>>>);
+    struct Store(RefCell<BTreeMap<Key, Item>>);
 
     impl Store {
         async fn put_vertex(&self, write: VertexWrite) -> Result<(), StoreError> {
@@ -378,14 +386,14 @@ mod tests {
             if items.contains_key(&write.key) {
                 return Err(StoreError::AlreadyExists);
             }
-            items.insert(write.key, Some(write.record));
-            items.extend(write.index.into_iter().map(|k| (k, None)));
+            items.insert(write.key, Item::Vertex(write.record));
+            items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
             Ok(())
         }
 
         async fn update_vertex(&self, write: VertexUpdate) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
-            let Some(Some(record)) = items.get_mut(&write.key) else {
+            let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
                 return Err(StoreError::Missing(write.key));
             };
             if record.revision != write.revision {
@@ -396,13 +404,13 @@ mod tests {
             for k in write.delete {
                 items.remove(&k);
             }
-            items.extend(write.put.into_iter().map(|k| (k, None)));
+            items.extend(write.put.into_iter().map(|k| (k, Item::Index)));
             Ok(())
         }
 
         async fn delete_vertex(&self, write: VertexDelete) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
-            let Some(Some(record)) = items.get(&write.key) else {
+            let Some(Item::Vertex(record)) = items.get(&write.key) else {
                 return Err(StoreError::Missing(write.key));
             };
             if record.revision != write.revision {
@@ -424,12 +432,15 @@ mod tests {
         }
 
         async fn get_vertex(&self, key: Key) -> Result<Option<Record>, StoreError> {
-            Ok(self.0.borrow().get(&key).cloned().flatten())
+            Ok(match self.0.borrow().get(&key) {
+                Some(Item::Vertex(record)) => Some(record.clone()),
+                _ => None,
+            })
         }
 
         async fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
-            let vertex = |k| matches!(items.get(k), Some(Some(_)));
+            let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
             if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
                 return Err(StoreError::Missing(missing.clone()));
             }
@@ -437,9 +448,9 @@ mod tests {
                 return Err(StoreError::AlreadyExists);
             }
             for (k, n) in write.degree {
-                items.get_mut(&k).unwrap().as_mut().unwrap().degree += n;
+                record(items.get_mut(&k)).degree += n;
             }
-            items.extend(write.put.map(|k| (k, None)));
+            items.extend(write.put.map(|k| (k, Item::Edge)));
             Ok(())
         }
 
@@ -448,12 +459,12 @@ mod tests {
             if let Some(missing) = write.delete.iter().find(|k| !items.contains_key(k)) {
                 return Err(StoreError::Missing(missing.clone()));
             }
-            let vertex = |k| matches!(items.get(k), Some(Some(_)));
+            let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
             if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
                 return Err(StoreError::Missing(missing.clone()));
             }
             for (k, n) in write.degree {
-                items.get_mut(&k).unwrap().as_mut().unwrap().degree -= n;
+                record(items.get_mut(&k)).degree -= n;
             }
             for k in write.delete {
                 items.remove(&k);
@@ -532,8 +543,8 @@ mod tests {
         }
 
         fn degree(&self, id: &str) -> u64 {
-            let items = self.0.borrow();
-            items[&vertex_key(&v(id))].as_ref().unwrap().degree
+            let mut items = self.0.borrow_mut();
+            record(items.get_mut(&vertex_key(&v(id)))).degree
         }
 
         async fn vertex(&self, id: &str) -> Option<Vertex> {
@@ -566,6 +577,14 @@ mod tests {
             // Result order is unspecified.
             found.sort();
             found
+        }
+    }
+
+    /// The record of a vertex item the test knows exists.
+    fn record(item: Option<&mut Item>) -> &mut Record {
+        match item {
+            Some(Item::Vertex(record)) => record,
+            other => panic!("not a vertex item: {other:?}"),
         }
     }
 
@@ -782,7 +801,7 @@ mod tests {
             store
                 .0
                 .borrow_mut()
-                .insert(vertex_key(&v(id)), Some(record));
+                .insert(vertex_key(&v(id)), Item::Vertex(record));
         }
         store
     }
