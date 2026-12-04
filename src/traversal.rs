@@ -78,28 +78,13 @@ pub struct Traversal<At = OnVertex> {
 }
 
 /// The steps a [`Traversal::repeat`] applies each round. It has no `repeat` of its own,
-/// so a body cannot hold another repeat.
+/// so a body cannot hold another repeat. Like a traversal, it may pass through edges, but
+/// `repeat` takes only a body that ends on vertices.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Body(Vec<Step>);
+pub struct Body<At = OnVertex>(Vec<Step>, PhantomData<At>);
 
-impl Body {
-    /// Moves along outgoing edges of `label`, or of every label for `None`.
-    pub fn out(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::Edges(OUT, label.into())).then(Step::OtherV)
-    }
-
-    /// Moves along incoming edges of `label`, or of every label for `None`.
-    pub fn in_(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::Edges(IN, label.into())).then(Step::OtherV)
-    }
-
-    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
-    pub fn both(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::Edges(BOTH, label.into()))
-            .then(Step::OtherV)
-    }
-
-    /// Keeps one traverser at each vertex.
+impl<At> Body<At> {
+    /// Keeps one traverser at each vertex, or at each edge (source, label, target).
     pub fn dedup(self) -> Self {
         self.then(Step::Dedup)
     }
@@ -109,17 +94,19 @@ impl Body {
         self.then(Step::Limit(n))
     }
 
-    /// Keeps vertices with this label.
+    /// Keeps the vertices, or edges, with this label.
     pub fn has_label(self, label: Label) -> Self {
         self.then(Step::HasLabel(label))
     }
 
-    /// Keeps vertices whose property `key` equals `value`; a vertex without the key is dropped.
+    /// Keeps the vertices, or edges, whose property `key` equals `value`; one without the key
+    /// is dropped.
     pub fn has(self, key: PropertyKey, value: Value) -> Self {
         self.then(Step::Has(key, value))
     }
 
-    /// Keeps vertices whose property `key` satisfies `predicate`; a vertex without the key is dropped.
+    /// Keeps the vertices, or edges, whose property `key` satisfies `predicate`; one without
+    /// the key is dropped.
     pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
         self.then(Step::HasWhere(key, predicate))
     }
@@ -127,6 +114,65 @@ impl Body {
     fn then(mut self, step: Step) -> Self {
         self.0.push(step);
         self
+    }
+
+    fn to<Next>(mut self, step: Step) -> Body<Next> {
+        self.0.push(step);
+        Body(self.0, PhantomData)
+    }
+}
+
+impl Body {
+    /// Moves along outgoing edges of `label`, or of every label for `None`.
+    pub fn out(self, label: impl Into<Option<Label>>) -> Self {
+        self.out_e(label).other_v()
+    }
+
+    /// Moves along incoming edges of `label`, or of every label for `None`.
+    pub fn in_(self, label: impl Into<Option<Label>>) -> Self {
+        self.in_e(label).other_v()
+    }
+
+    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
+    pub fn both(self, label: impl Into<Option<Label>>) -> Self {
+        self.both_e(label).other_v()
+    }
+
+    /// Moves onto the outgoing edges of `label`, or of every label for `None`.
+    pub fn out_e(self, label: impl Into<Option<Label>>) -> Body<OnEdge> {
+        self.to(Step::Edges(OUT, label.into()))
+    }
+
+    /// Moves onto the incoming edges of `label`, or of every label for `None`.
+    pub fn in_e(self, label: impl Into<Option<Label>>) -> Body<OnEdge> {
+        self.to(Step::Edges(IN, label.into()))
+    }
+
+    /// Moves onto the outgoing and incoming edges; a self-loop is reached twice.
+    pub fn both_e(self, label: impl Into<Option<Label>>) -> Body<OnEdge> {
+        self.to(Step::Edges(BOTH, label.into()))
+    }
+}
+
+impl Body<OnEdge> {
+    /// Moves to each edge's target.
+    pub fn in_v(self) -> Body {
+        self.to(Step::InV)
+    }
+
+    /// Moves to each edge's source.
+    pub fn out_v(self) -> Body {
+        self.to(Step::OutV)
+    }
+
+    /// Moves to the end the traverser did not come from; for a self-loop, the same vertex.
+    pub fn other_v(self) -> Body {
+        self.to(Step::OtherV)
+    }
+
+    /// Moves to both ends, source then target: two traversers per edge.
+    pub fn both_v(self) -> Body {
+        self.to(Step::BothV)
     }
 }
 
@@ -232,7 +278,7 @@ impl Traversal {
     }
 
     fn repeat_stage(mut self, body: impl FnOnce(Body) -> Body, times: usize, emit: bool) -> Self {
-        let body = body(Body(Vec::new())).0;
+        let body = body(Body(Vec::new(), PhantomData)).0;
         self.stages.push(Stage::Repeat { body, times, emit });
         self
     }
@@ -1968,5 +2014,27 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(store.edge_names(edges().limit(9)).await, all);
+    }
+
+    /// Given alice knows bob since 2019 and carol since 2021, bob knows dave since 2022 and
+    /// carol knows dave since the text "2020", when a repeat body follows only knows edges
+    /// since 2019 or later, then round 1 reaches bob and carol and round 2 dave once, through
+    /// bob: the text never compares with an integer. Alice, bob and carol are queried once
+    /// each, and only alice is read.
+    #[tokio::test]
+    async fn a_repeat_body_may_filter_on_edge_properties() {
+        let store = Store::new();
+        let recent = |b: Body| {
+            b.out_e(knows())
+                .has_where(since(), Predicate::Gte(Value::Int(2019)))
+                .in_v()
+        };
+        let every = start(&["alice"]).repeat_emit(recent, 2);
+        assert_eq!(store.ids(every).await, vec!["bob", "carol", "dave"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+
+        let store = Store::new();
+        let last = start(&["alice"]).repeat(recent, 2);
+        assert_eq!(store.ids(last).await, vec!["dave"]);
     }
 }
