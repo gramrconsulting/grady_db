@@ -1179,3 +1179,52 @@ async fn sensors_of_a_node_ordered_by_name_are_limited() {
         current,
     );
 }
+
+/// Given the company, when every node's sensor edges lead back to the node and the arrivals are
+/// counted per node, then the 3 nodes with the most sensors (ties to the smaller id) are those
+/// owning the most of the company's sensor partition by their materialized paths.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn nodes_with_the_most_sensors_are_counted() {
+    imported();
+    let client = &emulator_client().await;
+    if sensors_under(&COMPANY).is_empty() {
+        println!("note: {} has no active sensor", *COMPANY);
+        return;
+    }
+    let top = |mut counts: Vec<(VertexId, usize)>| {
+        counts.sort_by(|(a, m), (b, n)| n.cmp(m).then(a.cmp(b)));
+        counts.truncate(3);
+        counts
+    };
+    // A sensor's node is the segment before it on its materialized path.
+    let owners = sensors_under(&COMPANY).into_iter().map(|s| {
+        let segments: Vec<&str> = path(s).split('|').collect();
+        segments[segments.len() - 2].to_owned()
+    });
+    let expected = top(tally(owners)
+        .into_iter()
+        .map(|(n, c)| (vid(&n), c))
+        .collect());
+
+    let calls = Calls::default();
+    let arrivals = Traversal::v_unchecked([vid(&COMPANY)])
+        .repeat_with(|b| b.out(tree()), Repeat::emit_first(9))
+        .out_e(label("has_sensor"))
+        .out_v();
+    let counts = run!(traversal::group_count, &arrivals, client, &calls);
+    let counts = counts.into_iter().map(|(element, n)| match element {
+        Element::Vertex(id) => (id, n),
+        Element::Edge(edge) => panic!("arrivals end on vertices, not {edge:?}"),
+    });
+    let found = top(counts.collect());
+
+    assert_eq!(found, expected);
+    let current = "1 GSI Query (company sensor partition), counted by path in memory";
+    cost(
+        "3 nodes with the most sensors",
+        &calls,
+        found.len(),
+        current,
+    );
+}
