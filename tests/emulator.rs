@@ -9,8 +9,8 @@ use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::{
-    Direction, Edge, EdgeWithProperties, IndexKind, Indexes, Label, Order, Parent, Predicate,
-    Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Float, IndexKind, Indexes, Label, Order, Parent,
+    Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
     delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, get_vertices,
@@ -1835,4 +1835,80 @@ async fn ids_with_key_characters_survive_every_operation() {
     .unwrap();
     assert_eq!(read_v(&client, &table, odd).await, None);
     assert_eq!(run(down()).await, ["O#x#y", "a#b"].map(v));
+}
+
+fn float(f: f64) -> Value {
+    Value::Float(Float::parse(f).unwrap())
+}
+
+/// Given meters reading f64's extremes, -0.0, the float 1.0 and the integer 1, all indexed
+/// both ways, and an edge carrying f64::MIN and the smallest subnormal, in DynamoDB, then each
+/// reads back exactly and as its own type (-0.0 as 0.0), and range and value starts find what
+/// the equivalent filter keeps.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn floats_round_trip_exactly_and_are_indexed() {
+    let (client, table) = shared_table("floats").await;
+    let indexes: Indexes = [(key("reading"), IndexKind::Both)].into();
+    let tiny = f64::from_bits(1);
+    let readings = [
+        ("max", float(f64::MAX)),
+        ("min", float(f64::MIN)),
+        ("tiny", float(tiny)),
+        ("neg-tiny", float(-tiny)),
+        ("normal", float(f64::MIN_POSITIVE)),
+        ("zero", float(-0.0)),
+        ("one", float(1.0)),
+        ("int-one", Value::Int(1)),
+    ];
+    for (id, value) in &readings {
+        let meter = vertex(id, "meter", &[("reading", value.clone())]);
+        add_vertex(&meter, &indexes, |w| put_vertex(&client, &table, w))
+            .await
+            .unwrap();
+    }
+    let feeds = EdgeWithProperties {
+        edge: edge("max", "feeds", "min"),
+        properties: props(&[("factor", float(f64::MIN)), ("tiny", float(tiny))]),
+    };
+    add_with(&client, &table, &feeds.edge, &feeds.properties)
+        .await
+        .unwrap();
+
+    for (id, value) in &readings {
+        let expected = vertex(id, "meter", &[("reading", value.clone())]);
+        assert_eq!(read_v(&client, &table, id).await, Some(expected));
+    }
+    let zero = read_v(&client, &table, "zero").await.unwrap();
+    assert_eq!(
+        zero.properties[&key("reading")],
+        Value::Float(Float::parse(0.0).unwrap())
+    );
+    assert_eq!(
+        read_props(&client, &table, Direction::In, "min", None).await,
+        vec![feeds]
+    );
+    let run = async |traversal: Traversal| run_ids(&client, &table, &traversal).await;
+    let at = |value| Traversal::v_has(&indexes, key("reading"), value).unwrap();
+    assert_eq!(run(at(float(1.0))).await, [v("one")]);
+    assert_eq!(run(at(Value::Int(1))).await, [v("int-one")]);
+    assert_eq!(run(at(float(0.0))).await, [v("zero")]);
+    let all = || Traversal::v(readings.iter().map(|(id, _)| v(id)));
+    for (predicate, expected) in [
+        (
+            Predicate::Gt(float(0.0)),
+            vec!["max", "normal", "one", "tiny"],
+        ),
+        (Predicate::Lt(float(-0.0)), vec!["min", "neg-tiny"]),
+        (
+            Predicate::Between(float(-1.0), float(1.0)),
+            vec!["neg-tiny", "normal", "tiny", "zero"],
+        ),
+    ] {
+        let expected: Vec<VertexId> = expected.into_iter().map(v).collect();
+        let started = Traversal::v_has_where(&indexes, key("reading"), predicate.clone());
+        assert_eq!(run(started.unwrap()).await, expected, "{predicate:?}");
+        let filtered = all().has_where(key("reading"), predicate.clone());
+        assert_eq!(run(filtered).await, expected, "{predicate:?}");
+    }
 }
