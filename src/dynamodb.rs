@@ -19,6 +19,7 @@ fn other<E: std::error::Error>(e: E) -> StoreError {
 }
 
 /// Why a transaction was cancelled.
+#[derive(Debug, PartialEq)]
 enum Refusal {
     /// The first operation, in request order, whose condition failed.
     Condition(usize),
@@ -33,15 +34,22 @@ async fn transact(client: &Client, items: Vec<TransactWriteItem>) -> Result<(), 
         Ok(_) => return Ok(()),
         Err(e) => e.into_service_error(),
     };
-    if let TransactWriteItemsError::TransactionCanceledException(cancelled) = &e {
-        // One reason per operation, in request order.
-        let reasons = cancelled.cancellation_reasons();
-        let failed = |r: &&CancellationReason| r.code() == Some("ConditionalCheckFailed");
-        if let Some(i) = reasons.iter().position(|r| failed(&r)) {
-            return Err(Refusal::Condition(i));
-        }
+    if let TransactWriteItemsError::TransactionCanceledException(c) = &e
+        && let Some(refusal) = refusal(c.cancellation_reasons())
+    {
+        return Err(refusal);
     }
     Err(Refusal::Store(other(e)))
+}
+
+/// The first failed condition, else a conflict with another transaction, which is retryable.
+/// `reasons` has one entry per operation, in request order.
+fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
+    let first = |code| reasons.iter().position(|r| r.code() == Some(code));
+    if let Some(i) = first("ConditionalCheckFailed") {
+        return Some(Refusal::Condition(i));
+    }
+    first("TransactionConflict").map(|_| Refusal::Store(StoreError::Conflict))
 }
 
 /// Adds `n` to the degree of the vertex at `key`, which must exist.
@@ -249,27 +257,19 @@ pub async fn put_vertex(
         .condition_expression(new)
         .build()
         .map_err(other)?;
-    let mut request = client
-        .transact_write_items()
-        .transact_items(TransactWriteItem::builder().put(vertex).build());
+    let mut items = vec![TransactWriteItem::builder().put(vertex).build()];
     for key in write.index {
         let put = Put::builder()
             .table_name(table)
             .set_item(Some(key_item(key)))
             .build()
             .map_err(other)?;
-        request = request.transact_items(TransactWriteItem::builder().put(put).build());
+        items.push(TransactWriteItem::builder().put(put).build());
     }
-    request.send().await.map(|_| ()).map_err(|e| {
-        let e = e.into_service_error();
-        // Only the vertex put has a condition, and it is the first operation.
-        let exists = matches!(&e, TransactWriteItemsError::TransactionCanceledException(c)
-            if c.cancellation_reasons().first().and_then(|r| r.code()) == Some("ConditionalCheckFailed"));
-        if exists {
-            StoreError::AlreadyExists
-        } else {
-            other(e)
-        }
+    // Only the vertex put has a condition.
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(_) => StoreError::AlreadyExists,
+        Refusal::Store(e) => e,
     })
 }
 
@@ -309,4 +309,30 @@ pub async fn get_vertex(
     record()
         .map(Some)
         .ok_or_else(|| StoreError::Other(format!("malformed vertex item: {item:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reasons(codes: &[&str]) -> Vec<CancellationReason> {
+        codes
+            .iter()
+            .map(|c| CancellationReason::builder().code(*c).build())
+            .collect()
+    }
+
+    /// Given a cancellation, then a failed condition wins over a conflict, and a conflict
+    /// alone is the retryable `Conflict`.
+    #[test]
+    fn a_cancellation_is_read_as_a_failed_condition_or_a_conflict() {
+        let conflict = reasons(&["None", "TransactionConflict"]);
+        assert_eq!(
+            refusal(&conflict),
+            Some(Refusal::Store(StoreError::Conflict))
+        );
+        let both = reasons(&["TransactionConflict", "ConditionalCheckFailed"]);
+        assert_eq!(refusal(&both), Some(Refusal::Condition(1)));
+        assert_eq!(refusal(&reasons(&["None", "ThrottlingError"])), None);
+    }
 }

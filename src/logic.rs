@@ -14,6 +14,9 @@ use crate::keys::{
 pub enum StoreError {
     #[error("an item with that key already exists")]
     AlreadyExists,
+    /// Another write got there first; nothing was written.
+    #[error("a concurrent write conflicted")]
+    Conflict,
     #[error("required item {0:?} does not exist")]
     Missing(Key),
     #[error("storage: {0}")]
@@ -42,6 +45,9 @@ pub enum GraphError {
     NulInRangeText(PropertyKey),
     #[error("item {0:?} is not a valid key of its kind")]
     CorruptKey(Key),
+    /// Another writer changed an item this write depends on; nothing was written. Retry.
+    #[error("a concurrent write conflicted; read again and retry")]
+    Conflict,
     #[error("storage: {0}")]
     Storage(String),
 }
@@ -49,6 +55,7 @@ pub enum GraphError {
 pub(crate) fn storage(e: StoreError) -> GraphError {
     match e {
         StoreError::Other(msg) => GraphError::Storage(msg),
+        StoreError::Conflict => GraphError::Conflict,
         e => GraphError::Storage(e.to_string()),
     }
 }
@@ -728,6 +735,28 @@ mod tests {
         })
         .await;
         assert_eq!(got, Err(GraphError::CorruptKey(bad.clone())));
+    }
+
+    /// Given storage reports a conflict with another write, then every write reports the
+    /// retryable `Conflict`.
+    #[tokio::test]
+    async fn a_storage_conflict_is_reported_as_retryable() {
+        let conflict = || async { Err(StoreError::Conflict) };
+        let e = edge("alice", "knows", "bob");
+        let alice = vertex("alice", "person", &[]);
+        let indexes = Indexes::new();
+        assert_eq!(
+            add_vertex(&alice, &indexes, |_| conflict()).await,
+            Err(GraphError::Conflict)
+        );
+        assert_eq!(
+            add_edge(&e, |_| conflict()).await,
+            Err(GraphError::Conflict)
+        );
+        assert_eq!(
+            remove_edge(&e, |_| conflict()).await,
+            Err(GraphError::Conflict)
+        );
     }
 
     #[tokio::test]
