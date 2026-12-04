@@ -5,3 +5,6 @@ edition = "2024"
 
 [dependencies]
 thiserror = "2.0.21"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt"] }
