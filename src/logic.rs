@@ -95,6 +95,8 @@ where
     let record = Record {
         label: vertex.label.as_str().to_owned(),
         degree: 0,
+        // shortcut: a re-added vertex restarts at 0, so a write read before a delete and re-add
+        // can pass; start from a unique token if that race matters.
         revision: 0,
         properties: stored(&vertex.properties),
     };
