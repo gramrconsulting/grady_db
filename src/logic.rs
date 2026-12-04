@@ -125,12 +125,9 @@ mod tests {
         let store = Store::default();
         store.add("alice", "knows", "bob").await.unwrap();
 
-        let e = edge("alice", "knows", "bob");
-        assert_eq!(
-            store.edges(Direction::Out, "alice", None).await,
-            [e.clone()]
-        );
-        assert_eq!(store.edges(Direction::In, "bob", None).await, [e]);
+        let e = vec![edge("alice", "knows", "bob")];
+        assert_eq!(store.edges(Direction::Out, "alice", None).await, e);
+        assert_eq!(store.edges(Direction::In, "bob", None).await, e);
         assert_eq!(store.edges(Direction::In, "alice", None).await, []);
         assert_eq!(store.edges(Direction::Out, "bob", None).await, []);
     }
