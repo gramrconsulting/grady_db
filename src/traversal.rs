@@ -11,7 +11,7 @@
 //! that order. A step that moves traversers (`out`, `in_v`, `repeat`, ...) makes it
 //! unspecified again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ use crate::domain::{
     Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeItem, Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key,
+    EdgeItem, Key, KeyRange, Record, edge_prefix, index_prefix, range_of, vertex_from_index_key,
     vertex_from_range_key,
 };
 use crate::logic::{self, GraphError, StoreError, get_vertices, storage};
@@ -45,10 +45,66 @@ pub struct OnVertex;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OnEdge;
 
+/// The edge labels a hop follows: every label, a set of labels, or the labels starting with a
+/// prefix, less any excluded. Built from a [`Label`] (that one) or `None` (every label) too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Labels {
+    select: Select,
+    except: BTreeSet<Label>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Select {
+    All,
+    AnyOf(BTreeSet<Label>),
+}
+
+impl Labels {
+    /// Every label: one query per vertex and direction.
+    pub fn all() -> Self {
+        Self::selecting(Select::All)
+    }
+
+    /// Any of these labels, each counted once: one query per distinct label, vertex and
+    /// direction, run concurrently. No label follows no edge and makes no query.
+    pub fn any_of(labels: impl IntoIterator<Item = Label>) -> Self {
+        Self::selecting(Select::AnyOf(labels.into_iter().collect()))
+    }
+
+    fn selecting(select: Select) -> Self {
+        Self {
+            select,
+            except: BTreeSet::new(),
+        }
+    }
+
+    /// The sort-key prefixes of `vertex`'s edges in `direction` to query, one per call.
+    fn prefixes(&self, direction: Direction, vertex: &VertexId) -> Vec<Key> {
+        match &self.select {
+            Select::All => vec![edge_prefix(direction, vertex, None)],
+            Select::AnyOf(labels) => (labels.iter())
+                .map(|label| edge_prefix(direction, vertex, Some(label)))
+                .collect(),
+        }
+    }
+}
+
+impl From<Label> for Labels {
+    fn from(label: Label) -> Self {
+        Self::any_of([label])
+    }
+}
+
+impl From<Option<Label>> for Labels {
+    fn from(label: Option<Label>) -> Self {
+        label.map_or_else(Self::all, Self::from)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
-    /// From each vertex to its edges in these directions, of one label or all.
-    Edges(&'static [Direction], Option<Label>, EdgeInPath),
+    /// From each vertex to its edges in these directions, of the labels selected.
+    Edges(&'static [Direction], Labels, EdgeInPath),
     InV,
     OutV,
     OtherV,
@@ -151,39 +207,39 @@ impl<At> Body<At> {
 
 impl Body {
     /// Moves along edges to the vertices at their other end; the path records only the vertex.
-    fn hop(self, directions: &'static [Direction], label: Option<Label>) -> Self {
-        let edges: Body<OnEdge> = self.to(Step::Edges(directions, label, EdgeInPath::Skipped));
+    fn hop(self, directions: &'static [Direction], labels: Labels) -> Self {
+        let edges: Body<OnEdge> = self.to(Step::Edges(directions, labels, EdgeInPath::Skipped));
         edges.other_v()
     }
 
-    /// Moves along outgoing edges of `label`, or of every label for `None`.
-    pub fn out(self, label: impl Into<Option<Label>>) -> Self {
-        self.hop(OUT, label.into())
+    /// Moves along outgoing edges of `labels` (see [`Labels`]).
+    pub fn out(self, labels: impl Into<Labels>) -> Self {
+        self.hop(OUT, labels.into())
     }
 
-    /// Moves along incoming edges of `label`, or of every label for `None`.
-    pub fn in_(self, label: impl Into<Option<Label>>) -> Self {
-        self.hop(IN, label.into())
+    /// Moves along incoming edges of `labels` (see [`Labels`]).
+    pub fn in_(self, labels: impl Into<Labels>) -> Self {
+        self.hop(IN, labels.into())
     }
 
     /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
-    pub fn both(self, label: impl Into<Option<Label>>) -> Self {
-        self.hop(BOTH, label.into())
+    pub fn both(self, labels: impl Into<Labels>) -> Self {
+        self.hop(BOTH, labels.into())
     }
 
-    /// Moves onto the outgoing edges of `label`, or of every label for `None`.
-    pub fn out_e(self, label: impl Into<Option<Label>>) -> Body<OnEdge> {
-        self.to(Step::Edges(OUT, label.into(), EdgeInPath::Added))
+    /// Moves onto the outgoing edges of `labels` (see [`Labels`]).
+    pub fn out_e(self, labels: impl Into<Labels>) -> Body<OnEdge> {
+        self.to(Step::Edges(OUT, labels.into(), EdgeInPath::Added))
     }
 
-    /// Moves onto the incoming edges of `label`, or of every label for `None`.
-    pub fn in_e(self, label: impl Into<Option<Label>>) -> Body<OnEdge> {
-        self.to(Step::Edges(IN, label.into(), EdgeInPath::Added))
+    /// Moves onto the incoming edges of `labels` (see [`Labels`]).
+    pub fn in_e(self, labels: impl Into<Labels>) -> Body<OnEdge> {
+        self.to(Step::Edges(IN, labels.into(), EdgeInPath::Added))
     }
 
     /// Moves onto the outgoing and incoming edges; a self-loop is reached twice.
-    pub fn both_e(self, label: impl Into<Option<Label>>) -> Body<OnEdge> {
-        self.to(Step::Edges(BOTH, label.into(), EdgeInPath::Added))
+    pub fn both_e(self, labels: impl Into<Labels>) -> Body<OnEdge> {
+        self.to(Step::Edges(BOTH, labels.into(), EdgeInPath::Added))
     }
 }
 
@@ -343,42 +399,43 @@ impl Traversal {
     }
 
     /// Moves along edges to the vertices at their other end; the path records only the vertex.
-    fn hop(self, directions: &'static [Direction], label: Option<Label>) -> Self {
-        let edges: Traversal<OnEdge> = self.to(Step::Edges(directions, label, EdgeInPath::Skipped));
+    fn hop(self, directions: &'static [Direction], labels: Labels) -> Self {
+        let edges: Traversal<OnEdge> =
+            self.to(Step::Edges(directions, labels, EdgeInPath::Skipped));
         edges.other_v()
     }
 
-    /// Moves along outgoing edges of `label`, or of every label for `None`:
+    /// Moves along outgoing edges of `labels` (see [`Labels`]):
     /// `out_e(label).in_v()`, but its path records only the vertex reached.
-    pub fn out(self, label: impl Into<Option<Label>>) -> Self {
-        self.hop(OUT, label.into())
+    pub fn out(self, labels: impl Into<Labels>) -> Self {
+        self.hop(OUT, labels.into())
     }
 
-    /// Moves along incoming edges of `label`, or of every label for `None`:
+    /// Moves along incoming edges of `labels` (see [`Labels`]):
     /// `in_e(label).out_v()`, but its path records only the vertex reached.
-    pub fn in_(self, label: impl Into<Option<Label>>) -> Self {
-        self.hop(IN, label.into())
+    pub fn in_(self, labels: impl Into<Labels>) -> Self {
+        self.hop(IN, labels.into())
     }
 
     /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice:
     /// `both_e(label).other_v()`, but its path records only the vertex reached.
-    pub fn both(self, label: impl Into<Option<Label>>) -> Self {
-        self.hop(BOTH, label.into())
+    pub fn both(self, labels: impl Into<Labels>) -> Self {
+        self.hop(BOTH, labels.into())
     }
 
-    /// Moves onto the outgoing edges of `label`, or of every label for `None`.
-    pub fn out_e(self, label: impl Into<Option<Label>>) -> Traversal<OnEdge> {
-        self.to(Step::Edges(OUT, label.into(), EdgeInPath::Added))
+    /// Moves onto the outgoing edges of `labels` (see [`Labels`]).
+    pub fn out_e(self, labels: impl Into<Labels>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(OUT, labels.into(), EdgeInPath::Added))
     }
 
-    /// Moves onto the incoming edges of `label`, or of every label for `None`.
-    pub fn in_e(self, label: impl Into<Option<Label>>) -> Traversal<OnEdge> {
-        self.to(Step::Edges(IN, label.into(), EdgeInPath::Added))
+    /// Moves onto the incoming edges of `labels` (see [`Labels`]).
+    pub fn in_e(self, labels: impl Into<Labels>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(IN, labels.into(), EdgeInPath::Added))
     }
 
     /// Moves onto the outgoing and incoming edges; a self-loop is reached twice, once per direction.
-    pub fn both_e(self, label: impl Into<Option<Label>>) -> Traversal<OnEdge> {
-        self.to(Step::Edges(BOTH, label.into(), EdgeInPath::Added))
+    pub fn both_e(self, labels: impl Into<Labels>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(BOTH, labels.into(), EdgeInPath::Added))
     }
 }
 
@@ -543,7 +600,7 @@ where
 async fn expand<E, EF>(
     frontier: &[(VertexId, Path)],
     directions: &[Direction],
-    label: Option<&Label>,
+    labels: &Labels,
     in_path: EdgeInPath,
     query_edges_fn: &E,
 ) -> Result<Vec<(EdgeAt, Path)>, GraphError>
@@ -553,20 +610,31 @@ where
 {
     let lookups = distinct(frontier.iter().map(|(id, _)| id))
         .into_iter()
-        .flat_map(|vertex| directions.iter().map(move |direction| (vertex, *direction)));
-    let found: HashMap<(&VertexId, usize), Vec<EdgeWithProperties>> = stream::iter(lookups)
-        .map(|(vertex, direction)| async move {
-            let edges = logic::edges(direction, vertex, label, query_edges_fn).await?;
+        .flat_map(|vertex| directions.iter().map(move |direction| (vertex, *direction)))
+        .flat_map(|(vertex, direction)| {
+            let prefixes = labels.prefixes(direction, vertex);
+            prefixes
+                .into_iter()
+                .map(move |prefix| (vertex, direction, prefix))
+        });
+    let queried: Vec<((&VertexId, usize), Vec<EdgeWithProperties>)> = stream::iter(lookups)
+        .map(|(vertex, direction, prefix)| async move {
+            let edges = logic::edges_under(direction, prefix, query_edges_fn).await?;
             Ok::<_, GraphError>(((vertex, direction as usize), edges))
         })
         .buffer_unordered(CONCURRENCY)
         .try_collect()
         .await?;
+    // Distinct labels have disjoint prefixes, so no edge is found twice.
+    let mut found: HashMap<(&VertexId, usize), Vec<EdgeWithProperties>> = HashMap::new();
+    for (lookup, edges) in queried {
+        found.entry(lookup).or_default().extend(edges);
+    }
     let traversers = frontier.iter().flat_map(|(vertex, path)| {
         let found = &found;
         directions.iter().flat_map(move |direction| {
-            found[&(vertex, *direction as usize)]
-                .iter()
+            (found.get(&(vertex, *direction as usize)).into_iter())
+                .flatten()
                 .map(move |edge| {
                     let path = match in_path {
                         EdgeInPath::Added => visit(path, || Element::Edge(edge.edge.clone())),
@@ -641,9 +709,8 @@ where
         )
     };
     Ok(match (step, frontier) {
-        (Step::Edges(directions, label, in_path), Vertices(ids)) => {
-            let label = label.as_ref();
-            Edges(expand(&ids, directions, label, *in_path, query_edges_fn).await?)
+        (Step::Edges(directions, labels, in_path), Vertices(ids)) => {
+            Edges(expand(&ids, directions, labels, *in_path, query_edges_fn).await?)
         }
         (Step::InV, Edges(edges)) => ends(edges, |(e, _)| e.edge.target),
         (Step::OutV, Edges(edges)) => ends(edges, |(e, _)| e.edge.source),
@@ -1226,6 +1293,48 @@ mod tests {
         assert_eq!(
             store.ids(start(&["dave"]).out(None)).await,
             Vec::<String>::new()
+        );
+    }
+
+    /// Given alice knows bob and carol and likes dave, when out takes the labels knows and likes,
+    /// knows listed twice, then each neighbour comes back once, at one query per distinct label;
+    /// no label at all follows no edge and makes no query.
+    #[tokio::test]
+    async fn a_hop_follows_a_set_of_labels_each_once() {
+        let store = Store::new();
+        let twice = Labels::any_of([knows(), label("likes"), knows()]);
+        assert_eq!(
+            store.ids(start(&["alice"]).out(twice.clone())).await,
+            vec!["bob", "carol", "dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 2));
+        assert_eq!(
+            store.edge_names(start(&["dave"]).in_e(twice.clone())).await,
+            vec!["alice likes dave", "bob knows dave", "carol knows dave"]
+        );
+        assert_eq!(
+            store.paths(start(&["alice"]).out(twice)).await,
+            vec!["alice > bob", "alice > carol", "alice > dave"]
+        );
+
+        let store = Store::new();
+        assert_eq!(
+            store.ids(start(&["alice"]).out(Labels::any_of([]))).await,
+            Vec::<String>::new()
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 0));
+    }
+
+    /// Given eve knows herself, when both takes the set of knows alone, then she comes back
+    /// once per direction, as with the single label.
+    #[tokio::test]
+    async fn a_label_set_keeps_a_self_loop_once_per_direction() {
+        let store = Store::new();
+        assert_eq!(
+            store
+                .ids(start(&["eve"]).both(Labels::any_of([knows()])))
+                .await,
+            vec!["eve", "eve"]
         );
     }
 

@@ -397,7 +397,25 @@ where
     F: FnOnce(Key) -> Fut,
     Fut: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
-    query_edges_fn(edge_prefix(direction, vertex, label))
+    edges_under(
+        direction,
+        edge_prefix(direction, vertex, label),
+        query_edges_fn,
+    )
+    .await
+}
+
+/// The edges in `direction` whose items lie under `prefix`, one query.
+pub(crate) async fn edges_under<F, Fut>(
+    direction: Direction,
+    prefix: Key,
+    query_edges_fn: F,
+) -> Result<Vec<EdgeWithProperties>, GraphError>
+where
+    F: FnOnce(Key) -> Fut,
+    Fut: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+{
+    query_edges_fn(prefix)
         .await
         .map_err(storage)?
         .into_iter()
