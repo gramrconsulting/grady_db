@@ -481,11 +481,6 @@ fn tree() -> Labels {
     Labels::prefix(label("has_")).except([label("has_sensor"), label("has_formula")])
 }
 
-/// Every vertex that is a hierarchy node: only nodes have a level.
-fn is_node() -> Predicate {
-    Predicate::Gte(Value::Int(i64::MIN))
-}
-
 fn sorted<T: Ord>(mut values: Vec<T>) -> Vec<T> {
     values.sort();
     values
@@ -777,28 +772,33 @@ async fn subtrees_match_the_level_partition_queries() {
     }
 }
 
-/// Given the company and its ancestor chain, when the deepest node is walked up the tree edges,
-/// then it reaches the ancestors the current design reads off the node's materialized path, up to
-/// the root.
+/// Given the company and its ancestor chain, when the deepest node is walked up the tree edges
+/// until level 0, then its one path holds the ancestors the current design reads off the node's
+/// materialized path, from its parent up to the root.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn ancestors_match_the_materialized_path() {
     imported();
     let client = &emulator_client().await;
     let deepest = most(&company_nodes(), level);
-    let expected = vids(ancestors(&deepest));
+    let above = ancestors(&deepest).into_iter().rev();
+    let expected: Vec<Element> = [deepest.clone()]
+        .into_iter()
+        .chain(above)
+        .map(|n| Element::Vertex(vid(&n)))
+        .collect();
 
     let calls = Calls::default();
-    let up = |b: traversal::Body| b.in_(None).has_where(key("level"), is_node());
-    let walk = Traversal::v([vid(&deepest)]).repeat_emit(up, 9);
-    let found = sorted(run!(traversal::ids, &walk, client, &calls));
+    let root = Repeat::until(|c| c.has(key("level"), Value::Int(0)), 9);
+    let walk = Traversal::v_unchecked([vid(&deepest)]).repeat_with(up, root);
+    let found = run!(traversal::paths, &walk, client, &calls);
 
-    assert_eq!(found, expected);
-    assert!(!found.is_empty());
+    assert_eq!(found, vec![expected]);
+    assert!(found[0].len() > 1);
     cost(
         "ancestors of the deepest node",
         &calls,
-        found.len(),
+        found[0].len() - 1,
         "1 GetItem (path on the row)",
     );
 }
@@ -922,9 +922,10 @@ async fn index_lookups_match_the_level_partitions() {
 
 // ---- Queries the current design has no index for, against brute force ----
 
-/// The node walk up from a vertex: its owning node (for a sensor) and every ancestor.
+/// The node walk up from a vertex: its owning node (for a sensor) and every ancestor. Only the
+/// parent's edge into a node or sensor starts with `has_`, so no vertex is read to tell.
 fn up(b: traversal::Body) -> traversal::Body {
-    b.in_(None).has_where(key("level"), is_node())
+    b.in_(Labels::prefix(label("has_")))
 }
 
 /// Given the company's formulas, when the sensor referenced by the most formulas is walked back
@@ -1070,9 +1071,8 @@ async fn the_path_from_a_sensor_to_the_company_is_found() {
 
     let calls = Calls::default();
     let company_level = Value::Int(level(&COMPANY));
-    let walk = Traversal::v([vid(&sensor)])
-        .repeat_emit(up, 9)
-        .has(key("level"), company_level);
+    let to_company = Repeat::until(|c| c.has(key("level"), company_level), 9);
+    let walk = Traversal::v_unchecked([vid(&sensor)]).repeat_with(up, to_company);
     let found = run!(traversal::paths, &walk, client, &calls);
 
     assert_eq!(found, vec![expected]);
