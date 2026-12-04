@@ -1,0 +1,164 @@
+//! Key layout of the two items that make up an edge. Pure: no DynamoDB types.
+//!
+//! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`
+//! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`
+
+use crate::domain::{Direction, Edge, Label, SEP, VertexId};
+
+/// A full item key, or a partition key plus sort-key prefix for a query.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key {
+    pub pk: String,
+    pub sk: String,
+}
+
+fn tag(direction: Direction) -> char {
+    match direction {
+        Direction::Out => 'O',
+        Direction::In => 'I',
+    }
+}
+
+fn partition(vertex: &VertexId) -> String {
+    format!("V{SEP}{}", vertex.as_str())
+}
+
+/// The key of the item that makes `edge` readable in `direction`.
+pub fn edge_key(direction: Direction, edge: &Edge) -> Key {
+    let (own, other) = match direction {
+        Direction::Out => (&edge.source, &edge.target),
+        Direction::In => (&edge.target, &edge.source),
+    };
+    Key {
+        pk: partition(own),
+        sk: format!(
+            "{}{SEP}{}{SEP}{}",
+            tag(direction),
+            edge.label.as_str(),
+            other.as_str()
+        ),
+    }
+}
+
+/// Partition and sort-key prefix matching `vertex`'s edges in `direction`, of one label or all.
+pub fn edge_prefix(direction: Direction, vertex: &VertexId, label: Option<&Label>) -> Key {
+    let t = tag(direction);
+    Key {
+        pk: partition(vertex),
+        // The trailing separator stops label `knows` from matching `knowsx`.
+        sk: match label {
+            Some(label) => format!("{t}{SEP}{}{SEP}", label.as_str()),
+            None => format!("{t}{SEP}"),
+        },
+    }
+}
+
+/// The edge an item key stands for; `None` if the key is not an edge key of `direction`.
+pub fn edge_from_key(direction: Direction, key: &Key) -> Option<Edge> {
+    let own = VertexId::parse(key.pk.strip_prefix("V#")?).ok()?;
+    let mut parts = key.sk.split(SEP);
+    if parts.next()? != tag(direction).to_string() {
+        return None;
+    }
+    let label = Label::parse(parts.next()?).ok()?;
+    let other = VertexId::parse(parts.next()?).ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (source, target) = match direction {
+        Direction::Out => (own, other),
+        Direction::In => (other, own),
+    };
+    Some(Edge {
+        source,
+        label,
+        target,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(source: &str, label: &str, target: &str) -> Edge {
+        Edge {
+            source: VertexId::parse(source).unwrap(),
+            label: Label::parse(label).unwrap(),
+            target: VertexId::parse(target).unwrap(),
+        }
+    }
+
+    fn key(pk: &str, sk: &str) -> Key {
+        Key {
+            pk: pk.into(),
+            sk: sk.into(),
+        }
+    }
+
+    #[test]
+    fn the_out_edge_item_lives_in_the_source_partition() {
+        assert_eq!(
+            edge_key(Direction::Out, &edge("alice", "knows", "bob")),
+            key("V#alice", "O#knows#bob")
+        );
+    }
+
+    #[test]
+    fn the_in_edge_item_lives_in_the_target_partition() {
+        assert_eq!(
+            edge_key(Direction::In, &edge("alice", "knows", "bob")),
+            key("V#bob", "I#knows#alice")
+        );
+    }
+
+    #[test]
+    fn a_labelled_prefix_ends_with_the_separator() {
+        let alice = VertexId::parse("alice").unwrap();
+        let knows = Label::parse("knows").unwrap();
+        let prefix = edge_prefix(Direction::Out, &alice, Some(&knows));
+        assert_eq!(prefix, key("V#alice", "O#knows#"));
+        let longer_label = edge_key(Direction::Out, &edge("alice", "knowsx", "bob"));
+        assert!(!longer_label.sk.starts_with(&prefix.sk));
+    }
+
+    #[test]
+    fn an_unlabelled_prefix_matches_every_label_of_its_direction_only() {
+        let alice = VertexId::parse("alice").unwrap();
+        let prefix = edge_prefix(Direction::In, &alice, None);
+        assert_eq!(prefix, key("V#alice", "I#"));
+        let incoming = edge_key(Direction::In, &edge("bob", "likes", "alice"));
+        let outgoing = edge_key(Direction::Out, &edge("alice", "likes", "bob"));
+        assert_eq!(incoming.pk, prefix.pk);
+        assert!(incoming.sk.starts_with(&prefix.sk));
+        assert!(!outgoing.sk.starts_with(&prefix.sk));
+    }
+
+    #[test]
+    fn both_item_keys_decode_back_to_the_same_edge() {
+        let e = edge("alice", "knows", "bob");
+        for direction in [Direction::Out, Direction::In] {
+            assert_eq!(
+                edge_from_key(direction, &edge_key(direction, &e)),
+                Some(e.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_not_an_edge_of_the_direction_does_not_decode() {
+        let out = edge_key(Direction::Out, &edge("alice", "knows", "bob"));
+        assert_eq!(edge_from_key(Direction::In, &out), None);
+        assert_eq!(
+            edge_from_key(Direction::Out, &key("V#alice", "O#knows")),
+            None
+        );
+        assert_eq!(
+            edge_from_key(Direction::Out, &key("V#alice", "O#knows#bob#x")),
+            None
+        );
+        assert_eq!(
+            edge_from_key(Direction::Out, &key("X#alice", "O#knows#bob")),
+            None
+        );
+    }
+}
