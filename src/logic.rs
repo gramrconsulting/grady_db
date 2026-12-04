@@ -239,11 +239,14 @@ mod tests {
             label: Option<&str>,
         ) -> Vec<Edge> {
             let label = label.map(|l| Label::parse(l).unwrap());
-            edges(direction, &v(vertex), label.as_ref(), |p| {
+            let mut found = edges(direction, &v(vertex), label.as_ref(), |p| {
                 self.query_prefix(p)
             })
             .await
-            .unwrap()
+            .unwrap();
+            // Result order is unspecified.
+            found.sort();
+            found
         }
     }
 

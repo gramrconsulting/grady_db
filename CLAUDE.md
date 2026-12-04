@@ -31,7 +31,7 @@ Record decisions here as they are made. The query language surface, value indexe
   - A traversal starts from vertex ids only. `V()` without ids and `V().has(..)` need a scan or a value index; never scan.
   - Steps: `out`, `in_`, `both` (one label or `None`), `has_label`, `has` (equality), `dedup`, `limit`. Terminals: `ids`, `vertices`.
   - Bag semantics as in Gremlin: two paths to a vertex yield it twice; `both` yields a self-loop vertex twice. Unknown start ids are dropped.
-  - Provisional (Claude's choice): result order is a contract. Traversers keep their order; each expansion lists neighbours by label, then neighbour id; `both` lists out before in.
+  - Result order is unspecified, for traversals and for `logic::edges`. Tests sort results before comparing; `limit` keeps any `n`.
   - Not built: `repeat`, `path`, edge steps, range predicates, `order`.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 

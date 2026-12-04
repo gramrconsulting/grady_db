@@ -98,6 +98,7 @@ async fn add(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
     add_edge(e, |write| put_edge(client, table, write)).await
 }
 
+/// A vertex's edges, sorted: result order is unspecified.
 async fn read(
     client: &Client,
     table: &str,
@@ -106,11 +107,22 @@ async fn read(
     label: Option<&str>,
 ) -> Vec<Edge> {
     let label = label.map(|l| Label::parse(l).unwrap());
-    edges(direction, &v(vertex), label.as_ref(), |p| {
+    let mut found = edges(direction, &v(vertex), label.as_ref(), |p| {
         query_prefix(client, table, p)
     })
     .await
-    .unwrap()
+    .unwrap();
+    found.sort();
+    found
+}
+
+/// The ids a traversal ends on, sorted: result order is unspecified.
+async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<VertexId> {
+    let query = |k| query_prefix(client, table, k);
+    let get = |k| db_get_vertex(client, table, k);
+    let mut found = ids(traversal, query, get).await.unwrap();
+    found.sort();
+    found
 }
 
 fn vertex(id: &str, label: &str, properties: &[(&str, Value)]) -> Vertex {
@@ -385,7 +397,7 @@ async fn a_traversal_runs_against_dynamodb() {
         .out(knows())
         .out(knows());
     assert_eq!(
-        ids(&two_hops, query, get).await.unwrap(),
+        run_ids(&client, &table, &two_hops).await,
         vec![v("dave"), v("dave")]
     );
 
@@ -400,7 +412,7 @@ async fn a_traversal_runs_against_dynamodb() {
 
     let back = Traversal::v([v("dave")]).in_(None).both(knows()).dedup();
     assert_eq!(
-        ids(&back, query, get).await.unwrap(),
-        vec![v("dave"), v("alice")]
+        run_ids(&client, &table, &back).await,
+        vec![v("alice"), v("dave")]
     );
 }

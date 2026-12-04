@@ -1,8 +1,7 @@
 //! Gremlin-like traversals: a start set and a list of steps, run one frontier at a time.
 //! Pure, like `logic`: storage comes in as closures.
 //!
-//! Results are a bag in a fixed order: traversers keep their order, and each expansion lists
-//! neighbours in sort-key order (label, then neighbour id); `both` lists out before in.
+//! Results are a bag: a vertex reached twice comes back twice. Their order is unspecified.
 
 use std::collections::{HashMap, HashSet};
 
@@ -57,17 +56,17 @@ impl Traversal {
         self.then(Step::In(label.into()))
     }
 
-    /// Moves along outgoing, then incoming edges; a self-loop yields its vertex twice.
+    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
     pub fn both(self, label: impl Into<Option<Label>>) -> Self {
         self.then(Step::Both(label.into()))
     }
 
-    /// Keeps the first traverser at each vertex.
+    /// Keeps one traverser at each vertex.
     pub fn dedup(self) -> Self {
         self.then(Step::Dedup)
     }
 
-    /// Keeps the first `n` traversers. Steps before it still read everything they match.
+    /// Keeps `n` traversers, unspecified which. Steps before it still read everything they match.
     pub fn limit(self, n: usize) -> Self {
         self.then(Step::Limit(n))
     }
@@ -356,11 +355,14 @@ mod tests {
             Ok(self.items.get(&key).cloned().flatten())
         }
 
+        /// The ids the traversal ends on, sorted: result order is unspecified.
         async fn ids(&self, traversal: Traversal) -> Vec<String> {
             let found = ids(&traversal, |k| self.query(k), |k| self.get(k))
                 .await
                 .unwrap();
-            found.iter().map(|id| id.as_str().to_owned()).collect()
+            let mut found: Vec<String> = found.iter().map(|id| id.as_str().to_owned()).collect();
+            found.sort();
+            found
         }
     }
 
@@ -378,7 +380,7 @@ mod tests {
     }
 
     /// Given alice knows bob and carol and likes dave, when out is taken with and without a label,
-    /// then the label narrows it, and neighbours come by label, then id.
+    /// then the label narrows it.
     #[tokio::test]
     async fn out_follows_outgoing_edges() {
         let store = Store::new();
@@ -403,7 +405,7 @@ mod tests {
         let store = Store::new();
         assert_eq!(
             store.ids(start(&["dave"]).in_(None)).await,
-            vec!["bob", "carol", "alice"]
+            vec!["alice", "bob", "carol"]
         );
         assert_eq!(
             store.ids(start(&["dave"]).in_(label("likes"))).await,
@@ -412,13 +414,13 @@ mod tests {
     }
 
     /// Given alice knows bob and bob knows dave, when both is taken from bob,
-    /// then dave (out) comes before alice (in).
+    /// then dave (out) and alice (in) come back.
     #[tokio::test]
-    async fn both_follows_outgoing_then_incoming_edges() {
+    async fn both_follows_outgoing_and_incoming_edges() {
         let store = Store::new();
         assert_eq!(
             store.ids(start(&["bob"]).both(label("knows"))).await,
-            vec!["dave", "alice"]
+            vec!["alice", "dave"]
         );
     }
 
@@ -449,7 +451,7 @@ mod tests {
             store
                 .ids(start(&["alice", "alice"]).out(label("knows")))
                 .await,
-            vec!["bob", "carol", "bob", "carol"]
+            vec!["bob", "bob", "carol", "carol"]
         );
         assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
     }
@@ -488,23 +490,27 @@ mod tests {
 
     /// Given dave is reached twice, when dedup follows, then he comes back once.
     #[tokio::test]
-    async fn dedup_keeps_the_first_traverser_at_each_vertex() {
+    async fn dedup_keeps_one_traverser_at_each_vertex() {
         let store = Store::new();
         let reached = start(&["alice"]).out(None).out(None).in_(label("knows"));
         assert_eq!(
             store.ids(reached.clone()).await,
-            vec!["bob", "carol", "bob", "carol"]
+            vec!["bob", "bob", "carol", "carol"]
         );
         assert_eq!(store.ids(reached.dedup()).await, vec!["bob", "carol"]);
     }
 
+    /// Given alice has three neighbours, when the limit is 2, then two of the three come back.
     #[tokio::test]
-    async fn limit_keeps_the_first_traversers() {
+    async fn limit_keeps_that_many_traversers() {
         let store = Store::new();
-        assert_eq!(
-            store.ids(start(&["alice"]).out(None).limit(2)).await,
-            vec!["bob", "carol"]
+        let two = store.ids(start(&["alice"]).out(None).limit(2)).await;
+        assert_eq!(two.len(), 2);
+        assert!(
+            two.iter()
+                .all(|id| ["bob", "carol", "dave"].contains(&id.as_str()))
         );
+        assert_ne!(two[0], two[1]);
         assert_eq!(
             store.ids(start(&["alice"]).out(None).limit(0)).await,
             Vec::<String>::new()
@@ -585,9 +591,10 @@ mod tests {
     async fn vertices_returns_labels_and_properties() {
         let store = Store::new();
         let traversal = start(&["alice"]).out(label("knows"));
-        let found = vertices(&traversal, |k| store.query(k), |k| store.get(k))
+        let mut found = vertices(&traversal, |k| store.query(k), |k| store.get(k))
             .await
             .unwrap();
+        found.sort_by(|a, b| a.id.cmp(&b.id));
 
         let person = |id: &str, years| Vertex {
             id: v(id),
