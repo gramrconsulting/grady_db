@@ -586,6 +586,8 @@ where
         };
         let ancestors = ancestors_in(child, record, tree)?;
         // An edge added without this tree declared is not in it.
+        // shortcut: the delete does not check the child is still outside, so the edge re-added
+        // with the tree declared since the read stays attached; guard `up#` if that race matters.
         if ancestors.last() != Some(*parent) {
             continue;
         }
