@@ -1,4 +1,4 @@
-# graph_ddb
+# grady_db
 
 `graph_ddb` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
 
