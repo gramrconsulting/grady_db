@@ -23,7 +23,7 @@ use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
 };
 use graph_ddb::logic::{GraphError, add_edge, add_vertex};
-use graph_ddb::traversal::{self, Element, Traversal};
+use graph_ddb::traversal::{self, Element, Labels, Repeat, Traversal};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
@@ -475,6 +475,12 @@ fn cost(query: &str, calls: &Calls, items: usize, current: &str) {
     );
 }
 
+/// The tree edges down from a node: every `has_<type>` but sensors and formulas. One query per
+/// node, as the labels share a sort-key prefix; no vertex read.
+fn tree() -> Labels {
+    Labels::prefix(label("has_")).except([label("has_sensor"), label("has_formula")])
+}
+
 /// Every vertex that is a hierarchy node: only nodes have a level.
 fn is_node() -> Predicate {
     Predicate::Gte(Value::Int(i64::MIN))
@@ -725,12 +731,9 @@ async fn children_match_the_edge_prefix_query() {
     let verb = most(&verbs, |v| children(&parent, &format!("{v}#")).len());
 
     let (all, typed) = (Calls::default(), Calls::default());
-    // out(None) also reaches sensors and formulas; only nodes have a level.
-    let every = Traversal::v([vid(&parent)])
-        .out(None)
-        .has_where(key("level"), is_node());
+    let every = Traversal::v_unchecked([vid(&parent)]).out(tree());
     let every = sorted(run!(traversal::ids, &every, client, &all));
-    let of_type = Traversal::v([vid(&parent)]).out(label(&verb));
+    let of_type = Traversal::v_unchecked([vid(&parent)]).out(label(&verb));
     let of_type = sorted(run!(traversal::ids, &of_type, client, &typed));
 
     assert_eq!(every, vids(children(&parent, "has_")));
@@ -766,8 +769,7 @@ async fn subtrees_match_the_level_partition_queries() {
         ("subtree of an inner node", inner),
     ] {
         let calls = Calls::default();
-        let down = |b: traversal::Body| b.out(None).has_where(key("level"), is_node());
-        let walk = Traversal::v([vid(&node)]).repeat_emit(down, 9);
+        let walk = Traversal::v_unchecked([vid(&node)]).repeat_emit(|b| b.out(tree()), 9);
         let found = sorted(run!(traversal::ids, &walk, client, &calls));
         assert_eq!(found, vids(subtree(&node)), "{what}");
         let current = format!("{} GSI Queries, one per level below", 9 - level(&node));
@@ -816,19 +818,11 @@ async fn sensors_under_a_subtree_match_the_sensor_partition() {
     let node = most(&subtree(&COMPANY), |n| sensors_under(n).len());
     let expected = vids(sensors_under(&node).into_iter().map(pk));
 
-    // No emit-first repeat or union: the node's own sensors take a second traversal.
     let calls = Calls::default();
-    let down = |b: traversal::Body| b.out(None).has_where(key("level"), is_node());
-    let below = Traversal::v([vid(&node)]).repeat_emit(down, 9);
-    let mut found = run!(
-        traversal::ids,
-        &below.out(label("has_sensor")),
-        client,
-        &calls
-    );
-    let own = Traversal::v([vid(&node)]).out(label("has_sensor"));
-    found.extend(run!(traversal::ids, &own, client, &calls));
-    let found = sorted(found);
+    let below = Traversal::v_unchecked([vid(&node)])
+        .repeat_with(|b| b.out(tree()), Repeat::emit_first(9))
+        .out(label("has_sensor"));
+    let found = sorted(run!(traversal::ids, &below, client, &calls));
 
     assert_eq!(found, expected);
     assert!(!found.is_empty());
