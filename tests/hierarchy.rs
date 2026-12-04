@@ -17,8 +17,8 @@ use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::Order;
 use graph_ddb::domain::{
-    Edge, IndexKind, Indexes, Label, Parent, Predicate, Properties, PropertyKey, Tree, TreeName,
-    Trees, Value, Vertex, VertexId,
+    Edge, Float, IndexKind, Indexes, Label, Parent, Predicate, Properties, PropertyKey, Tree,
+    TreeName, Trees, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
@@ -105,11 +105,9 @@ fn target(sk: &str) -> &str {
     sk.split_once('#').map_or("", |(_, rest)| rest)
 }
 
-/// A source id as a vertex id in this run's namespace. The library refuses '#' in ids, so it
-/// becomes %23 (and % becomes %25, which keeps the mapping injective).
+/// A source id as a vertex id in this run's namespace, as it is: the library's keys escape it.
 fn vid(source: &str) -> VertexId {
-    let escaped = source.replace('%', "%25").replace('#', "%23");
-    VertexId::parse(&format!("{}-{escaped}", *NAMESPACE)).unwrap()
+    VertexId::parse(&format!("{}-{source}", *NAMESPACE)).unwrap()
 }
 
 fn key(k: &str) -> PropertyKey {
@@ -179,37 +177,40 @@ struct Graph {
     skipped: BTreeMap<String, usize>,
 }
 
-/// A scalar attribute as a value. The library has no float, so a non-integer number is kept as
-/// its text.
-fn scalar(value: &AttributeValue) -> Option<Value> {
-    match value {
+/// An attribute as a value: a number as an integer when its text is one, else as a float
+/// (DynamoDB numbers carry no type, and store 1.0 as 1), lists and maps throughout; `None` for
+/// a null, which has no value kind, so a null map entry is left out (the snapshot's only nulls).
+fn value(attribute: &AttributeValue) -> Option<Value> {
+    match attribute {
         AttributeValue::S(s) => Some(Value::Str(s.clone())),
-        AttributeValue::N(n) => Some(n.parse().map_or_else(|_| Value::Str(n.clone()), Value::Int)),
+        AttributeValue::N(n) => match n.parse() {
+            Ok(i) => Some(Value::Int(i)),
+            Err(_) => Some(Value::Float(Float::parse(n.parse().ok()?).ok()?)),
+        },
         AttributeValue::Bool(b) => Some(Value::Bool(*b)),
+        AttributeValue::L(items) => items
+            .iter()
+            .map(value)
+            .collect::<Option<_>>()
+            .map(Value::List),
+        AttributeValue::M(entries) => (entries.iter())
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| Some((k.clone(), value(v)?)))
+            .collect::<Option<_>>()
+            .map(Value::Map),
         _ => None,
     }
 }
 
-/// The item's scalar attributes, the `metadata` map flattened as `metadata.<key>`; storage keys
-/// and `type` are layout, not data. Other lists and maps are left out.
+/// Layout attributes of a source row: storage keys and `type`, not data.
+const LAYOUT: [&str; 5] = ["pk", "sk", "gsi1pk", "gsi1sk", "type"];
+
+/// The item's attributes as they are, layout and `leave_out` aside.
 fn properties(item: &Item, leave_out: &[&str]) -> Properties {
-    let layout = ["pk", "sk", "gsi1pk", "gsi1sk", "type"];
-    let mut found = Properties::new();
-    for (k, v) in item {
-        if layout.contains(&k.as_str()) || leave_out.contains(&k.as_str()) {
-            continue;
-        }
-        if let (AttributeValue::M(metadata), "metadata") = (v, k.as_str()) {
-            for (mk, mv) in metadata {
-                if let Some(value) = scalar(mv) {
-                    found.insert(key(&format!("metadata.{mk}")), value);
-                }
-            }
-        } else if let Some(value) = scalar(v) {
-            found.insert(key(k), value);
-        }
-    }
-    found
+    (item.iter())
+        .filter(|(k, _)| !LAYOUT.contains(&k.as_str()) && !leave_out.contains(&k.as_str()))
+        .filter_map(|(k, v)| Some((key(k), value(v)?)))
+        .collect()
 }
 
 fn edge(source: &str, verb: &str, target: &str) -> Edge {
@@ -233,7 +234,7 @@ fn node_vertex(node: &str, item: &Item) -> Vertex {
 
 /// A tree edge row's `name`, if any, as the edge's properties.
 fn named(item: &Item) -> Properties {
-    let name = item.get("name").and_then(scalar);
+    let name = item.get("name").and_then(value);
     name.map(|n| (key("name"), n)).into_iter().collect()
 }
 
@@ -295,7 +296,7 @@ fn mapped(items: &[Item], company: &str) -> Graph {
             if item_sk == node {
                 graph.vertices.push(node_vertex(&node, item));
             } else if verb == "has_sensor" {
-                let slot = item.get("slot").and_then(scalar);
+                let slot = item.get("slot").and_then(value);
                 let props = slot.map(|s| (key("slot"), s)).into_iter().collect();
                 graph.edges.push((edge(&node, verb, &child), props));
                 sensors.push(child);
@@ -304,12 +305,10 @@ fn mapped(items: &[Item], company: &str) -> Graph {
                 nodes.push(child);
             } else if verb == "formula" {
                 let formula = format!("{node}#{item_sk}");
-                let props = ["energy_type", "purpose"]
-                    .map(|k| (key(k), item.get(k).and_then(scalar).unwrap()));
                 graph.vertices.push(Vertex {
                     id: vid(&formula),
                     label: label("formula"),
-                    properties: props.into_iter().collect(),
+                    properties: properties(item, &[]),
                 });
                 graph
                     .edges
@@ -1450,4 +1449,120 @@ async fn effective_permissions_match_the_nearest_grant_rule() {
         *COMPANY
     );
     assert!(pairs > 0);
+}
+
+/// Whether a value read back equals a source attribute: numbers by value (an integral text as
+/// an integer, any other as a float), lists and maps throughout, a null map entry as no entry.
+fn same(attribute: &AttributeValue, value: &Value) -> bool {
+    match (attribute, value) {
+        (AttributeValue::S(s), Value::Str(v)) => s == v,
+        (AttributeValue::Bool(b), Value::Bool(v)) => b == v,
+        (AttributeValue::N(n), Value::Int(i)) => n.parse::<i64>() == Ok(*i),
+        (AttributeValue::N(n), Value::Float(f)) => {
+            n.parse::<i64>().is_err() && n.parse::<f64>() == Ok(f.get())
+        }
+        (AttributeValue::L(l), Value::List(v)) => {
+            l.len() == v.len() && l.iter().zip(v).all(|(a, b)| same(a, b))
+        }
+        (AttributeValue::M(m), Value::Map(v)) => {
+            let m: Vec<_> = m.iter().filter(|(_, a)| !a.is_null()).collect();
+            m.len() == v.len() && m.iter().all(|(k, a)| v.get(*k).is_some_and(|b| same(a, b)))
+        }
+        _ => false,
+    }
+}
+
+/// How many null map entries an attribute holds, nested ones included.
+fn nulls(attribute: &AttributeValue) -> usize {
+    match attribute {
+        AttributeValue::Null(_) => 1,
+        AttributeValue::L(items) => items.iter().map(nulls).sum(),
+        AttributeValue::M(entries) => entries.values().map(nulls).sum(),
+        _ => 0,
+    }
+}
+
+/// How many floats a value holds, nested ones included.
+fn floats(value: &Value) -> usize {
+    match value {
+        Value::Float(_) => 1,
+        Value::List(items) => items.iter().map(floats).sum(),
+        Value::Map(entries) => entries.values().map(floats).sum(),
+        _ => 0,
+    }
+}
+
+/// Given the company imported, when every imported node, sensor, formula and user is read back,
+/// then it carries each attribute of its source row, layout aside, with an equal value (numbers
+/// by value, lists and maps throughout, null map entries left out), and nothing more but a
+/// node's `level`; a node's `label` is its vertex label.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn imported_vertices_carry_their_source_attributes() {
+    imported();
+    let client = &emulator_client().await;
+    let nodes: Vec<String> = ancestors(&COMPANY)
+        .into_iter()
+        .chain(company_nodes())
+        .collect();
+    let mut rows: Vec<(String, &Item, bool)> = (nodes.iter())
+        .map(|n| (n.clone(), get_item(n), true))
+        .collect();
+    rows.extend(
+        sensors_under(&COMPANY)
+            .into_iter()
+            .map(|s| (pk(s), s, false)),
+    );
+    let formula_id = |f: &Item| format!("{}#{}", pk(f), sk(f));
+    rows.extend(formulas().into_iter().map(|f| (formula_id(f), f, false)));
+    let users: BTreeSet<String> = (nodes.iter())
+        .flat_map(|n| REVERSE.map(|(_, r)| with_access(n, r)).concat())
+        .collect();
+    rows.extend(users.iter().map(|u| (u.clone(), get_item(u), false)));
+
+    let calls = Calls::default();
+    let read = Traversal::v_unchecked(rows.iter().map(|(id, ..)| vid(id)));
+    let found = run!(traversal::vertices, &read, client, &calls);
+    let found: HashMap<VertexId, Vertex> = found.into_iter().map(|v| (v.id.clone(), v)).collect();
+    let (mut attributes, mut nested, mut floating, mut left_out) = (0, 0, 0, 0);
+    for (id, row, node) in &rows {
+        let vertex = &found[&vid(id)];
+        let unspaced = |k: &PropertyKey| k.as_str()[NAMESPACE.len() + 1..].to_owned();
+        let mut stored: BTreeMap<String, &Value> = (vertex.properties.iter())
+            .map(|(k, v)| (unspaced(k), v))
+            .collect();
+        let mut source: BTreeMap<&str, &AttributeValue> = (row.iter())
+            .filter(|(k, _)| !LAYOUT.contains(&k.as_str()))
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        if *node {
+            assert_eq!(stored.remove("level"), Some(&Value::Int(level(id))), "{id}");
+            let named = source.remove("label").map(|l| l.as_s().unwrap().as_str());
+            assert_eq!(vertex.label.as_str(), named.unwrap_or("node"), "{id}");
+        }
+        let keys = |m: Vec<&str>| m.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            keys(stored.keys().map(String::as_str).collect()),
+            keys(source.keys().copied().collect()),
+            "{id}"
+        );
+        for (k, attribute) in source {
+            let value = stored[k];
+            assert!(
+                same(attribute, value),
+                "{id} {k}: {attribute:?} read back as {value:?}"
+            );
+            attributes += 1;
+            nested += usize::from(matches!(value, Value::List(_) | Value::Map(_)));
+            floating += floats(value);
+            left_out += nulls(attribute);
+        }
+    }
+    println!(
+        "note: {} vertices of {} carry their {attributes} source attributes, {nested} of them \
+         lists or maps, holding {floating} floats; {left_out} null map entries left out",
+        rows.len(),
+        *COMPANY
+    );
+    assert_eq!(found.len(), rows.len());
 }
