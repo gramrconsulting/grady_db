@@ -17,12 +17,13 @@ use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::Order;
 use graph_ddb::domain::{
-    Edge, IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Trees, Value, Vertex,
-    VertexId,
+    Edge, IndexKind, Indexes, Label, Parent, Predicate, Properties, PropertyKey, Tree, TreeName,
+    Trees, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
 };
+use graph_ddb::keys;
 use graph_ddb::logic::{GraphError, add_edge, add_vertex};
 use graph_ddb::traversal::{self, Element, Labels, OnEdge, OnVertex, Repeat, Traversal, Union};
 
@@ -119,6 +120,41 @@ fn label(l: &str) -> Label {
     Label::parse(l).unwrap()
 }
 
+fn tree_name(name: &str) -> TreeName {
+    TreeName::parse(name).unwrap()
+}
+
+/// The node tree: the hierarchy's `has_<type>` edges, sensors included; formulas hang off a
+/// node but are no part of the hierarchy, so `has_formula` is left out.
+fn nodes() -> TreeName {
+    tree_name("nodes")
+}
+
+/// The sub-meter forest: `sub_meter_of` runs from the sub-meter to its main meter.
+fn meters() -> TreeName {
+    tree_name("meters")
+}
+
+fn trees() -> Trees {
+    let has = Labels::prefix(label("has_")).except([label("has_formula")]);
+    Trees::from([
+        (
+            nodes(),
+            Tree {
+                edges: has,
+                parent: Parent::Source,
+            },
+        ),
+        (
+            meters(),
+            Tree {
+                edges: Labels::from(label("sub_meter_of")),
+                parent: Parent::Target,
+            },
+        ),
+    ])
+}
+
 /// `name` for lookups by equality, `level` for level ranges.
 fn indexes() -> Indexes {
     Indexes::from([
@@ -138,6 +174,8 @@ fn level(node: &str) -> i64 {
 struct Graph {
     vertices: Vec<Vertex>,
     edges: Vec<(Edge, Properties)>,
+    /// Source items imported.
+    sources: usize,
     skipped: BTreeMap<String, usize>,
 }
 
@@ -218,6 +256,7 @@ fn mapped(items: &[Item], company: &str) -> Graph {
     let mut graph = Graph {
         vertices: Vec::new(),
         edges: Vec::new(),
+        sources: 0,
         skipped: BTreeMap::new(),
     };
 
@@ -341,6 +380,7 @@ fn mapped(items: &[Item], company: &str) -> Graph {
         });
     }
 
+    graph.sources = used.len();
     for item in items {
         if !used.contains(&(text(item, "pk").unwrap().into(), sk(item))) {
             let kind = text(item, "type").map_or_else(|| sk(item), str::to_owned);
@@ -378,46 +418,136 @@ fn imported() -> &'static Imported {
     })
 }
 
-/// Writes the company through the library's public API only, 16 writes in flight.
+/// The depth of each tree edge's child in its tree (1 below a root), from the mapped edges;
+/// 0 for an edge of no tree. A child is attached only as a leaf, so the import goes by depth.
+fn depths(edges: &[(Edge, Properties)]) -> Vec<usize> {
+    let tree_of = |e: &Edge| {
+        trees()
+            .into_iter()
+            .find(|(_, t)| t.edges.contains(&e.label))
+    };
+    let mut parent: HashMap<(TreeName, VertexId), VertexId> = HashMap::new();
+    for (e, _) in edges {
+        if let Some((name, tree)) = tree_of(e) {
+            let (up, child) = match tree.parent {
+                Parent::Source => (&e.source, &e.target),
+                Parent::Target => (&e.target, &e.source),
+            };
+            parent.insert((name, child.clone()), up.clone());
+        }
+    }
+    let depth = |name: &TreeName, child: &VertexId| {
+        let up = |c: &VertexId| parent.get(&(name.clone(), c.clone()));
+        std::iter::successors(Some(child), |c| up(c)).count() - 1
+    };
+    let child = |e: &Edge, tree: &Tree| match tree.parent {
+        Parent::Source => e.target.clone(),
+        Parent::Target => e.source.clone(),
+    };
+    (edges.iter())
+        .map(|(e, _)| tree_of(e).map_or(0, |(name, tree)| depth(&name, &child(e, &tree))))
+        .collect()
+}
+
+/// What the import's writes cost: storage calls, transaction operations and items put.
+#[derive(Default)]
+struct Writes {
+    calls: Cell<usize>,
+    reads: Cell<usize>,
+    operations: Cell<usize>,
+    items: Cell<usize>,
+    closure: Cell<usize>,
+}
+
+fn add(count: &Cell<usize>, n: usize) {
+    count.set(count.get() + n);
+}
+
+/// Writes the company through the library's public API only, 16 writes in flight, edges
+/// with the trees declared, wave by wave down the trees.
 async fn import() -> Imported {
     let client = &emulator_client().await;
     ensure_table(client).await;
     let graph = mapped(items(), &COMPANY);
-    let (calls, conflicts, indexes) = (&Cell::new(0), &Cell::new(0), &indexes());
+    let (writes, conflicts, indexes) = (&Writes::default(), &Cell::new(0), &indexes());
     let added: Vec<_> = stream::iter(&graph.vertices)
-        .map(|vertex| {
-            bump(calls);
-            add_vertex(vertex, indexes, |w| put_vertex(client, TABLE, w))
+        .map(|vertex| async move {
+            bump(&writes.calls);
+            let size = Cell::new(0);
+            let write = |w: keys::VertexWrite| {
+                size.set(1 + w.index.len());
+                put_vertex(client, TABLE, w)
+            };
+            add_vertex(vertex, indexes, write).await?;
+            add(&writes.operations, size.get());
+            add(&writes.items, size.get());
+            Ok::<_, GraphError>(())
         })
         .buffer_unordered(16)
         .collect()
         .await;
     added.into_iter().collect::<Result<(), _>>().unwrap();
-    // Edges on one vertex all update its degree item, so concurrent ones get cancelled.
-    let added: Vec<_> = stream::iter(&graph.edges)
-        .map(|(edge, props)| async move {
-            loop {
-                bump(calls);
-                let read = |keys| get_vertices(client, TABLE, keys);
-                let write = |w| put_edge(client, TABLE, w);
-                match add_edge(edge, props, &Trees::new(), read, write).await {
-                    Err(GraphError::Conflict) => bump(conflicts),
-                    result => return result,
+    let depths = depths(&graph.edges);
+    for wave in 0..=depths.iter().copied().max().unwrap_or(0) {
+        let edges = (graph.edges.iter().zip(&depths)).filter(|(_, d)| **d == wave);
+        // Edges on one vertex all update its item, so concurrent ones get cancelled.
+        let added: Vec<_> = stream::iter(edges)
+            .map(|((edge, props), _)| async move {
+                loop {
+                    bump(&writes.calls);
+                    let read = |keys| {
+                        bump(&writes.reads);
+                        get_vertices(client, TABLE, keys)
+                    };
+                    let size = Cell::new((0, 0, 0));
+                    let write = |w: keys::EdgeWrite| {
+                        let closure: usize = w.attach.iter().map(|a| a.closure.len()).sum();
+                        size.set((2 + w.degree.len() + closure, 2 + closure, closure));
+                        put_edge(client, TABLE, w)
+                    };
+                    match add_edge(edge, props, &trees(), read, write).await {
+                        Err(GraphError::Conflict) => bump(conflicts),
+                        Err(e) => return Err(e),
+                        Ok(()) => {
+                            let (operations, items, closure) = size.get();
+                            add(&writes.operations, operations);
+                            add(&writes.items, items);
+                            add(&writes.closure, closure);
+                            return Ok(());
+                        }
+                    }
                 }
-            }
-        })
-        .buffer_unordered(16)
-        .collect()
-        .await;
-    added.into_iter().collect::<Result<(), _>>().unwrap();
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        added.into_iter().collect::<Result<(), _>>().unwrap();
+    }
+    let (operations, items, closure) = (
+        writes.operations.get(),
+        writes.items.get(),
+        writes.closure.get(),
+    );
+    let per = |n: usize| n as f64 / graph.sources as f64;
     println!(
-        "import of {}: {} vertices, {} edges, {} storage calls of which {} were edge writes \
-         cancelled by a conflict and retried; skipped items by kind: {:?}",
+        "import of {}: {} source items as {} vertices and {} edges; {} storage calls ({} of them \
+         tree reads; {} edge writes cancelled by a conflict and retried); {operations} \
+         transaction operations ({:.2} per source item), {items} items written ({:.2} per \
+         source item), {closure} of them closure items; without trees {} operations ({:.2}) \
+         and {} items ({:.2}); skipped items by kind: {:?}",
         *COMPANY,
+        graph.sources,
         graph.vertices.len(),
         graph.edges.len(),
-        calls.get(),
+        writes.calls.get() + writes.reads.get(),
+        writes.reads.get(),
         conflicts.get(),
+        per(operations),
+        per(items),
+        operations - closure,
+        per(operations - closure),
+        items - closure,
+        per(items - closure),
         graph.skipped
     );
     Imported {
