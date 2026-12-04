@@ -138,6 +138,8 @@ enum Step {
     Where(Vec<Step>),
     /// Keeps the traversers from whose element the sub-traversal yields nothing.
     Not(Vec<Step>),
+    /// Each branch applied to the traversers; the result is all branches' results.
+    Union(Vec<Vec<Step>>),
     SimplePath,
     Order(PropertyKey, Order),
 }
@@ -266,6 +268,24 @@ impl Repeat {
     }
 }
 
+/// The branches of a [`Traversal::union`]: each starts on the traversers' element kind `At`
+/// and ends on `To`, the same for all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Union<At, To>(Vec<Vec<Step>>, PhantomData<(At, To)>);
+
+impl<At, To> Union<At, To> {
+    /// Adds a branch; `|b| b` is the identity, the traverser itself.
+    pub fn branch(mut self, branch: impl FnOnce(Body<At>) -> Body<To>) -> Self {
+        self.0.push(branch(Body(Vec::new(), PhantomData)).0);
+        self
+    }
+}
+
+/// The step of a union built by `branches`.
+fn union<At, To>(branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> Step {
+    Step::Union(branches(Union(Vec::new(), PhantomData)).0)
+}
+
 /// A traversal, built step by step and run with [`ids`] or [`vertices`] while its traversers
 /// are on vertices, and with [`edges`] while they are on edges.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -327,6 +347,11 @@ impl<At> Body<At> {
     /// Keeps the traversers from whose element `sub` yields nothing (see [`Traversal::not`]).
     pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
         self.then(Step::Not(sub(Body(Vec::new(), PhantomData)).0))
+    }
+
+    /// The results of every branch together (see [`Traversal::union`]).
+    pub fn union<To>(self, branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> Body<To> {
+        self.to(union(branches))
     }
 
     /// Keeps the traversers whose path visits no element twice: stops a repeat going round
@@ -475,6 +500,14 @@ impl<At> Traversal<At> {
         self.then(Step::Not(sub(Body(Vec::new(), PhantomData)).0))
     }
 
+    /// Gremlin's `union(a, b, ...)`: applies each branch to the traversers and returns all
+    /// branches' results as one bag, so a traverser reached by two branches comes twice. Paths
+    /// go on through the branch taken. The cost is the sum of the branches (each queries its
+    /// own hops), with the run's vertex cache shared. The order after it is unspecified.
+    pub fn union<To>(self, branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> Traversal<To> {
+        self.to(union(branches))
+    }
+
     /// Keeps the traversers whose path visits no element twice, as Gremlin's `simplePath()`.
     /// It makes the run track paths; no storage call.
     pub fn simple_path(self) -> Self {
@@ -502,10 +535,19 @@ impl<At> Traversal<At> {
     /// Whether a step looks at paths, so the run must track them.
     fn needs_paths(&self) -> bool {
         self.stages.iter().any(|stage| match stage {
-            Stage::Step(step) => *step == Step::SimplePath,
-            Stage::Repeat { body, .. } => body.contains(&Step::SimplePath),
+            Stage::Step(step) => looks_at_paths(std::slice::from_ref(step)),
+            Stage::Repeat { body, .. } => looks_at_paths(body),
         })
     }
+}
+
+/// Whether `steps` look at the run's paths; a `where_` or `not` tracks paths of its own.
+fn looks_at_paths(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::SimplePath => true,
+        Step::Union(branches) => branches.iter().any(|branch| looks_at_paths(branch)),
+        _ => false,
+    })
 }
 
 impl Traversal {
@@ -734,16 +776,18 @@ fn elements(path: &Path) -> Vec<Element> {
 
 /// The traversers between two steps, each with its path: all on vertices or all on edges, as
 /// the types ensure.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Frontier {
     Vertices(Vec<(VertexId, Path)>),
     Edges(Vec<(EdgeAt, Path)>),
 }
 
 impl Frontier {
+    // An empty frontier may be of either kind: a union without branches has no kind.
     fn vertices(self) -> Vec<(VertexId, Path)> {
         match self {
             Self::Vertices(ids) => ids,
+            Self::Edges(edges) if edges.is_empty() => Vec::new(),
             Self::Edges(_) => unreachable!("a Traversal<OnVertex> ends on vertices"),
         }
     }
@@ -751,6 +795,7 @@ impl Frontier {
     fn edges(self) -> Vec<(EdgeAt, Path)> {
         match self {
             Self::Edges(edges) => edges,
+            Self::Vertices(ids) if ids.is_empty() => Vec::new(),
             Self::Vertices(_) => unreachable!("a Traversal<OnEdge> ends on edges"),
         }
     }
@@ -923,6 +968,9 @@ where
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
     use Frontier::{Edges, Vertices};
+    if frontier.is_empty() {
+        return Ok(frontier);
+    }
     let keep = |edges: Vec<(EdgeAt, Path)>, test: &dyn Fn(&EdgeWithProperties) -> bool| {
         Edges(edges.into_iter().filter(|((e, _), _)| test(e)).collect())
     };
@@ -975,6 +1023,18 @@ where
             )
         }
         (Step::Limit(n), Edges(edges)) => Edges(limited(edges, *n)),
+        (Step::Union(branches), frontier) => {
+            let mut found = Vec::new();
+            for branch in branches {
+                let mut reached = frontier.clone();
+                for step in branch {
+                    let next = apply(step, reached, query_edges_fn, get_vertices_fn, cache);
+                    reached = Box::pin(next).await?;
+                }
+                found.push(reached);
+            }
+            joined(found)
+        }
         (Step::Where(sub), frontier) => {
             sifted(sub, true, frontier, query_edges_fn, get_vertices_fn, cache).await?
         }
@@ -1022,6 +1082,20 @@ where
         ) => Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?),
         (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
     })
+}
+
+/// The traversers of all `parts`, which are of one kind unless empty.
+fn joined(parts: Vec<Frontier>) -> Frontier {
+    let mut parts = parts.into_iter().filter(|part| !part.is_empty());
+    let mut all = parts.next().unwrap_or(Frontier::Vertices(Vec::new()));
+    for part in parts {
+        match (&mut all, part) {
+            (Frontier::Vertices(all), Frontier::Vertices(more)) => all.extend(more),
+            (Frontier::Edges(all), Frontier::Edges(more)) => all.extend(more),
+            _ => unreachable!("the builder types make all branches end on one kind"),
+        }
+    }
+    all
 }
 
 /// Numbers distinct keys in order of first appearance: each key's number, and where each
@@ -3921,5 +3995,116 @@ mod tests {
             store.ids(start(&["alice"]).repeat_emit(body, 2)).await,
             vec!["bob", "carol"]
         );
+    }
+
+    /// Given alice knows bob and carol and likes dave, when a union takes her knows neighbours
+    /// and all her neighbours, then bob and carol come twice, at one query per branch.
+    #[tokio::test]
+    async fn union_keeps_the_duplicates_of_overlapping_branches() {
+        let store = Store::new();
+        let both =
+            start(&["alice"]).union(|u| u.branch(|b| b.out(knows())).branch(|b| b.out(None)));
+        assert_eq!(
+            store.ids(both).await,
+            vec!["bob", "bob", "carol", "carol", "dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 2));
+    }
+
+    /// Given alice knows bob and carol, when a union has the identity branch and a knows hop,
+    /// then alice herself comes back with her neighbours, and her path stays "alice".
+    #[tokio::test]
+    async fn union_with_an_identity_branch_keeps_the_traverser_itself() {
+        let store = Store::new();
+        let with_self = || start(&["alice"]).union(|u| u.branch(|b| b).branch(|b| b.out(knows())));
+        assert_eq!(store.ids(with_self()).await, vec!["alice", "bob", "carol"]);
+        assert_eq!(
+            store.paths(with_self()).await,
+            vec!["alice", "alice > bob", "alice > carol"]
+        );
+    }
+
+    /// Given alice likes dave, when a union's branches pass through edges, then the paths
+    /// record each branch's own moves, and steps after the union extend them.
+    #[tokio::test]
+    async fn paths_continue_through_a_union_branch() {
+        let store = Store::new();
+        let likes = |b: Body| b.out_e(label("likes")).in_v();
+        let walked = start(&["alice"]).union(|u| u.branch(|b| b).branch(likes));
+        assert_eq!(
+            store.paths(walked.clone()).await,
+            vec!["alice", "alice > alice likes dave > dave"]
+        );
+        assert_eq!(
+            store.paths(walked.out(knows())).await,
+            vec!["alice > bob", "alice > carol"]
+        );
+    }
+
+    /// Given alice's edges knows bob, knows carol and likes dave, when a union on edges takes
+    /// each edge's target and its source, then every target comes once and alice three times.
+    #[tokio::test]
+    async fn union_branches_may_start_on_edges() {
+        let store = Store::new();
+        let ends = start(&["alice"])
+            .out_e(None)
+            .union(|u| u.branch(|e| e.in_v()).branch(|e| e.out_v()));
+        assert_eq!(
+            store.ids(ends).await,
+            vec!["alice", "alice", "alice", "bob", "carol", "dave"]
+        );
+    }
+
+    /// Given alice knows bob and carol, both know dave, and alice likes dave, when a repeat body
+    /// is a union of knows and likes, then round 1 reaches bob, carol and dave and round 2 dave
+    /// twice; each round queries each distinct vertex once per branch: 2 + 6 queries.
+    #[tokio::test]
+    async fn union_runs_in_a_repeat_body() {
+        let store = Store::new();
+        let body = |b: Body| {
+            b.union(|u| {
+                u.branch(|b| b.out(knows()))
+                    .branch(|b| b.out(label("likes")))
+            })
+        };
+        assert_eq!(
+            store.ids(start(&["alice"]).repeat_emit(body, 2)).await,
+            vec!["bob", "carol", "dave", "dave", "dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 8));
+    }
+
+    /// Given eve knows herself, when one branch of a union needs a simple path, then the run
+    /// tracks paths for it: that branch drops eve's way back to herself, the other keeps it.
+    #[tokio::test]
+    async fn simple_path_in_a_union_branch_sees_the_path() {
+        let store = Store::new();
+        let looped = start(&["eve"]).union(|u| {
+            u.branch(|b| b.out(knows()).simple_path())
+                .branch(|b| b.out(knows()))
+        });
+        assert_eq!(store.ids(looped).await, vec!["eve"]);
+    }
+
+    /// Given an order, when a union follows, then the order is no longer specified: the result
+    /// is the bag of both branches (compared sorted). A union without branches yields nothing,
+    /// and so does a union on an empty frontier, which makes no storage call.
+    #[tokio::test]
+    async fn union_makes_the_order_unspecified_and_may_be_empty() {
+        let store = Store::new();
+        let twice = start(&["bob", "alice"])
+            .order(age(), Order::Asc)
+            .union(|u| u.branch(|b| b).branch(|b| b));
+        assert_eq!(store.ids(twice).await, vec!["alice", "alice", "bob", "bob"]);
+
+        let store = Store::new();
+        let none = start(&["alice"]).union::<OnEdge>(|u| u).in_v();
+        assert_eq!(store.ids(none).await, Vec::<String>::new());
+        let nobody = start(&["dave"]).out(None).union(|u| {
+            u.branch(|b| b.out(None))
+                .branch(|b| b.has_label(label("robot")))
+        });
+        assert_eq!(store.ids(nobody).await, Vec::<String>::new());
+        assert_eq!((store.gets.get(), store.queries.get()), (2, 1));
     }
 }
