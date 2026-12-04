@@ -23,7 +23,7 @@ use graph_ddb::logic::{
     GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
     update_edge, update_vertex,
 };
-use graph_ddb::traversal::{self, Element, Traversal, ids, vertices};
+use graph_ddb::traversal::{self, Element, Labels, Repeat, Traversal, ids, vertices};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
@@ -982,6 +982,80 @@ async fn a_repeat_runs_against_dynamodb() {
         run_ids(&client, &table, &every).await,
         vec![v("alice"), v("bob"), v("bob"), v("carol")]
     );
+}
+
+/// Given a site tree in DynamoDB (root has_site a and has_ b, root has and hasx x, a has_robot
+/// c; root at level 0), when hops take a label prefix, a set and an exception, a walk visits
+/// each vertex once with the start, and c walks up until level 0, then the prefix finds exactly
+/// the has_ children, the walk the whole tree once, and the path runs c, a, root; an unchecked
+/// start keeps an unknown id.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn label_prefixes_and_bounded_walks_run_against_dynamodb() {
+    let (client, table) = shared_table("prefix-walk").await;
+    for (id, label, level) in [
+        ("root", "site", 0),
+        ("a", "site", 1),
+        ("b", "site", 1),
+        ("x", "site", 1),
+        ("c", "robot", 2),
+    ] {
+        let site = vertex(id, label, &[("level", Value::Int(level))]);
+        add_v(&client, &table, &site).await.unwrap();
+    }
+    for (source, label, target) in [
+        ("root", "has_site", "a"),
+        ("root", "has_", "b"),
+        ("root", "has", "x"),
+        ("root", "hasx", "x"),
+        ("a", "has_robot", "c"),
+    ] {
+        add(&client, &table, &edge(source, label, target))
+            .await
+            .unwrap();
+    }
+    let l = |name: &str| Label::parse(name).unwrap();
+    let has = || Labels::prefix(l("has_"));
+    let root = || Traversal::v_unchecked([v("root")]);
+
+    let children = root().out(has());
+    assert_eq!(
+        run_ids(&client, &table, &children).await,
+        vec![v("a"), v("b")]
+    );
+    let set = Labels::any_of([l("has_site"), l("has_"), l("has_site")]);
+    assert_eq!(
+        run_ids(&client, &table, &root().out(set)).await,
+        vec![v("a"), v("b")]
+    );
+    let sites = root().out(has().except([l("has_")]));
+    assert_eq!(run_ids(&client, &table, &sites).await, vec![v("a")]);
+
+    let tree = root().repeat_with(|b| b.both(has()), Repeat::emit_first(10).visit_once());
+    assert_eq!(
+        run_ids(&client, &table, &tree).await,
+        vec![v("a"), v("b"), v("c"), v("root")]
+    );
+
+    let edges = |k| query_edges(&client, &table, k);
+    let get = |keys| get_vertices(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k);
+    let range = |r| query_range(&client, &table, r);
+    let top = Repeat::until(|c| c.has(key("level"), Value::Int(0)), 5);
+    let up = Traversal::v_unchecked([v("c")]).repeat_with(|b| b.in_(has()), top);
+    assert_eq!(
+        traversal::paths(&up, edges, get, query, range)
+            .await
+            .unwrap(),
+        vec![vec![
+            Element::Vertex(v("c")),
+            Element::Vertex(v("a")),
+            Element::Vertex(v("root"))
+        ]]
+    );
+
+    let ghost = Traversal::v_unchecked([v("ghost")]);
+    assert_eq!(run_ids(&client, &table, &ghost).await, vec![v("ghost")]);
 }
 
 /// Given alice (42), bob (30) and carol (35) know each other in a ring (alice, bob, carol,
