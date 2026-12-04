@@ -112,7 +112,7 @@ where
             .map(|id| async move {
                 Ok::<_, GraphError>((id.clone(), get_vertex(id, get_vertex_fn).await?))
             })
-            .buffered(CONCURRENCY)
+            .buffer_unordered(CONCURRENCY)
             .try_collect()
             .await?;
     cache.extend(read);
@@ -143,7 +143,7 @@ where
             });
             Ok::<_, GraphError>(((vertex, direction as usize), ids.collect()))
         })
-        .buffered(CONCURRENCY)
+        .buffer_unordered(CONCURRENCY)
         .try_collect()
         .await?;
     Ok(frontier
