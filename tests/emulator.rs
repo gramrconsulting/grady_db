@@ -31,9 +31,13 @@ use graph_ddb::logic::{
 };
 use graph_ddb::traversal::{self, Element, Traversal, ids, vertices};
 
-/// A client and a fresh table for one test. The client can only reach a local emulator,
-/// unless `emulator/test-aws.sh` asked for real DynamoDB.
-async fn fresh_table(test: &str) -> (Client, String) {
+/// The table every test shares: the tests keep apart by namespace, not by table.
+/// test-aws.sh deletes it afterwards.
+const TABLE: &str = "graph-ddb-test";
+
+/// A client and the shared table, with a namespace for this test and run. The client can only
+/// reach a local emulator, unless `emulator/test-aws.sh` asked for real DynamoDB.
+async fn shared_table(test: &str) -> (Client, String) {
     let client = if std::env::var("GRAPH_DDB_REAL_AWS").as_deref() == Ok("1") {
         assert!(
             std::env::var("AWS_ENDPOINT_URL").is_err(),
@@ -52,11 +56,10 @@ async fn fresh_table(test: &str) -> (Client, String) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    // The timestamp keeps this run apart from items earlier runs left in the table.
     NAMESPACE.set(format!("{test}-{nanos}"));
-    // test-aws.sh deletes tables by this prefix.
-    let table = format!("graph-ddb-test-{test}-{nanos}");
-    create_table(&client, &table).await;
-    (client, table)
+    ensure_table(&client).await;
+    (client, TABLE.to_owned())
 }
 
 async fn emulator_client() -> Client {
@@ -104,11 +107,12 @@ async fn write_all(client: &Client, table: &str, writes: Vec<WriteRequest>) {
     }
 }
 
-/// The table the library expects: string `pk` and `sk`, on-demand.
-async fn create_table(client: &Client, table: &str) {
+/// The table the library expects: string `pk` and `sk`, on-demand. Tests start in parallel, so
+/// a table that already exists or is being created counts as created.
+async fn ensure_table(client: &Client) {
     let mut request = client
         .create_table()
-        .table_name(table)
+        .table_name(TABLE)
         .billing_mode(BillingMode::PayPerRequest);
     for (name, key_type) in [("pk", KeyType::Hash), ("sk", KeyType::Range)] {
         request = request
@@ -127,10 +131,15 @@ async fn create_table(client: &Client, table: &str) {
                     .unwrap(),
             );
     }
-    request.send().await.unwrap();
+    if let Err(e) = request.send().await {
+        let in_use = e
+            .as_service_error()
+            .is_some_and(|e| e.is_resource_in_use_exception());
+        assert!(in_use, "creating {TABLE} failed: {e:?}");
+    }
     client
         .wait_until_table_exists()
-        .table_name(table)
+        .table_name(TABLE)
         .wait(Duration::from_secs(60))
         .await
         .unwrap();
@@ -147,7 +156,7 @@ fn ns(name: &str) -> String {
     NAMESPACE.with_borrow(|namespace| {
         assert!(
             !namespace.is_empty(),
-            "no namespace: call fresh_table first"
+            "no namespace: call shared_table first"
         );
         format!("{namespace}-{name}")
     })
@@ -261,9 +270,9 @@ async fn add_indexed(
     add_vertex(vertex, &indexed, |write| put_vertex(client, table, write)).await
 }
 
-/// A fresh table holding the vertices alice, bob and carol.
+/// The shared table, holding this test's vertices alice, bob and carol.
 async fn people(test: &str) -> (Client, String) {
-    let (client, table) = fresh_table(test).await;
+    let (client, table) = shared_table(test).await;
     for id in ["alice", "bob", "carol"] {
         add_v(&client, &table, &vertex(id, "person", &[]))
             .await
@@ -283,7 +292,7 @@ async fn read_v(client: &Client, table: &str, id: &str) -> Option<Vertex> {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_vertex_is_stored_once_and_read_back() {
-    let (client, table) = fresh_table("vertex").await;
+    let (client, table) = shared_table("vertex").await;
     let alice = vertex(
         "alice",
         "person",
@@ -456,7 +465,7 @@ async fn an_existing_edge_is_refused() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_refused_pair_writes_neither_item() {
-    let (client, table) = fresh_table("atomic").await;
+    let (client, table) = shared_table("atomic").await;
     let e = edge("alice", "knows", "bob");
     let in_key = edge_key(Direction::In, &e);
     let other = Key {
@@ -613,7 +622,7 @@ async fn update(
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn an_update_moves_index_entries() {
-    let (client, table) = fresh_table("update").await;
+    let (client, table) = shared_table("update").await;
     add_v(&client, &table, &vertex("bob", "person", &[]))
         .await
         .unwrap();
@@ -728,7 +737,7 @@ async fn a_stale_update_is_refused_by_the_adapter() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_vertex_is_deleted_once_its_edges_are_removed() {
-    let (client, table) = fresh_table("delete-vertex").await;
+    let (client, table) = shared_table("delete-vertex").await;
     let indexes: Indexes = [
         (key("age"), IndexKind::Both),
         (key("name"), IndexKind::Both),
@@ -802,7 +811,7 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn edges_beyond_one_query_page_are_all_read() {
-    let (client, table) = fresh_table("paging").await;
+    let (client, table) = shared_table("paging").await;
     // About 1 KB per item, so 1,500 items need more than one page; the namespace needs room
     // in the 1,024-byte sort key.
     let targets: Vec<String> = (0..1500)
@@ -960,7 +969,7 @@ async fn an_edge_traversal_runs_against_dynamodb() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_traversal_starts_from_the_value_index() {
-    let (client, table) = fresh_table("value-index").await;
+    let (client, table) = shared_table("value-index").await;
     let indexed: Indexes = ["age", "name"]
         .iter()
         .map(|k| (key(k), IndexKind::Equality))
@@ -1053,7 +1062,7 @@ async fn a_repeat_runs_against_dynamodb() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn paths_simple_path_and_order_run_against_dynamodb() {
-    let (client, table) = fresh_table("path-order").await;
+    let (client, table) = shared_table("path-order").await;
     for (id, age) in [("alice", 42), ("bob", 30), ("carol", 35)] {
         add_v(
             &client,
@@ -1147,7 +1156,7 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_traversal_starts_from_the_range_index() {
-    let (client, table) = fresh_table("range-index").await;
+    let (client, table) = shared_table("range-index").await;
     let indexes: Indexes = [
         (key("age"), IndexKind::Range),
         (key("name"), IndexKind::Both),
@@ -1208,7 +1217,7 @@ async fn a_traversal_starts_from_the_range_index() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_range_beyond_one_query_page_is_all_read() {
-    let (client, table) = fresh_table("range-paging").await;
+    let (client, table) = shared_table("range-paging").await;
     let bulk = key("bulk");
     // About 1 KB per item, so 1,500 items need more than one page.
     let ids: Vec<String> = (0..1500).map(|i| format!("p{i:04}")).collect();
@@ -1253,7 +1262,7 @@ async fn a_range_beyond_one_query_page_is_all_read() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_batch_read_over_16_mb_returns_every_vertex() {
-    let (client, table) = fresh_table("batch-16mb").await;
+    let (client, table) = shared_table("batch-16mb").await;
     let blob = Value::Str("x".repeat(390_000));
     let ids: Vec<String> = (0..50).map(|i| format!("big{i:02}")).collect();
     for id in &ids {
@@ -1279,7 +1288,7 @@ async fn a_batch_read_over_16_mb_returns_every_vertex() {
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn vertices_beyond_one_batch_are_all_read() {
-    let (client, table) = fresh_table("batches").await;
+    let (client, table) = shared_table("batches").await;
     let people: Vec<Vertex> = (0..250)
         .map(|i| vertex(&format!("p{i:03}"), "person", &[("n", Value::Int(i))]))
         .collect();
