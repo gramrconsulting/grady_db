@@ -4628,4 +4628,118 @@ mod tests {
             BTreeMap::new()
         );
     }
+
+    impl Store {
+        /// The fixture plus a made-up hierarchy for effective permissions: root contains a,
+        /// a contains b, b contains c (label node); users ann, ben, cat and dan, each with
+        /// their id as name. ann administrates root and reads b; ben writes a and is blocked
+        /// on root; cat administrates root and is blocked on b; dan has no access edge.
+        fn with_grants() -> Self {
+            let mut store = Store::new();
+            let vertex = |label: &str, name: Option<&str>| {
+                let name = name.map(|n| (name_key().as_str().to_owned(), Value::Str(n.into())));
+                Item::Vertex(Record {
+                    label: label.into(),
+                    properties: name.into_iter().collect(),
+                    degree: 0,
+                    revision: 0,
+                })
+            };
+            for node in ["root", "a", "b", "c"] {
+                store
+                    .items
+                    .insert(vertex_key(&v(node)), vertex("node", None));
+            }
+            for user in ["ann", "ben", "cat", "dan"] {
+                store
+                    .items
+                    .insert(vertex_key(&v(user)), vertex("user", Some(user)));
+            }
+            let edges = [
+                ("root", "contains", "a"),
+                ("a", "contains", "b"),
+                ("b", "contains", "c"),
+                ("ann", "administrates", "root"),
+                ("ann", "reads", "b"),
+                ("ben", "writes", "a"),
+                ("ben", "blocked", "root"),
+                ("cat", "administrates", "root"),
+                ("cat", "blocked", "b"),
+            ];
+            for (source, name, target) in edges {
+                let edge = Edge {
+                    source: v(source),
+                    label: label(name),
+                    target: v(target),
+                };
+                for direction in [Direction::Out, Direction::In] {
+                    let item = Item::Edge(BTreeMap::new());
+                    store.items.insert(edge_key(direction, &edge), item);
+                }
+            }
+            store
+        }
+    }
+
+    /// The deepest node of [`Store::with_grants`] is 3 levels below the root.
+    const DEPTH: usize = 3;
+
+    /// The effective access of `user` on `node`: no block from the user on the node or above
+    /// it (one not over a union of every walk up of 0..=DEPTH hops, as a sub-traversal holds
+    /// no repeat), then the user's grants on the node and above it, each with its path. The
+    /// nearest grant, the shortest path, is picked here: the language has no step for it.
+    async fn effective(store: &Store, user: &str, node: &str) -> Option<String> {
+        let up = |b: Body| b.in_(label("contains"));
+        let theirs = |e: Body<OnEdge>| e.out_v().has(name_key(), Value::Str(user.into()));
+        let chain = |u: Union<OnVertex, OnVertex>| {
+            (0..=DEPTH).fold(u, |u, hops| {
+                u.branch(move |b| (0..hops).fold(b, |b, _| up(b)))
+            })
+        };
+        let grants = Labels::any_of(["administrates", "writes", "reads"].map(label));
+        let access = start(&[node])
+            .not(|b| b.union(chain).in_e(label("blocked")).where_(theirs))
+            .repeat_with(up, Repeat::emit_first(DEPTH))
+            .in_e(grants)
+            .where_(theirs);
+        let found = paths(
+            &access,
+            |k| store.query_edges(k),
+            |keys| store.get(keys),
+            |k| store.query(k),
+            |r| store.range(r),
+        )
+        .await
+        .unwrap();
+        let nearest = found.into_iter().min_by_key(Vec::len)?;
+        match nearest.last() {
+            Some(Element::Edge(edge)) => Some(edge.label.as_str().to_owned()),
+            other => panic!("a grant path ends on its edge, not {other:?}"),
+        }
+    }
+
+    /// Given ann administrates root and reads b, ben writes a and is blocked on root, cat
+    /// administrates root and is blocked on b, and dan has nothing, when the effective access
+    /// on a node is asked for, then a block on the node or any node above it wins, and
+    /// otherwise the nearest grant on the way up decides.
+    #[tokio::test]
+    async fn the_nearest_grant_applies_unless_a_block_lies_on_the_path() {
+        let store = Store::with_grants();
+        let cases = [
+            ("ann", "c", Some("reads")),
+            ("ann", "b", Some("reads")),
+            ("ann", "a", Some("administrates")),
+            ("ann", "root", Some("administrates")),
+            ("ben", "c", None),
+            ("ben", "a", None),
+            ("cat", "c", None),
+            ("cat", "b", None),
+            ("cat", "a", Some("administrates")),
+            ("dan", "c", None),
+        ];
+        for (user, node, expected) in cases {
+            let found = effective(&store, user, node).await;
+            assert_eq!(found.as_deref(), expected, "{user} on {node}");
+        }
+    }
 }
