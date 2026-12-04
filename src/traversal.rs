@@ -134,6 +134,10 @@ enum Step {
     HasWhere(PropertyKey, Predicate),
     HasKey(PropertyKey),
     HasNot(PropertyKey),
+    /// Keeps the traversers from whose element the sub-traversal yields something.
+    Where(Vec<Step>),
+    /// Keeps the traversers from whose element the sub-traversal yields nothing.
+    Not(Vec<Step>),
     SimplePath,
     Order(PropertyKey, Order),
 }
@@ -315,6 +319,16 @@ impl<At> Body<At> {
         self.then(Step::HasNot(key))
     }
 
+    /// Keeps the traversers from whose element `sub` yields something (see [`Traversal::where_`]).
+    pub fn where_<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
+        self.then(Step::Where(sub(Body(Vec::new(), PhantomData)).0))
+    }
+
+    /// Keeps the traversers from whose element `sub` yields nothing (see [`Traversal::not`]).
+    pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
+        self.then(Step::Not(sub(Body(Vec::new(), PhantomData)).0))
+    }
+
     /// Keeps the traversers whose path visits no element twice: stops a repeat going round
     /// a cycle.
     pub fn simple_path(self) -> Self {
@@ -441,6 +455,24 @@ impl<At> Traversal<At> {
     /// nothing.
     pub fn has_not(self, key: PropertyKey) -> Self {
         self.then(Step::HasNot(key))
+    }
+
+    /// Keeps the traversers from whose element the sub-traversal `sub` yields at least one
+    /// traverser, as Gremlin's `where(traversal)`. `sub` runs once per distinct element, not
+    /// per traverser, all elements together hop by hop (one query per distinct vertex and
+    /// direction, the run's vertex cache); an element whose sub-traversers are all gone costs
+    /// nothing more. Inside `sub`, `dedup` and `limit` act per element and `simple_path`
+    /// sees the path from the element. A filter: it keeps the order of [`order`](Self::order)
+    /// and adds nothing to the path.
+    pub fn where_<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
+        self.then(Step::Where(sub(Body(Vec::new(), PhantomData)).0))
+    }
+
+    /// Keeps the traversers from whose element the sub-traversal `sub` yields nothing, as
+    /// Gremlin's `not(traversal)`; costs as [`where_`](Self::where_). `not(|b| b.has_label(l))`
+    /// is the negative label filter.
+    pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
+        self.then(Step::Not(sub(Body(Vec::new(), PhantomData)).0))
     }
 
     /// Keeps the traversers whose path visits no element twice, as Gremlin's `simplePath()`.
@@ -630,28 +662,54 @@ type Path = Option<Arc<Visit>>;
 struct Visit {
     element: Element,
     before: Path,
+    /// Which element of a `where_`/`not` the traverser comes from; 0 in the main run.
+    origin: usize,
 }
 
 /// The path of a traverser starting at `id`, if paths are tracked.
 fn begin(id: &VertexId, track: bool) -> Path {
-    track.then(|| {
-        let element = Element::Vertex(id.clone());
-        Arc::new(Visit {
-            element,
-            before: None,
-        })
-    })
+    track
+        .then(|| rooted(Element::Vertex(id.clone()), 0))
+        .flatten()
+}
+
+/// The path of a sub-traverser starting at `element`, tagged with its `origin`.
+fn rooted(element: Element, origin: usize) -> Path {
+    Some(Arc::new(Visit {
+        element,
+        before: None,
+        origin,
+    }))
 }
 
 /// `path` extended by `element`, which is built only if paths are tracked.
 fn visit(path: &Path, element: impl FnOnce() -> Element) -> Path {
     let before = path.clone();
-    path.as_ref().map(|_| {
+    path.as_ref().map(|at| {
         Arc::new(Visit {
             element: element(),
             before,
+            origin: at.origin,
         })
     })
+}
+
+fn origin(path: &Path) -> usize {
+    path.as_ref().map_or(0, |at| at.origin)
+}
+
+/// The first `n` traversers of each origin, in order.
+fn limited<T>(traversers: Vec<(T, Path)>, n: usize) -> Vec<(T, Path)> {
+    let mut taken: HashMap<usize, usize> = HashMap::new();
+    let mut fits = |path: &Path| {
+        let count = taken.entry(origin(path)).or_default();
+        *count += 1;
+        *count <= n
+    };
+    traversers
+        .into_iter()
+        .filter(|(_, path)| fits(path))
+        .collect()
 }
 
 /// Whether `path` visits no element twice.
@@ -694,6 +752,21 @@ impl Frontier {
         match self {
             Self::Edges(edges) => edges,
             Self::Vertices(_) => unreachable!("a Traversal<OnEdge> ends on edges"),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Vertices(ids) => ids.is_empty(),
+            Self::Edges(edges) => edges.is_empty(),
+        }
+    }
+
+    /// The origins of the traversers' paths (see [`Visit`]).
+    fn origins(&self) -> HashSet<usize> {
+        match self {
+            Self::Vertices(ids) => ids.iter().map(|(_, path)| origin(path)).collect(),
+            Self::Edges(edges) => edges.iter().map(|(_, path)| origin(path)).collect(),
         }
     }
 
@@ -887,26 +960,26 @@ where
             let mut seen = HashSet::new();
             Vertices(
                 ids.into_iter()
-                    .filter(|(id, _)| seen.insert(id.clone()))
+                    .filter(|(id, path)| seen.insert((origin(path), id.clone())))
                     .collect(),
             )
         }
-        (Step::Limit(n), Vertices(mut ids)) => {
-            ids.truncate(*n);
-            Vertices(ids)
-        }
+        (Step::Limit(n), Vertices(ids)) => Vertices(limited(ids, *n)),
         (Step::Dedup, Edges(edges)) => {
             let mut seen = HashSet::new();
             Edges(
                 edges
                     .into_iter()
-                    .filter(|((e, _), _)| seen.insert(e.edge.clone()))
+                    .filter(|((e, _), path)| seen.insert((origin(path), e.edge.clone())))
                     .collect(),
             )
         }
-        (Step::Limit(n), Edges(mut edges)) => {
-            edges.truncate(*n);
-            Edges(edges)
+        (Step::Limit(n), Edges(edges)) => Edges(limited(edges, *n)),
+        (Step::Where(sub), frontier) => {
+            sifted(sub, true, frontier, query_edges_fn, get_vertices_fn, cache).await?
+        }
+        (Step::Not(sub), frontier) => {
+            sifted(sub, false, frontier, query_edges_fn, get_vertices_fn, cache).await?
         }
         (Step::Order(key, order), Vertices(ids)) => {
             load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
@@ -948,6 +1021,86 @@ where
             Vertices(ids),
         ) => Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?),
         (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
+    })
+}
+
+/// Numbers distinct keys in order of first appearance: each key's number, and where each
+/// number first appears.
+fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usize>, Vec<usize>) {
+    let (mut index, mut firsts) = (HashMap::new(), Vec::new());
+    let numbers = (keys.enumerate())
+        .map(|(at, key)| {
+            *index.entry(key).or_insert_with(|| {
+                firsts.push(at);
+                firsts.len() - 1
+            })
+        })
+        .collect();
+    (numbers, firsts)
+}
+
+/// The traversers for which `sub`, started from their element, yields something (`wanted`)
+/// or nothing (not `wanted`). One sub-traverser per distinct element (an edge with the
+/// direction it was reached in), its index as the origin of its path; all of them go through
+/// `sub` step by step, so an element whose sub-traversers are gone is decided and costs no
+/// further call.
+async fn sifted<E, EF, G, GF>(
+    sub: &[Step],
+    wanted: bool,
+    frontier: Frontier,
+    query_edges_fn: &E,
+    get_vertices_fn: &G,
+    cache: &mut Cache,
+) -> Result<Frontier, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
+    let (origins, firsts) = match &frontier {
+        Frontier::Vertices(ids) => numbered(ids.iter().map(|(id, _)| id)),
+        Frontier::Edges(edges) => {
+            numbered(edges.iter().map(|((e, from), _)| (&e.edge, *from as usize)))
+        }
+    };
+    let heads = match &frontier {
+        Frontier::Vertices(ids) => Frontier::Vertices(
+            (firsts.iter().enumerate())
+                .map(|(i, &at)| {
+                    (
+                        ids[at].0.clone(),
+                        rooted(Element::Vertex(ids[at].0.clone()), i),
+                    )
+                })
+                .collect(),
+        ),
+        Frontier::Edges(edges) => Frontier::Edges(
+            (firsts.iter().enumerate())
+                .map(|(i, &at)| {
+                    let edge = edges[at].0.clone();
+                    let path = rooted(Element::Edge(edge.0.edge.clone()), i);
+                    (edge, path)
+                })
+                .collect(),
+        ),
+    };
+    let mut reached = heads;
+    for step in sub {
+        if reached.is_empty() {
+            break;
+        }
+        reached = Box::pin(apply(step, reached, query_edges_fn, get_vertices_fn, cache)).await?;
+    }
+    let reached: HashSet<usize> = reached.origins();
+    let mut keep = origins.into_iter().map(|o| reached.contains(&o) == wanted);
+    Ok(match frontier {
+        Frontier::Vertices(ids) => {
+            Frontier::Vertices(ids.into_iter().filter(|_| keep.next().unwrap()).collect())
+        }
+        Frontier::Edges(edges) => {
+            Frontier::Edges(edges.into_iter().filter(|_| keep.next().unwrap()).collect())
+        }
     })
 }
 
@@ -3613,5 +3766,160 @@ mod tests {
         )
         .await;
         assert_eq!(found, Err(GraphError::Storage("throttled".into())));
+    }
+
+    /// Given alice knows bob and carol, who both know dave (a robot), bob and carol know only
+    /// dave, and eve knows only herself, when the four are kept where two knows hops reach a
+    /// robot, then only alice is kept, and not keeps the others. Each sub-hop queries each
+    /// distinct vertex once and dave is read once, in the run's cache: 4 + 4 queries and 5 reads.
+    #[tokio::test]
+    async fn where_and_not_run_a_multi_hop_sub_traversal() {
+        let four = || start(&["alice", "bob", "carol", "eve"]);
+        let robot_friend = |b: Body| b.out(knows()).out(knows()).has_label(label("robot"));
+        let store = Store::new();
+        assert_eq!(store.ids(four().where_(robot_friend)).await, vec!["alice"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (5, 8));
+        let store = Store::new();
+        assert_eq!(
+            store.ids(four().not(robot_friend)).await,
+            vec!["bob", "carol", "eve"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (5, 8));
+    }
+
+    /// Given alice started twice, so dave is reached by four traversers, when they are kept
+    /// where dave has an incoming likes edge, then all four stay and dave's sub-traversal runs
+    /// once: one query beyond the three of the hops; not drops all four at the same cost.
+    #[tokio::test]
+    async fn where_evaluates_each_distinct_element_once() {
+        let daves = || start(&["alice", "alice"]).out(knows()).out(knows());
+        let liked = |b: Body| b.in_(label("likes"));
+        let store = Store::new();
+        assert_eq!(
+            store.ids(daves().where_(liked)).await,
+            vec!["dave", "dave", "dave", "dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 4));
+        let store = Store::new();
+        assert_eq!(store.ids(daves().not(liked)).await, Vec::<String>::new());
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 4));
+    }
+
+    /// Given dave has no outgoing edges, when where and not follow his empty out hop, then
+    /// both yield nothing and make no storage call beyond the start and the hop.
+    #[tokio::test]
+    async fn where_and_not_on_an_empty_frontier_make_no_storage_calls() {
+        let store = Store::new();
+        let nobody = || start(&["dave"]).out(None);
+        assert_eq!(
+            store.ids(nobody().where_(|b| b.out(None))).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store
+                .ids(nobody().not(|b| b.has_label(label("robot"))))
+                .await,
+            Vec::<String>::new()
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (2, 2));
+    }
+
+    /// Given bob and carol each know only dave, when dedup or limit(1) ends the sub-traversal,
+    /// then they act per element: both are kept, though a dedup over both would keep one dave.
+    #[tokio::test]
+    async fn dedup_and_limit_in_a_sub_traversal_act_per_element() {
+        let store = Store::new();
+        let two = || start(&["bob", "carol"]);
+        assert_eq!(
+            store.ids(two().where_(|b| b.out(knows()).dedup())).await,
+            vec!["bob", "carol"]
+        );
+        assert_eq!(
+            store
+                .ids(start(&["alice", "bob", "carol"]).where_(|b| b.out(knows()).limit(1)))
+                .await,
+            vec!["alice", "bob", "carol"]
+        );
+        assert_eq!(
+            store.ids(two().where_(|b| b.out(knows()).limit(0))).await,
+            Vec::<String>::new()
+        );
+    }
+
+    /// Given the cycle fay, gus, hal, when the sub-traversal needs a simple path, then three
+    /// hops back to fay fail it and two pass: simple_path sees the path from the element on.
+    #[tokio::test]
+    async fn simple_path_in_a_sub_traversal_starts_at_the_element() {
+        let store = Store::new();
+        let three = |b: Body| b.out(knows()).out(knows()).out(knows()).simple_path();
+        assert_eq!(
+            store.ids(start(&["fay"]).where_(three)).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(store.ids(start(&["fay"]).not(three)).await, vec!["fay"]);
+        let two = |b: Body| b.out(knows()).out(knows()).simple_path();
+        assert_eq!(store.ids(start(&["fay"]).where_(two)).await, vec!["fay"]);
+    }
+
+    /// Given alice knows bob and carol and both know dave, when where follows an order, then the
+    /// kept traversers stay in that order and their paths gain nothing.
+    #[tokio::test]
+    async fn where_and_not_keep_the_order_and_the_paths() {
+        let store = Store::new();
+        let sorted = || start(&["bob", "alice", "carol"]).order(age(), Order::Desc);
+        assert_eq!(
+            store.ordered_ids(sorted().where_(|b| b.out(knows()))).await,
+            vec!["alice", "carol", "bob"]
+        );
+        assert_eq!(
+            store
+                .ordered_ids(sorted().not(|b| b.out(label("likes"))))
+                .await,
+            vec!["carol", "bob"]
+        );
+        let kept = start(&["alice"]).out(knows()).where_(|b| b.out(knows()));
+        assert_eq!(
+            store.paths(kept).await,
+            vec!["alice > bob", "alice > carol"]
+        );
+    }
+
+    /// Given alice knows bob, alice knows carol and bob knows dave, when alice's and bob's knows
+    /// edges in both directions are kept where their other end is 30, then only alice knows bob
+    /// as reached from alice stays: the same edge reached from bob leads to alice (42).
+    #[tokio::test]
+    async fn where_on_edges_tells_the_directions_of_an_edge_apart() {
+        let store = Store::new();
+        let thirty = |e: Body<OnEdge>| e.other_v().has(age(), Value::Int(30));
+        let edges = start(&["alice", "bob"]).both_e(knows()).where_(thirty);
+        assert_eq!(store.edge_names(edges).await, vec!["alice knows bob"]);
+        let likes = start(&["alice"])
+            .out_e(None)
+            .where_(|e| e.in_v().has_label(label("robot")));
+        assert_eq!(store.edge_names(likes).await, vec!["alice likes dave"]);
+    }
+
+    /// Given alice's neighbours bob, carol (people) and dave (a robot), when not holds a label
+    /// filter, then it is the negative label filter, at a filter's cost.
+    #[tokio::test]
+    async fn not_with_a_label_filter_drops_that_label() {
+        let store = Store::new();
+        let others = start(&["alice"])
+            .out(None)
+            .not(|b| b.has_label(label("person")));
+        assert_eq!(store.ids(others).await, vec!["dave"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (4, 1));
+    }
+
+    /// Given alice knows bob and carol, who know dave, who knows nobody, when a repeat body keeps
+    /// only people who know someone, then round 1 keeps bob and carol and round 2 drops dave.
+    #[tokio::test]
+    async fn where_runs_in_a_repeat_body() {
+        let store = Store::new();
+        let body = |b: Body| b.out(knows()).where_(|b| b.out(knows()));
+        assert_eq!(
+            store.ids(start(&["alice"]).repeat_emit(body, 2)).await,
+            vec!["bob", "carol"]
+        );
     }
 }
