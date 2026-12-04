@@ -58,7 +58,7 @@ Record decisions here as they are made. Counts (other than a vertex's degree) ar
 - **Revision restart:** a vertex deleted and re-added starts again at revision 0, so a write read before the delete can still pass against the new vertex (a `shortcut:` in `add_vertex`).
 - Provisional (Claude's choice): `degree` and `revision` as fields of `keys::Record` (degree is read but never turned into a property); `changes` as `BTreeMap<PropertyKey, Option<Value>>`; a no-op update still writes and bumps the revision; the conservative 100-operation bound above; old values are not checked for NUL (only new ones); the names `EdgeDelete`, `VertexUpdate`, `VertexDelete`, `EdgeMissing`, `VertexHasEdges`, `Conflict`, `TransactionTooLarge`, `StoreError::{Conflict, HasEdges}`; the adapter tells refusals apart with `ReturnValuesOnConditionCheckFailure::ALL_OLD` on the one conditioned vertex operation; `degree` is maintained with `ADD`.
 - **Stored items written before these fields existed** lack `degree`/`revision` (vertices) or `props` (edges, for `query_edges` and `update_edge`) and now read as malformed: there is no migration.
-- **Table management:** creating the table is not part of the library API; tests create their own.
+- **Table management:** creating the table is not part of the library API; the adapter tests create their shared table themselves.
 - **Open:** `VertexId`, `Label` and indexed string values have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key (`V#<id>`, `P#<key>#S#<value>`) at 2,048. Over-long keys fail in DynamoDB as a `Storage` error.
 - **Traversal language:** an embedded Rust builder (`Traversal::v(ids).out(label).has(key, value)`) producing a list of steps; no text syntax yet.
   - A traversal starts from vertex ids (`Traversal::v`), from the value index (`Traversal::v_has`) or from the range index (`Traversal::v_has_where(indexes, key, predicate)`). `V()` without either needs a scan; never scan.
@@ -107,7 +107,7 @@ cargo fmt
 emulator/start.sh               # AWS Emulator in Docker on 127.0.0.1:9297 (foreground, state in memory)
 emulator/test.sh                # all tests incl. the emulator ones; extra args go to cargo test
 emulator/test.sh --test emulator an_existing_edge   # one emulator test
-emulator/test-aws.sh <profile> <region>   # the adapter tests against real DynamoDB; creates and deletes graph-ddb-test-* tables
+emulator/test-aws.sh <profile> <region>   # the adapter tests against real DynamoDB; creates and deletes the table graph-ddb-test
 ```
 
 The check for a step to count as "ready": `cargo test` and `cargo clippy --all-targets -- -D warnings` both pass, plus `emulator/test.sh` when `dynamodb` or `keys` changed.
@@ -119,8 +119,11 @@ The check for a step to count as "ready": `cargo test` and `cargo clippy --all-t
 - `tests/emulator.rs` holds the adapter tests. They are `#[ignore]`d under plain `cargo test` and refuse any endpoint other than `https://127.0.0.1:`.
 - The emulator is AWS Emulator (github.com/aws/aws-emulator), built from `emulator/Dockerfile`; AWS publishes no image. `start.sh` turns its telemetry off.
 - The Rust SDK ignores `AWS_CA_BUNDLE`, so the test client builds its trust store from the emulator's `ca.pem`.
-- A table is `CREATING` right after `CreateTable`; wait for it (`create_table` does).
-- Each test creates its own table, since all tests share one emulator.
+- A table is `CREATING` right after `CreateTable`; wait for it (`ensure_table` does).
+- All adapter tests share one table, `graph-ddb-test`, kept between runs (the emulator keeps it until the container restarts). Each test starts with `shared_table(name)`, which creates the table if missing (`ResourceInUseException` counts as success, since tests start in parallel), waits until it is active and sets the test's namespace. No test deletes it; `test-aws.sh` does afterwards.
+- Isolation: the namespace (`<test name>-<nanoseconds>`, a thread-local, as each test runs on its own thread) prefixes every vertex id (`v`) and property key (`key`), so vertex, edge, value-index and range-index partitions differ between tests and runs. Raw keys written or queried with the SDK, and expected values, must go through `v`/`key` too; a missed spot shows only as rare cross-test interference. Labels need no namespace: they appear only in edge sort keys under a namespaced `V#<id>` partition and in the vertex's `label` attribute. Breaking the namespace makes most tests fail, so the isolation is not incidental.
+- The namespace makes ids longer: `edges_beyond_one_query_page_are_all_read` pads targets to 950 characters (was 990) to stay under the 1,024-byte sort key; `a_range_beyond_one_query_page_is_all_read` is at 1,023 bytes, so a longer test name there needs shorter padding.
+- Provisional (Claude's choice): the table name constant `TABLE`, the helper names `shared_table`, `ensure_table`, `ns`, `key`, the thread-local rather than a context value, namespacing every property key (also non-indexed and edge ones), and the `-` separator.
 - The emulator implements BatchGetItem's 16 MB response limit: 50 vertices of 390 KB come back 43 in the first response and 7 in `UnprocessedKeys`, so `a_batch_read_over_16_mb_returns_every_vertex` exercises the retry for real.
 
 ## Tests are the spec
