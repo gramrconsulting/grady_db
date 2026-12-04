@@ -17,7 +17,8 @@ use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::Order;
 use graph_ddb::domain::{
-    Edge, IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex, VertexId,
+    Edge, IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Trees, Value, Vertex,
+    VertexId,
 };
 use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
@@ -397,7 +398,9 @@ async fn import() -> Imported {
         .map(|(edge, props)| async move {
             loop {
                 bump(calls);
-                match add_edge(edge, props, |w| put_edge(client, TABLE, w)).await {
+                let read = |keys| get_vertices(client, TABLE, keys);
+                let write = |w| put_edge(client, TABLE, w);
+                match add_edge(edge, props, &Trees::new(), read, write).await {
                     Err(GraphError::Conflict) => bump(conflicts),
                     result => return result,
                 }

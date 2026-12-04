@@ -30,6 +30,18 @@ pub struct Record {
     /// Moves on with every property write, so a write based on a read can check nothing
     /// changed since; edge writes leave it alone.
     pub revision: u64,
+    /// Its place in each tree it was ever attached in or under, by tree name: storage
+    /// bookkeeping, not a property.
+    pub trees: BTreeMap<String, Place>,
+}
+
+/// Where a vertex stands in one tree, as stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Place {
+    /// Its ancestors, root-most first; empty when it has no parent.
+    pub ancestors: Vec<String>,
+    /// How many children it has.
+    pub children: u64,
 }
 
 /// An edge item as stored: its key and the edge's properties, not yet validated.
@@ -39,13 +51,27 @@ pub struct EdgeItem {
     pub properties: BTreeMap<String, Value>,
 }
 
-/// One atomic write: both `put` keys are new and each carries `properties`, and each `degree`
-/// vertex exists and its degree grows by the count.
+/// One atomic write: both `put` keys are new and each carries `properties`, each `degree`
+/// vertex exists and its degree grows by the count, and each `attach` holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeWrite {
     pub put: [Key; 2],
     pub properties: BTreeMap<String, Value>,
     pub degree: Vec<(Key, u64)>,
+    pub attach: Vec<Attach>,
+}
+
+/// Part of an edge write: `child` goes under `parent` in `tree`. The child still has no
+/// parent and no children there, and the parent's ancestors are still `ancestors` less its
+/// last, the parent itself; then the child's ancestors become `ancestors`, the parent counts
+/// one child more, and the `closure` items are written. Both vertices are `degree` keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attach {
+    pub tree: String,
+    pub parent: Key,
+    pub child: Key,
+    pub ancestors: Vec<String>,
+    pub closure: Vec<Key>,
 }
 
 /// One atomic write: both `keys` exist, and on each the properties in `changes` are set

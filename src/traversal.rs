@@ -1728,6 +1728,7 @@ mod tests {
                         .collect(),
                     degree: 0,
                     revision: 0,
+                    trees: BTreeMap::new(),
                 };
                 items.insert(vertex_key(&v(id)), Item::Vertex(record));
             }
@@ -3791,6 +3792,7 @@ mod tests {
                 properties: rank.map(|r| ("rank".to_owned(), r)).into_iter().collect(),
                 degree: 0,
                 revision: 0,
+                trees: BTreeMap::new(),
             };
             store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
         }
@@ -3936,6 +3938,7 @@ mod tests {
                     properties: BTreeMap::new(),
                     degree: 0,
                     revision: 0,
+                    trees: BTreeMap::new(),
                 };
                 let key = vertex_key(&v(&format!("p{i:03}")));
                 store.items.insert(key, Item::Vertex(record));
@@ -4587,6 +4590,7 @@ mod tests {
                     properties: name.into_iter().collect(),
                     degree: 0,
                     revision: 0,
+                    trees: BTreeMap::new(),
                 })
             };
             for node in ["root", "a", "b", "c"] {

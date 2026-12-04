@@ -15,8 +15,8 @@ use aws_sdk_dynamodb::types::{
 
 use crate::domain::Value;
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate,
-    VertexWrite,
+    Attach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record,
+    VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -59,6 +59,68 @@ fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
     first("TransactionConflict").map(|_| Refusal::Store(StoreError::Conflict))
 }
 
+/// The vertex attribute holding its ancestors in a tree, root-most first, joined by `#`
+/// (ids hold none); absent when it has no parent.
+const UP: &str = "up#";
+/// The vertex attribute counting its children in a tree; absent until it has had one.
+const KIDS: &str = "kids#";
+
+/// Adds `n` to the degree of the vertex at `key`, which must exist, and applies the parts of
+/// `attach` that concern it, under their conditions. Returns the old item when a condition fails.
+fn vertex_update(
+    table: &str,
+    key: &Key,
+    n: i64,
+    attach: &[Attach],
+) -> Result<TransactWriteItem, StoreError> {
+    let (mut set, mut add) = (Vec::new(), vec!["degree :n".to_owned()]);
+    let mut conditions = vec!["attribute_exists(pk)".to_owned()];
+    let mut names = HashMap::new();
+    let number = |n: i64| AttributeValue::N(n.to_string());
+    let mut values = HashMap::from([(":n".to_owned(), number(n))]);
+    for (i, a) in attach.iter().enumerate() {
+        let (up, kids) = (format!("#u{i}"), format!("#k{i}"));
+        if a.child == *key {
+            set.push(format!("{up} = :u{i}"));
+            values.insert(format!(":u{i}"), AttributeValue::S(a.ancestors.join("#")));
+            conditions.push(format!(
+                "attribute_not_exists({up}) AND (attribute_not_exists({kids}) OR {kids} = :zero)"
+            ));
+            values.insert(":zero".into(), number(0));
+        }
+        if a.parent == *key {
+            add.push(format!("{kids} :one"));
+            values.insert(":one".into(), number(1));
+            match &a.ancestors[..a.ancestors.len() - 1] {
+                [] => conditions.push(format!("attribute_not_exists({up})")),
+                above => {
+                    conditions.push(format!("{up} = :p{i}"));
+                    values.insert(format!(":p{i}"), AttributeValue::S(above.join("#")));
+                }
+            }
+        }
+        if a.child == *key || a.parent == *key {
+            names.insert(up, format!("{UP}{}", a.tree));
+            names.insert(kids, format!("{KIDS}{}", a.tree));
+        }
+    }
+    let mut expression = format!("ADD {}", add.join(", "));
+    if !set.is_empty() {
+        expression = format!("SET {} {expression}", set.join(", "));
+    }
+    let update = Update::builder()
+        .table_name(table)
+        .set_key(Some(key_item(key.clone())))
+        .update_expression(expression)
+        .condition_expression(conditions.join(" AND "))
+        .set_expression_attribute_names((!names.is_empty()).then_some(names))
+        .set_expression_attribute_values(Some(values))
+        .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
+        .build()
+        .map_err(other)?;
+    Ok(TransactWriteItem::builder().update(update).build())
+}
+
 /// Adds `n` to the degree of the vertex at `key`, which must exist.
 fn add_degree(table: &str, key: &Key, n: i64) -> Result<TransactWriteItem, StoreError> {
     let update = Update::builder()
@@ -72,13 +134,14 @@ fn add_degree(table: &str, key: &Key, n: i64) -> Result<TransactWriteItem, Store
     Ok(TransactWriteItem::builder().update(update).build())
 }
 
-/// Applies an edge write in one transaction. Nothing is written when it is refused:
-/// `Missing` if a `degree` key is absent, else `AlreadyExists` if a `put` key exists.
+/// Applies an edge write in one transaction, each vertex's degree and tree changes in one
+/// update. Nothing is written when it is refused: `Missing` if a `degree` key is absent, else
+/// `Conflict` if an `attach` no longer holds, else `AlreadyExists` if a `put` key exists.
 pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<(), StoreError> {
-    // The degree updates go first, so a missing vertex is the first failure reported.
+    // The vertex updates go first, so a missing vertex is the first failure reported.
     let mut items = Vec::new();
     for (key, n) in &write.degree {
-        items.push(add_degree(table, key, *n as i64)?);
+        items.push(vertex_update(table, key, *n as i64, &write.attach)?);
     }
     for key in &write.put {
         let mut item = key_item(key.clone());
@@ -91,10 +154,14 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
             .map_err(other)?;
         items.push(TransactWriteItem::builder().put(put).build());
     }
+    for key in write.attach.iter().flat_map(|a| &a.closure) {
+        items.push(put_key(table, key.clone())?);
+    }
     transact(client, items).await.map_err(|r| match r {
-        Refusal::Condition(i, _) if i < write.degree.len() => {
+        Refusal::Condition(i, None) if i < write.degree.len() => {
             StoreError::Missing(write.degree[i].0.clone())
         }
+        Refusal::Condition(i, Some(_)) if i < write.degree.len() => StoreError::Conflict,
         Refusal::Condition(..) => StoreError::AlreadyExists,
         Refusal::Store(e) => e,
     })
@@ -187,11 +254,16 @@ pub async fn delete_edge(
 }
 
 fn prefix_query(client: &Client, table: &str, prefix: Key) -> QueryFluentBuilder {
-    client
+    let query = client
         .query()
         .table_name(table)
+        .expression_attribute_values(":pk", AttributeValue::S(prefix.pk));
+    // DynamoDB refuses an empty key value, so an empty prefix is the whole partition.
+    if prefix.sk.is_empty() {
+        return query.key_condition_expression("pk = :pk");
+    }
+    query
         .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
-        .expression_attribute_values(":pk", AttributeValue::S(prefix.pk))
         .expression_attribute_values(":sk", AttributeValue::S(prefix.sk))
 }
 
@@ -485,11 +557,21 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
         let properties = props_of(item.get("props")?)?;
         let number = |name| item.get(name)?.as_n().ok()?.parse().ok();
         let (degree, revision) = (number("degree")?, number("revision")?);
+        let mut trees: BTreeMap<String, Place> = BTreeMap::new();
+        for (name, value) in item {
+            if let Some(tree) = name.strip_prefix(UP) {
+                let up = value.as_s().ok()?.split('#').map(str::to_owned);
+                trees.entry(tree.to_owned()).or_default().ancestors = up.collect();
+            } else if let Some(tree) = name.strip_prefix(KIDS) {
+                trees.entry(tree.to_owned()).or_default().children = number(name)?;
+            }
+        }
         Some(Record {
             label,
             properties,
             degree,
             revision,
+            trees,
         })
     };
     record().ok_or_else(|| StoreError::Other(format!("malformed vertex item: {item:?}")))

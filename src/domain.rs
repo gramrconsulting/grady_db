@@ -233,6 +233,24 @@ impl From<Option<Label>> for Labels {
     }
 }
 
+/// Which end of a tree edge is the parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parent {
+    Source,
+    Target,
+}
+
+/// A declared tree: the edges of these labels, the parent at the `parent` end. A vertex has at
+/// most one parent in a tree and there are no cycles: the tree is a forest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tree {
+    pub edges: Labels,
+    pub parent: Parent,
+}
+
+/// The caller's tree declaration: a plain value passed to each call, never stored.
+pub type Trees = BTreeMap<TreeName, Tree>;
+
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Edge {

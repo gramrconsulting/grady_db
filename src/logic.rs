@@ -3,13 +3,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Predicate, Properties, PropertyKey, Value,
-    Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, Predicate, Properties,
+    PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 
 use crate::keys::{
-    END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, Record, VertexDelete, VertexUpdate,
-    VertexWrite, edge_from_key, edge_key, edge_prefix, index_key, range_key, vertex_key,
+    Attach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, Record, VertexDelete,
+    VertexUpdate, VertexWrite, closure_key, edge_from_key, edge_key, edge_prefix, index_key,
+    range_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -59,6 +60,12 @@ pub enum GraphError {
     Conflict,
     #[error("the write may need {0} operations; a DynamoDB transaction holds at most 100")]
     TransactionTooLarge(usize),
+    #[error("vertex {1:?} already has a parent in tree {0:?}")]
+    TreeParentExists(TreeName, VertexId),
+    #[error("vertex {1:?} has children in tree {0:?}; only a leaf is attached or detached")]
+    TreeHasChildren(TreeName, VertexId),
+    #[error("an edge from vertex {1:?} to itself cannot be an edge of tree {0:?}")]
+    TreeLoop(TreeName, VertexId),
     #[error("storage: {0}")]
     Storage(String),
 }
@@ -102,6 +109,7 @@ where
         // can pass; start from a unique token if that race matters.
         revision: 0,
         properties: stored(&vertex.properties),
+        trees: BTreeMap::new(),
     };
     let write = VertexWrite {
         key: vertex_key(&vertex.id),
@@ -297,22 +305,50 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
 
 /// Adds `edge` with `properties` between two existing vertices, counting it in their degrees.
 /// Both edge items carry the properties. `put_edge_fn` must apply the write atomically:
-/// `StoreError::Missing` if a `degree` key is absent, else `StoreError::AlreadyExists`
-/// if a `put` key exists; nothing is written in either case.
-pub async fn add_edge<F, Fut>(
+/// `StoreError::Missing` if a `degree` key is absent, else `StoreError::Conflict` if an
+/// `attach` no longer holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing
+/// is written in any case.
+///
+/// An edge of a tree that `trees` declares attaches its child end under its parent end there,
+/// in the same transaction: first both vertices are read with `get_vertices_fn` (only then).
+/// The child must have no parent ([`GraphError::TreeParentExists`]) and no children
+/// ([`GraphError::TreeHasChildren`]) in that tree, and differ from the parent
+/// ([`GraphError::TreeLoop`], refused before any storage call). The write holds only if what
+/// was read still holds, else [`GraphError::Conflict`]: read again and retry. A vertex may be at
+/// most 96 levels below its root ([`GraphError::TransactionTooLarge`], refused after the read).
+/// There is no backfill: an edge added without its tree declared is not in the tree.
+pub async fn add_edge<G, GF, F, Fut>(
     edge: &Edge,
     properties: &Properties,
+    trees: &Trees,
+    get_vertices_fn: G,
     put_edge_fn: F,
 ) -> Result<(), GraphError>
 where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
     let source = vertex_key(&edge.source);
+    let roles = tree_roles(edge, trees);
+    let attach = match roles.first() {
+        None => Vec::new(),
+        Some((tree, ..)) if edge.source == edge.target => {
+            return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
+        }
+        Some(_) => attaching(edge, &roles, get_vertices_fn).await?,
+    };
+    // The two edge items and two vertex updates, plus one closure item per ancestor.
+    let operations = 4 + attach.iter().map(|a| a.closure.len()).sum::<usize>();
+    if !attach.is_empty() && operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
     let write = EdgeWrite {
         put: edge_keys(edge),
         properties: stored(properties),
         degree: degree_changes(edge),
+        attach,
     };
     put_edge_fn(write).await.map_err(|e| match e {
         StoreError::AlreadyExists => GraphError::EdgeExists(edge.clone()),
@@ -385,6 +421,87 @@ fn degree_changes(edge: &Edge) -> Vec<(Key, u64)> {
     }
 }
 
+/// The declared trees `edge` belongs to, each with its parent and its child end.
+fn tree_roles<'a>(
+    edge: &'a Edge,
+    trees: &'a Trees,
+) -> Vec<(&'a TreeName, &'a VertexId, &'a VertexId)> {
+    (trees.iter())
+        .filter(|(_, tree)| tree.edges.contains(&edge.label))
+        .map(|(name, tree)| match tree.parent {
+            Parent::Source => (name, &edge.source, &edge.target),
+            Parent::Target => (name, &edge.target, &edge.source),
+        })
+        .collect()
+}
+
+/// The ancestors of `id` in `tree` as stored, root-most first.
+fn ancestors_in(
+    id: &VertexId,
+    record: &Record,
+    tree: &TreeName,
+) -> Result<Vec<VertexId>, GraphError> {
+    let place = record.trees.get(tree.as_str());
+    (place.into_iter().flat_map(|p| &p.ancestors))
+        .map(|a| VertexId::parse(a).map_err(|_| GraphError::CorruptVertex(id.clone())))
+        .collect()
+}
+
+/// The attachments of `edge`'s child end under its parent end, one per tree in `roles`, from
+/// one read of both vertices; refused if a child has a parent or children there.
+async fn attaching<G, GF>(
+    edge: &Edge,
+    roles: &[(&TreeName, &VertexId, &VertexId)],
+    get_vertices_fn: G,
+) -> Result<Vec<Attach>, GraphError>
+where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
+    let keys = vec![vertex_key(&edge.source), vertex_key(&edge.target)];
+    let read: HashMap<Key, Record> = get_vertices_fn(keys)
+        .await
+        .map_err(storage)?
+        .into_iter()
+        .collect();
+    let record = |id: &VertexId| {
+        read.get(&vertex_key(id))
+            .ok_or(GraphError::VertexMissing(id.clone()))
+    };
+    record(&edge.source)?;
+    record(&edge.target)?;
+    let mut attach = Vec::new();
+    for (tree, parent, child) in roles {
+        let (child_record, tree) = (record(child)?, *tree);
+        if !ancestors_in(child, child_record, tree)?.is_empty() {
+            return Err(GraphError::TreeParentExists(tree.clone(), (*child).clone()));
+        }
+        if child_record
+            .trees
+            .get(tree.as_str())
+            .is_some_and(|p| p.children > 0)
+        {
+            return Err(GraphError::TreeHasChildren(tree.clone(), (*child).clone()));
+        }
+        let label = Label::parse(&child_record.label)
+            .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
+        let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
+        ancestors.push((*parent).clone());
+        let depth = ancestors.len();
+        let closure = (ancestors.iter().enumerate())
+            .map(|(i, ancestor)| closure_key(tree, ancestor, &label, depth - i, child))
+            .collect();
+        attach.push(Attach {
+            tree: tree.as_str().to_owned(),
+            parent: vertex_key(parent),
+            child: vertex_key(child),
+            ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
+            closure,
+        });
+    }
+    Ok(attach)
+}
+
 /// `vertex`'s edges in `direction`, of one label or all, with their properties.
 /// `query_edges_fn` returns every edge item in the partition whose sort key starts with the prefix.
 pub async fn edges<F, Fut>(
@@ -440,7 +557,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
-    use crate::domain::IndexKind;
+    use crate::domain::{IndexKind, Labels, Tree};
     use crate::keys::KeyRange;
     use crate::traversal::{Traversal, ids};
 
@@ -461,6 +578,7 @@ mod tests {
         Vertex(Record),
         Edge(BTreeMap<String, Value>),
         Index,
+        Closure,
     }
 
     /// Items by key.
@@ -540,6 +658,16 @@ mod tests {
             if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
                 return Err(StoreError::Missing(missing.clone()));
             }
+            for a in &write.attach {
+                let (child, parent) = (
+                    place(&items, &a.child, &a.tree),
+                    place(&items, &a.parent, &a.tree),
+                );
+                let above = &a.ancestors[..a.ancestors.len() - 1];
+                if !child.ancestors.is_empty() || child.children > 0 || parent.ancestors != above {
+                    return Err(StoreError::Conflict);
+                }
+            }
             if write.put.iter().any(|k| items.contains_key(k)) {
                 return Err(StoreError::AlreadyExists);
             }
@@ -547,6 +675,13 @@ mod tests {
                 record(items.get_mut(&k)).degree += n;
             }
             items.extend(write.put.map(|k| (k, Item::Edge(write.properties.clone()))));
+            for a in write.attach {
+                let child = &mut record(items.get_mut(&a.child)).trees;
+                child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
+                let parent = &mut record(items.get_mut(&a.parent)).trees;
+                parent.entry(a.tree).or_default().children += 1;
+                items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
+            }
             Ok(())
         }
 
@@ -696,8 +831,43 @@ mod tests {
             target: &str,
             properties: &[(&str, Value)],
         ) -> Result<(), GraphError> {
-            let e = edge(source, label, target);
-            add_edge(&e, &props(properties), |write| self.put_edge(write)).await
+            self.add_in(
+                &Trees::new(),
+                &edge(source, label, target),
+                &props(properties),
+            )
+            .await
+        }
+
+        async fn add_in(
+            &self,
+            trees: &Trees,
+            e: &Edge,
+            properties: &Properties,
+        ) -> Result<(), GraphError> {
+            let get = |keys| self.get_vertices(keys);
+            add_edge(e, properties, trees, get, |write| self.put_edge(write)).await
+        }
+
+        /// Adds the edge with the trees of [`trees`] declared.
+        async fn attach(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
+            self.add_in(&trees(), &edge(source, label, target), &Properties::new())
+                .await
+        }
+
+        /// The place of `id` in `tree`: its ancestors, root-most first, and its child count.
+        fn place(&self, id: &str, tree: &str) -> (Vec<String>, u64) {
+            let p = place(&self.0.borrow(), &vertex_key(&v(id)), tree);
+            (p.ancestors, p.children)
+        }
+
+        /// Every closure item, as "tree ancestor: sort key", sorted.
+        fn closure(&self) -> Vec<String> {
+            let items = self.0.borrow();
+            let closure = items.iter().filter(|(_, item)| **item == Item::Closure);
+            closure
+                .map(|(k, _)| format!("{}: {}", &k.pk[2..], k.sk))
+                .collect()
         }
 
         async fn update_e(
@@ -743,6 +913,14 @@ mod tests {
             .unwrap();
             found.sort_by(|a, b| a.edge.cmp(&b.edge));
             found
+        }
+    }
+
+    /// The place of the vertex at `key` in `tree`, as the fake stores it.
+    fn place(items: &BTreeMap<Key, Item>, key: &Key, tree: &str) -> crate::keys::Place {
+        match items.get(key) {
+            Some(Item::Vertex(record)) => record.trees.get(tree).cloned().unwrap_or_default(),
+            other => panic!("not a vertex item: {other:?}"),
         }
     }
 
@@ -955,6 +1133,7 @@ mod tests {
                 properties: [(key.to_owned(), Value::Int(1))].into(),
                 degree: 0,
                 revision: 0,
+                trees: BTreeMap::new(),
             };
             let got = get_vertex(&v("alice"), |_| async { Ok(Some(record)) }).await;
             assert_eq!(got, Err(GraphError::CorruptVertex(v("alice"))));
@@ -970,6 +1149,7 @@ mod tests {
                 properties: BTreeMap::new(),
                 degree: 0,
                 revision: 0,
+                trees: BTreeMap::new(),
             };
             store
                 .0
@@ -1076,10 +1256,17 @@ mod tests {
     async fn a_vertex_may_have_an_edge_to_itself() {
         let store = people();
         let loop_edge = edge("alice", "knows", "alice");
-        add_edge(&loop_edge, &Properties::new(), |write| {
-            assert_eq!(write.degree, [(vertex_key(&v("alice")), 2)]);
-            store.put_edge(write)
-        })
+        let read = |keys| store.get_vertices(keys);
+        add_edge(
+            &loop_edge,
+            &Properties::new(),
+            &Trees::new(),
+            read,
+            |write| {
+                assert_eq!(write.degree, [(vertex_key(&v("alice")), 2)]);
+                store.put_edge(write)
+            },
+        )
         .await
         .unwrap();
 
@@ -1725,6 +1912,263 @@ mod tests {
         assert_eq!(got, Err(GraphError::CorruptEdge(e)));
     }
 
+    /// Two trees over the same vertices: `org`, every `has_` edge, parent at the source;
+    /// `meters`, `sub_meter_of` edges, parent at the target (child -> parent).
+    fn trees() -> Trees {
+        let tree = |name: &str| TreeName::parse(name).unwrap();
+        Trees::from([
+            (
+                tree("org"),
+                Tree {
+                    edges: Labels::prefix(Label::parse("has_").unwrap()),
+                    parent: Parent::Source,
+                },
+            ),
+            (
+                tree("meters"),
+                Tree {
+                    edges: Labels::from(Label::parse("sub_meter_of").unwrap()),
+                    parent: Parent::Target,
+                },
+            ),
+        ])
+    }
+
+    fn org() -> TreeName {
+        TreeName::parse("org").unwrap()
+    }
+
+    /// A store holding company acme and zeta, sites north and south, building hall and
+    /// sensors m1, m2 and m3, none in a tree yet.
+    fn plant() -> Store {
+        let store = Store::default();
+        for (id, label) in [
+            ("acme", "company"),
+            ("zeta", "company"),
+            ("north", "site"),
+            ("south", "site"),
+            ("hall", "building"),
+            ("m1", "sensor"),
+            ("m2", "sensor"),
+            ("m3", "sensor"),
+        ] {
+            let record = Record {
+                label: label.into(),
+                properties: BTreeMap::new(),
+                degree: 0,
+                revision: 0,
+                trees: BTreeMap::new(),
+            };
+            store
+                .0
+                .borrow_mut()
+                .insert(vertex_key(&v(id)), Item::Vertex(record));
+        }
+        store
+    }
+
+    fn names(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// Given acme, north, hall and m1, when acme has_site north, north has_building hall and
+    /// hall has_sensor m1 are added with the org tree declared, then each child's ancestors are
+    /// its parent's plus the parent, each parent counts one child, and there is one closure
+    /// item per ancestor and descendant, keyed by the descendant's label and its depth below.
+    #[tokio::test]
+    async fn attaching_writes_the_ancestors_and_one_closure_item_per_ancestor() {
+        let store = plant();
+        store.attach("acme", "has_site", "north").await.unwrap();
+        store.attach("north", "has_building", "hall").await.unwrap();
+        store.attach("hall", "has_sensor", "m1").await.unwrap();
+
+        assert_eq!(store.place("acme", "org"), (vec![], 1));
+        assert_eq!(store.place("north", "org"), (names(&["acme"]), 1));
+        assert_eq!(store.place("hall", "org"), (names(&["acme", "north"]), 1));
+        assert_eq!(
+            store.place("m1", "org"),
+            (names(&["acme", "north", "hall"]), 0)
+        );
+        assert_eq!(
+            store.closure(),
+            [
+                "org#acme: building#002#hall",
+                "org#acme: sensor#003#m1",
+                "org#acme: site#001#north",
+                "org#hall: sensor#001#m1",
+                "org#north: building#001#hall",
+                "org#north: sensor#002#m1",
+            ]
+        );
+        assert_eq!(store.edges(Direction::Out, "north", None).await.len(), 1);
+        assert_eq!(store.degree("north"), 2);
+    }
+
+    /// Given acme has_site north in the org tree, when zeta has_site north is added, then it is
+    /// refused (north has a parent) and nothing is written.
+    #[tokio::test]
+    async fn a_child_with_a_parent_is_not_attached_again() {
+        let store = plant();
+        store.attach("acme", "has_site", "north").await.unwrap();
+        let before = store.0.borrow().clone();
+
+        assert_eq!(
+            store.attach("zeta", "has_site", "north").await,
+            Err(GraphError::TreeParentExists(org(), v("north")))
+        );
+        assert_eq!(
+            store.attach("acme", "has_site", "north").await,
+            Err(GraphError::TreeParentExists(org(), v("north")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given north has_building hall, north itself under no one, when acme has_site north is
+    /// added, then it is refused (only a leaf is attached) and nothing is written.
+    #[tokio::test]
+    async fn a_child_with_children_is_not_attached() {
+        let store = plant();
+        store.attach("north", "has_building", "hall").await.unwrap();
+        let before = store.0.borrow().clone();
+
+        assert_eq!(
+            store.attach("acme", "has_site", "north").await,
+            Err(GraphError::TreeHasChildren(org(), v("north")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given acme, when acme has_site acme is added with the org tree declared, then it is
+    /// refused before any storage call.
+    #[tokio::test]
+    async fn a_tree_edge_from_a_vertex_to_itself_is_refused_before_any_storage_call() {
+        let e = edge("acme", "has_site", "acme");
+        let read = |_| async { panic!("no read") };
+        let found = add_edge(&e, &Properties::new(), &trees(), read, |_| async {
+            panic!("no write")
+        })
+        .await;
+        assert_eq!(found, Err(GraphError::TreeLoop(org(), v("acme"))));
+    }
+
+    /// Given acme and no vertex ghost, when acme has_site ghost is added in the org tree, then it
+    /// is refused naming ghost and nothing is written.
+    #[tokio::test]
+    async fn a_tree_edge_needs_both_its_vertices() {
+        let store = plant();
+        let before = store.0.borrow().clone();
+        assert_eq!(
+            store.attach("acme", "has_site", "ghost").await,
+            Err(GraphError::VertexMissing(v("ghost")))
+        );
+        assert_eq!(
+            store.attach("ghost", "has_site", "acme").await,
+            Err(GraphError::VertexMissing(v("ghost")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given the trees declared, when acme knows north is added, then nothing is read, and no
+    /// tree state or closure item is written: an edge of no declared tree is as before.
+    #[tokio::test]
+    async fn an_edge_of_no_declared_tree_reads_nothing() {
+        let store = plant();
+        let e = edge("acme", "knows", "north");
+        let read = |_| async { panic!("no read") };
+        add_edge(&e, &Properties::new(), &trees(), read, |w| {
+            store.put_edge(w)
+        })
+        .await
+        .unwrap();
+        assert_eq!(store.place("north", "org"), (vec![], 0));
+        assert_eq!(store.closure(), Vec::<String>::new());
+        assert_eq!(store.degree("north"), 1);
+    }
+
+    /// Given hall has_sensor m1 and m2 in org, when m2 sub_meter_of m1 and m3 sub_meter_of m2
+    /// are added, then the meters tree has m1 above m2 above m3 (the target is the parent),
+    /// apart from org, where m2 stays under hall.
+    #[tokio::test]
+    async fn two_trees_over_the_same_vertices_keep_apart() {
+        let store = plant();
+        store.attach("hall", "has_sensor", "m1").await.unwrap();
+        store.attach("hall", "has_sensor", "m2").await.unwrap();
+        store.attach("m2", "sub_meter_of", "m1").await.unwrap();
+        store.attach("m3", "sub_meter_of", "m2").await.unwrap();
+
+        assert_eq!(store.place("m2", "org"), (names(&["hall"]), 0));
+        assert_eq!(store.place("m2", "meters"), (names(&["m1"]), 1));
+        assert_eq!(store.place("m3", "meters"), (names(&["m1", "m2"]), 0));
+        assert_eq!(store.place("m3", "org"), (vec![], 0));
+        assert_eq!(
+            store.closure(),
+            [
+                "meters#m1: sensor#001#m2",
+                "meters#m1: sensor#002#m3",
+                "meters#m2: sensor#001#m3",
+                "org#hall: sensor#001#m1",
+                "org#hall: sensor#001#m2",
+            ]
+        );
+    }
+
+    /// Given acme and zeta both read as able to take north, when zeta has_site north is written
+    /// between acme's read and acme's write, then acme's write is refused as a conflict and
+    /// writes nothing; read again, it is refused because north has a parent.
+    #[tokio::test]
+    async fn an_attach_whose_child_got_a_parent_since_the_read_conflicts() {
+        let store = plant();
+        let e = edge("acme", "has_site", "north");
+        let read = |keys| store.get_vertices(keys);
+        let write = |w| async {
+            store.attach("zeta", "has_site", "north").await.unwrap();
+            store.put_edge(w).await
+        };
+        let found = add_edge(&e, &Properties::new(), &trees(), read, write).await;
+
+        assert_eq!(found, Err(GraphError::Conflict));
+        assert_eq!(store.place("north", "org"), (names(&["zeta"]), 0));
+        assert_eq!(store.place("acme", "org"), (vec![], 0));
+        assert_eq!(store.edges(Direction::Out, "acme", None).await, []);
+        assert_eq!(
+            store.attach("acme", "has_site", "north").await,
+            Err(GraphError::TreeParentExists(org(), v("north")))
+        );
+    }
+
+    /// A store holding a chain of n vertices c0 has_ c1 has_ ... in the org tree.
+    async fn chain(n: usize) -> Store {
+        let store = Store::default();
+        for i in 0..=n {
+            let id = format!("c{i}");
+            store.add_vertex(&vertex(&id, "node", &[])).await.unwrap();
+        }
+        for i in 1..n {
+            let (parent, child) = (format!("c{}", i - 1), format!("c{i}"));
+            store.attach(&parent, "has_", &child).await.unwrap();
+        }
+        store
+    }
+
+    /// Given a chain c0 .. c95, when c96 is attached under c95 (96 ancestors: 2 edge items,
+    /// 2 vertex updates and 96 closure items, 100 operations), then it is written; when c97 is
+    /// attached under c96 (101 operations), then it is refused before the write.
+    #[tokio::test]
+    async fn an_attach_beyond_100_operations_is_refused() {
+        let store = chain(97).await;
+        assert_eq!(store.place("c96", "org").0.len(), 96);
+        let before = store.0.borrow().clone();
+
+        let e = edge("c96", "has_", "c97");
+        let read = |keys| store.get_vertices(keys);
+        let found = add_edge(&e, &Properties::new(), &trees(), read, |_| async {
+            panic!("no write")
+        })
+        .await;
+        assert_eq!(found, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(*store.0.borrow(), before);
+    }
+
     /// Given storage reports a conflict with another write, then every write reports the
     /// retryable `Conflict`.
     #[tokio::test]
@@ -1737,8 +2181,9 @@ mod tests {
             add_vertex(&alice, &indexes, |_| conflict()).await,
             Err(GraphError::Conflict)
         );
+        let read = |_| async { Ok(vec![]) };
         assert_eq!(
-            add_edge(&e, &Properties::new(), |_| conflict()).await,
+            add_edge(&e, &Properties::new(), &Trees::new(), read, |_| conflict()).await,
             Err(GraphError::Conflict)
         );
         assert_eq!(
@@ -1756,6 +2201,8 @@ mod tests {
         let failed = add_edge(
             &edge("alice", "knows", "bob"),
             &Properties::new(),
+            &Trees::new(),
+            |_| async { Ok(vec![]) },
             |_| async { Err(StoreError::Other("throttled".into())) },
         )
         .await;
