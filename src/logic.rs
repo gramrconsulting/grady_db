@@ -389,26 +389,6 @@ where
         .collect()
 }
 
-/// Like [`edges`], but identities only, from bare keys: what traversals need.
-/// `query_prefix_fn` returns every key in the partition whose sort key starts with the prefix.
-pub(crate) async fn edge_ids<F, Fut>(
-    direction: Direction,
-    vertex: &VertexId,
-    label: Option<&Label>,
-    query_prefix_fn: F,
-) -> Result<Vec<Edge>, GraphError>
-where
-    F: FnOnce(Key) -> Fut,
-    Fut: Future<Output = Result<Vec<Key>, StoreError>>,
-{
-    query_prefix_fn(edge_prefix(direction, vertex, label))
-        .await
-        .map_err(storage)?
-        .into_iter()
-        .map(|key| edge_of(direction, key))
-        .collect()
-}
-
 fn edge_of(direction: Direction, key: Key) -> Result<Edge, GraphError> {
     edge_from_key(direction, &key).ok_or(GraphError::CorruptKey(key))
 }
@@ -596,10 +576,12 @@ mod tests {
 
         /// The ids a traversal ends on, sorted: result order is unspecified.
         async fn found(&self, traversal: Result<Traversal, GraphError>) -> Vec<VertexId> {
-            let query = |k| self.query_prefix(k);
+            let edges = |k| self.query_edges(k);
             let get = |k| self.get_vertex(k);
+            let query = |k| self.query_prefix(k);
             let range = |r| self.query_range(r);
-            let mut found = ids(&traversal.unwrap(), query, get, range).await.unwrap();
+            let found = ids(&traversal.unwrap(), edges, get, query, range).await;
+            let mut found = found.unwrap();
             found.sort();
             found
         }

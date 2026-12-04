@@ -159,10 +159,11 @@ fn props(properties: &[(&str, Value)]) -> Properties {
 
 /// The ids a traversal ends on, sorted: result order is unspecified.
 async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<VertexId> {
-    let query = |k| query_prefix(client, table, k);
+    let edges = |k| query_edges(client, table, k);
     let get = |k| db_get_vertex(client, table, k);
+    let query = |k| query_prefix(client, table, k);
     let range = |r| query_range(client, table, r);
-    let mut found = ids(traversal, query, get, range).await.unwrap();
+    let mut found = ids(traversal, edges, get, query, range).await.unwrap();
     found.sort();
     found
 }
@@ -810,8 +811,9 @@ async fn a_traversal_runs_against_dynamodb() {
             .unwrap();
     }
     let knows = || Label::parse("knows").unwrap();
-    let query = |k| query_prefix(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k);
     let get = |k| db_get_vertex(&client, &table, k);
+    let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
 
     let two_hops = Traversal::v([v("alice"), v("ghost")])
@@ -830,7 +832,7 @@ async fn a_traversal_runs_against_dynamodb() {
             Value::Str("D-1".into()),
         );
     assert_eq!(
-        vertices(&robots, query, get, range).await.unwrap(),
+        vertices(&robots, edges, get, query, range).await.unwrap(),
         vec![dave]
     );
 
@@ -900,11 +902,12 @@ async fn a_traversal_starts_from_the_value_index() {
     assert_eq!(run_ids(&client, &table, &named("Imposter")).await, vec![]);
 
     let friends = aged(42).out(Label::parse("knows").unwrap());
-    let query = |k| query_prefix(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k);
     let get = |k| db_get_vertex(&client, &table, k);
+    let query = |k| query_prefix(&client, &table, k);
     let range = |r| query_range(&client, &table, r);
     assert_eq!(
-        vertices(&friends, query, get, range).await.unwrap(),
+        vertices(&friends, edges, get, query, range).await.unwrap(),
         vec![person("bob", 30, "Bob #1")]
     );
 }

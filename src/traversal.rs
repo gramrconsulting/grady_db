@@ -9,9 +9,10 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 
 use crate::domain::{Direction, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId};
 use crate::keys::{
-    Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key, vertex_from_range_key,
+    EdgeItem, Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key,
+    vertex_from_range_key,
 };
-use crate::logic::{GraphError, StoreError, edge_ids, get_vertex, storage};
+use crate::logic::{self, GraphError, StoreError, get_vertex, storage};
 
 /// Storage calls in flight at once while a frontier is expanded or loaded.
 const CONCURRENCY: usize = 16;
@@ -254,25 +255,25 @@ where
 
 /// One hop: every traverser is replaced by its neighbours. Each distinct vertex is queried
 /// once per direction, however many traversers sit on it.
-async fn expand<Q, QF>(
+async fn expand<E, EF>(
     frontier: Vec<VertexId>,
     directions: &[Direction],
     label: Option<&Label>,
-    query_prefix_fn: &Q,
+    query_edges_fn: &E,
 ) -> Result<Vec<VertexId>, GraphError>
 where
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
     let lookups = distinct(&frontier)
         .into_iter()
         .flat_map(|vertex| directions.iter().map(move |direction| (vertex, *direction)));
     let neighbours: HashMap<(&VertexId, usize), Vec<VertexId>> = stream::iter(lookups)
         .map(|(vertex, direction)| async move {
-            let found = edge_ids(direction, vertex, label, query_prefix_fn).await?;
-            let ids = found.into_iter().map(|edge| match direction {
-                Direction::Out => edge.target,
-                Direction::In => edge.source,
+            let found = logic::edges(direction, vertex, label, query_edges_fn).await?;
+            let ids = found.into_iter().map(|found| match direction {
+                Direction::Out => found.edge.target,
+                Direction::In => found.edge.source,
             });
             Ok::<_, GraphError>(((vertex, direction as usize), ids.collect()))
         })
@@ -309,29 +310,29 @@ where
 }
 
 /// One step applied to a frontier.
-async fn apply<Q, QF, G, GF>(
+async fn apply<E, EF, G, GF>(
     step: &Step,
     mut frontier: Vec<VertexId>,
-    query_prefix_fn: &Q,
+    query_edges_fn: &E,
     get_vertex_fn: &G,
     cache: &mut Cache,
 ) -> Result<Vec<VertexId>, GraphError>
 where
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
 {
     Ok(match step {
         Step::Out(label) => {
-            expand(frontier, &[Direction::Out], label.as_ref(), query_prefix_fn).await?
+            expand(frontier, &[Direction::Out], label.as_ref(), query_edges_fn).await?
         }
         Step::In(label) => {
-            expand(frontier, &[Direction::In], label.as_ref(), query_prefix_fn).await?
+            expand(frontier, &[Direction::In], label.as_ref(), query_edges_fn).await?
         }
         Step::Both(label) => {
             let directions = [Direction::Out, Direction::In];
-            expand(frontier, &directions, label.as_ref(), query_prefix_fn).await?
+            expand(frontier, &directions, label.as_ref(), query_edges_fn).await?
         }
         Step::Dedup => {
             let mut seen = HashSet::new();
@@ -358,18 +359,21 @@ where
     })
 }
 
-async fn run<Q, QF, G, GF, R, RF>(
+async fn run<E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal,
-    query_prefix_fn: &Q,
+    query_edges_fn: &E,
     get_vertex_fn: &G,
+    query_prefix_fn: Q,
     query_range_fn: R,
     cache: &mut Cache,
 ) -> Result<Vec<VertexId>, GraphError>
 where
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -399,7 +403,7 @@ where
     for stage in &traversal.stages {
         match stage {
             Stage::Step(step) => {
-                frontier = apply(step, frontier, query_prefix_fn, get_vertex_fn, cache).await?;
+                frontier = apply(step, frontier, query_edges_fn, get_vertex_fn, cache).await?;
             }
             Stage::Repeat { body, times, emit } => {
                 let mut emitted = Vec::new();
@@ -409,7 +413,7 @@ where
                     }
                     for step in body {
                         frontier =
-                            apply(step, frontier, query_prefix_fn, get_vertex_fn, cache).await?;
+                            apply(step, frontier, query_edges_fn, get_vertex_fn, cache).await?;
                     }
                     if *emit {
                         emitted.extend(frontier.iter().cloned());
@@ -424,29 +428,34 @@ where
     Ok(frontier)
 }
 
-/// Runs `traversal` and returns the ids of the vertices it ends on. `query_prefix_fn` and
+/// Runs `traversal` and returns the ids of the vertices it ends on. `query_edges_fn` and
 /// `get_vertex_fn` are the storage closures of `logic::edges` and `logic::get_vertex`;
-/// they are called many times. `query_range_fn` returns every key of a [`KeyRange`]; it is
-/// called at most once, for a range start.
-pub async fn ids<Q, QF, G, GF, R, RF>(
+/// they are called many times. `query_prefix_fn` returns every key under a prefix and
+/// `query_range_fn` every key of a [`KeyRange`]; each is called at most once, for an index
+/// or a range start.
+pub async fn ids<E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal,
-    query_prefix_fn: Q,
+    query_edges_fn: E,
     get_vertex_fn: G,
+    query_prefix_fn: Q,
     query_range_fn: R,
 ) -> Result<Vec<VertexId>, GraphError>
 where
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let mut cache = Cache::new();
     run(
         traversal,
-        &query_prefix_fn,
+        &query_edges_fn,
         &get_vertex_fn,
+        query_prefix_fn,
         query_range_fn,
         &mut cache,
     )
@@ -454,25 +463,29 @@ where
 }
 
 /// Like [`ids`], but returns the vertices with their labels and properties.
-pub async fn vertices<Q, QF, G, GF, R, RF>(
+pub async fn vertices<E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal,
-    query_prefix_fn: Q,
+    query_edges_fn: E,
     get_vertex_fn: G,
+    query_prefix_fn: Q,
     query_range_fn: R,
 ) -> Result<Vec<Vertex>, GraphError>
 where
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let mut cache = Cache::new();
     let found = run(
         traversal,
-        &query_prefix_fn,
+        &query_edges_fn,
         &get_vertex_fn,
+        query_prefix_fn,
         query_range_fn,
         &mut cache,
     )
@@ -495,10 +508,17 @@ mod tests {
     /// People alice (age 42), bob (age 30), carol (age 42) and eve; robot dave (no properties).
     /// alice knows bob and carol; bob and carol know dave; alice likes dave; eve knows eve.
     struct Store {
-        items: BTreeMap<Key, Option<Record>>,
+        items: BTreeMap<Key, Item>,
+        /// Prefix queries, for edges and for the value index alike.
         queries: Cell<usize>,
         gets: Cell<usize>,
         ranges: Cell<usize>,
+    }
+
+    enum Item {
+        Vertex(Record),
+        Edge(BTreeMap<String, Value>),
+        Index,
     }
 
     fn v(id: &str) -> VertexId {
@@ -529,7 +549,7 @@ mod tests {
                     degree: 0,
                     revision: 0,
                 };
-                items.insert(vertex_key(&v(id)), Some(record));
+                items.insert(vertex_key(&v(id)), Item::Vertex(record));
             }
             let edges = [
                 ("alice", "knows", "bob"),
@@ -545,8 +565,8 @@ mod tests {
                     label: label(name),
                     target: v(target),
                 };
-                items.insert(edge_key(Direction::Out, &edge), None);
-                items.insert(edge_key(Direction::In, &edge), None);
+                items.insert(edge_key(Direction::Out, &edge), Item::Edge(BTreeMap::new()));
+                items.insert(edge_key(Direction::In, &edge), Item::Edge(BTreeMap::new()));
             }
             Self {
                 items,
@@ -556,19 +576,33 @@ mod tests {
             }
         }
 
+        fn under(&self, prefix: &Key) -> impl Iterator<Item = (&Key, &Item)> {
+            (self.items.iter()).filter(|(k, _)| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
+        }
+
         async fn query(&self, prefix: Key) -> Result<Vec<Key>, StoreError> {
             self.queries.set(self.queries.get() + 1);
-            Ok(self
-                .items
-                .keys()
-                .filter(|k| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
-                .cloned()
-                .collect())
+            Ok(self.under(&prefix).map(|(k, _)| k.clone()).collect())
+        }
+
+        async fn query_edges(&self, prefix: Key) -> Result<Vec<EdgeItem>, StoreError> {
+            self.queries.set(self.queries.get() + 1);
+            let edge = |(key, item): (&Key, &Item)| match item {
+                Item::Edge(properties) => Some(EdgeItem {
+                    key: key.clone(),
+                    properties: properties.clone(),
+                }),
+                _ => None,
+            };
+            Ok(self.under(&prefix).filter_map(edge).collect())
         }
 
         async fn get(&self, key: Key) -> Result<Option<Record>, StoreError> {
             self.gets.set(self.gets.get() + 1);
-            Ok(self.items.get(&key).cloned().flatten())
+            Ok(match self.items.get(&key) {
+                Some(Item::Vertex(record)) => Some(record.clone()),
+                _ => None,
+            })
         }
 
         async fn range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
@@ -587,8 +621,9 @@ mod tests {
         async fn ids(&self, traversal: Traversal) -> Vec<String> {
             let found = ids(
                 &traversal,
-                |k| self.query(k),
+                |k| self.query_edges(k),
                 |k| self.get(k),
+                |k| self.query(k),
                 |r| self.range(r),
             )
             .await
@@ -716,6 +751,7 @@ mod tests {
             &start(&["alice"]).out(None),
             |_| async { Err(StoreError::Other("throttled".into())) },
             |k| store.get(k),
+            |k| store.query(k),
             |r| store.range(r),
         )
         .await;
@@ -827,8 +863,9 @@ mod tests {
         let traversal = start(&["alice"]).out(label("knows"));
         let mut found = vertices(
             &traversal,
-            |k| store.query(k),
+            |k| store.query_edges(k),
             |k| store.get(k),
+            |k| store.query(k),
             |r| store.range(r),
         )
         .await
@@ -868,8 +905,8 @@ mod tests {
             };
             let put = |write: crate::keys::VertexWrite| async {
                 let mut items = items.borrow_mut();
-                items.insert(write.key, Some(write.record));
-                items.extend(write.index.into_iter().map(|k| (k, None)));
+                items.insert(write.key, Item::Vertex(write.record));
+                items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
                 Ok(())
             };
             crate::logic::add_vertex(&vertex, indexed, put)
@@ -932,7 +969,7 @@ mod tests {
         let mut store = Store::new();
         store.items.insert(
             crate::keys::index_key(&age(), &Value::Int(42), &v("alice")),
-            None,
+            Item::Index,
         );
 
         let indexed = declared(&["age"]);
@@ -1126,8 +1163,8 @@ mod tests {
             };
             let put = |write: crate::keys::VertexWrite| async {
                 let mut items = items.borrow_mut();
-                items.insert(write.key, Some(write.record));
-                items.extend(write.index.into_iter().map(|k| (k, None)));
+                items.insert(write.key, Item::Vertex(write.record));
+                items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
                 Ok(())
             };
             crate::logic::add_vertex(&vertex, indexes, put)
@@ -1292,7 +1329,7 @@ mod tests {
         let mut store = Store::new();
         for (id, years) in [("alice", 42), ("bob", 30), ("carol", 42)] {
             let item = crate::keys::range_key(&age(), &Value::Int(years), &v(id)).unwrap();
-            store.items.insert(item, None);
+            store.items.insert(item, Item::Index);
         }
         let traversal =
             Traversal::v_has_where(&ranged(&["age"]), age(), Predicate::Gt(Value::Int(35)))
