@@ -836,7 +836,7 @@ async fn sensors_under_a_subtree_match_the_sensor_partition() {
 }
 
 /// Given the access edges onto the company and its ancestors, when the incoming access edges of
-/// the company and of every node above it are followed per kind, then they come from the users
+/// the company and of every node above it are gathered in one walk and told apart by kind, then they come from the users
 /// the current design's reverse user-edge keys list for a node on the company's path, as a grant
 /// on an ancestor applies to everything below it.
 #[tokio::test]
@@ -850,22 +850,19 @@ async fn users_per_access_kind_match_the_reverse_keys() {
         .chain([company.into()])
         .collect();
     let calls = Calls::default();
+    let grants = Traversal::v_unchecked([vid(company)])
+        .repeat_with(up, Repeat::emit_first(9))
+        .in_e(Labels::any_of(ACCESS.map(label)));
+    let grants = run!(traversal::edges, &grants, client, &calls);
     let mut users = 0;
     for (verb, reverse) in REVERSE {
         let expected = on_path.iter().flat_map(|n| with_access(n, reverse));
         let expected = vids(expected.collect::<BTreeSet<_>>());
-        // No emit-first repeat or union: the company's own grants take a second traversal.
-        let own = Traversal::v([vid(company)]).in_(label(verb));
-        let mut found = run!(traversal::ids, &own, client, &calls);
-        let above = Traversal::v([vid(company)])
-            .repeat_emit(up, 9)
-            .in_(label(verb));
-        found.extend(run!(traversal::ids, &above, client, &calls));
-        let found: Vec<VertexId> = found
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let found = grants.iter().filter(|g| g.edge.label == label(verb));
+        let found = found
+            .map(|g| g.edge.source.clone())
+            .collect::<BTreeSet<_>>();
+        let found: Vec<VertexId> = found.into_iter().collect();
         assert_eq!(found, expected, "{verb}");
         if found.is_empty() {
             println!("note: no {verb} edge onto {company} or a node above it");
@@ -1012,13 +1009,10 @@ async fn users_who_reach_a_sensor_are_found() {
     let expected = vids(reaching(&sensor));
 
     let calls = Calls::default();
-    let nodes = Traversal::v([vid(&sensor)]).repeat_emit(up, 9);
-    // No union of labels: one traversal per kind of grant.
-    let mut found = Vec::new();
-    for verb in GRANTS {
-        let users = nodes.clone().in_(label(verb));
-        found.extend(run!(traversal::ids, &users, client, &calls));
-    }
+    let users = Traversal::v_unchecked([vid(&sensor)])
+        .repeat_emit(up, 9)
+        .in_(Labels::any_of(GRANTS.map(label)));
+    let found = run!(traversal::ids, &users, client, &calls);
     let found: Vec<VertexId> = found
         .into_iter()
         .collect::<BTreeSet<_>>()
