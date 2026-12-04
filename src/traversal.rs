@@ -527,6 +527,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     degree: 0,
+                    revision: 0,
                 };
                 items.insert(vertex_key(&v(id)), Some(record));
             }

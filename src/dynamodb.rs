@@ -228,10 +228,9 @@ pub async fn put_vertex(
     let mut item = key_item(write.key);
     item.insert("label".into(), AttributeValue::S(write.record.label));
     item.insert("props".into(), AttributeValue::M(props));
-    item.insert(
-        "degree".into(),
-        AttributeValue::N(write.record.degree.to_string()),
-    );
+    let number = |n: u64| AttributeValue::N(n.to_string());
+    item.insert("degree".into(), number(write.record.degree));
+    item.insert("revision".into(), number(write.record.revision));
     let new = "attribute_not_exists(pk)";
 
     if write.index.is_empty() {
@@ -299,11 +298,13 @@ pub async fn get_vertex(
             .iter()
             .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
             .collect::<Option<_>>()?;
-        let degree = item.get("degree")?.as_n().ok()?.parse().ok()?;
+        let number = |name| item.get(name)?.as_n().ok()?.parse().ok();
+        let (degree, revision) = (number("degree")?, number("revision")?);
         Some(Record {
             label,
             properties,
             degree,
+            revision,
         })
     };
     record()

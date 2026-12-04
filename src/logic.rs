@@ -94,6 +94,7 @@ where
     let record = Record {
         label: vertex.label.as_str().to_owned(),
         degree: 0,
+        revision: 0,
         properties: vertex
             .properties
             .iter()
@@ -378,6 +379,18 @@ mod tests {
         assert_eq!(store.vertex("alice").await, Some(alice));
     }
 
+    /// Given a new vertex, then it is written with no edge items counted, at revision 0.
+    #[tokio::test]
+    async fn a_new_vertex_starts_at_degree_and_revision_0() {
+        let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+        add_vertex(&alice, &Indexes::new(), |write| async move {
+            assert_eq!((write.record.degree, write.record.revision), (0, 0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_vertex_that_was_never_added_is_absent() {
         assert_eq!(Store::default().vertex("nobody").await, None);
@@ -526,6 +539,7 @@ mod tests {
                 label: label.into(),
                 properties: [(key.to_owned(), Value::Int(1))].into(),
                 degree: 0,
+                revision: 0,
             };
             let got = get_vertex(&v("alice"), |_| async { Ok(Some(record)) }).await;
             assert_eq!(got, Err(GraphError::CorruptVertex(v("alice"))));
@@ -540,6 +554,7 @@ mod tests {
                 label: "person".into(),
                 properties: BTreeMap::new(),
                 degree: 0,
+                revision: 0,
             };
             store
                 .0

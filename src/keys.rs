@@ -24,6 +24,9 @@ pub struct Record {
     pub properties: BTreeMap<String, Value>,
     /// Edge items in the vertex's partition: storage bookkeeping, not a property.
     pub degree: u64,
+    /// Moves on with every property write, so a write based on a read can check nothing
+    /// changed since; edge writes leave it alone.
+    pub revision: u64,
 }
 
 /// One atomic write: both `put` keys are new, and each `degree` vertex exists and its
