@@ -15,7 +15,7 @@ use aws_sdk_dynamodb::types::{
 
 use crate::domain::Value;
 use crate::keys::{
-    Attach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record,
+    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record,
     VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
@@ -66,14 +66,16 @@ const UP: &str = "up#";
 const KIDS: &str = "kids#";
 
 /// Adds `n` to the degree of the vertex at `key`, which must exist, and applies the parts of
-/// `attach` that concern it, under their conditions. Returns the old item when a condition fails.
+/// `attach` and `detach` that concern it, under their conditions. Returns the old item when a
+/// condition fails.
 fn vertex_update(
     table: &str,
     key: &Key,
     n: i64,
     attach: &[Attach],
+    detach: &[Detach],
 ) -> Result<TransactWriteItem, StoreError> {
-    let (mut set, mut add) = (Vec::new(), vec!["degree :n".to_owned()]);
+    let (mut set, mut add, mut remove) = (Vec::new(), vec!["degree :n".to_owned()], Vec::new());
     let mut conditions = vec!["attribute_exists(pk)".to_owned()];
     let mut names = HashMap::new();
     let number = |n: i64| AttributeValue::N(n.to_string());
@@ -104,9 +106,34 @@ fn vertex_update(
             names.insert(kids, format!("{KIDS}{}", a.tree));
         }
     }
+    for (i, d) in detach.iter().enumerate() {
+        let (up, kids) = (format!("#du{i}"), format!("#dk{i}"));
+        if d.child == *key {
+            remove.push(up.clone());
+            values.insert(format!(":d{i}"), AttributeValue::S(d.ancestors.join("#")));
+            conditions.push(format!(
+                "{up} = :d{i} AND (attribute_not_exists({kids}) OR {kids} = :zero)"
+            ));
+            values.insert(":zero".into(), number(0));
+        }
+        if d.parent == *key {
+            add.push(format!("{kids} :less"));
+            values.insert(":less".into(), number(-1));
+        }
+        // DynamoDB refuses a name the expressions do not use: the parent's ancestors here.
+        if d.child == *key {
+            names.insert(up, format!("{UP}{}", d.tree));
+        }
+        if d.child == *key || d.parent == *key {
+            names.insert(kids, format!("{KIDS}{}", d.tree));
+        }
+    }
     let mut expression = format!("ADD {}", add.join(", "));
     if !set.is_empty() {
         expression = format!("SET {} {expression}", set.join(", "));
+    }
+    if !remove.is_empty() {
+        expression = format!("REMOVE {} {expression}", remove.join(", "));
     }
     let update = Update::builder()
         .table_name(table)
@@ -121,19 +148,6 @@ fn vertex_update(
     Ok(TransactWriteItem::builder().update(update).build())
 }
 
-/// Adds `n` to the degree of the vertex at `key`, which must exist.
-fn add_degree(table: &str, key: &Key, n: i64) -> Result<TransactWriteItem, StoreError> {
-    let update = Update::builder()
-        .table_name(table)
-        .set_key(Some(key_item(key.clone())))
-        .update_expression("ADD degree :n")
-        .condition_expression("attribute_exists(pk)")
-        .expression_attribute_values(":n", AttributeValue::N(n.to_string()))
-        .build()
-        .map_err(other)?;
-    Ok(TransactWriteItem::builder().update(update).build())
-}
-
 /// Applies an edge write in one transaction, each vertex's degree and tree changes in one
 /// update. Nothing is written when it is refused: `Missing` if a `degree` key is absent, else
 /// `Conflict` if an `attach` no longer holds, else `AlreadyExists` if a `put` key exists.
@@ -141,7 +155,7 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
     // The vertex updates go first, so a missing vertex is the first failure reported.
     let mut items = Vec::new();
     for (key, n) in &write.degree {
-        items.push(vertex_update(table, key, *n as i64, &write.attach)?);
+        items.push(vertex_update(table, key, *n as i64, &write.attach, &[])?);
     }
     for key in &write.put {
         let mut item = key_item(key.clone());
@@ -221,8 +235,9 @@ pub async fn update_edge(
     })
 }
 
-/// Applies an edge delete in one transaction. Nothing is written when it is refused:
-/// `Missing` naming the first absent `delete` key, else the first absent `degree` key.
+/// Applies an edge delete in one transaction, each vertex's degree and tree changes in one
+/// update. Nothing is written when it is refused: `Missing` naming the first absent `delete`
+/// key, else the first absent `degree` key, else `Conflict` if a `detach` no longer holds.
 pub async fn delete_edge(
     client: &Client,
     table: &str,
@@ -239,16 +254,15 @@ pub async fn delete_edge(
         items.push(TransactWriteItem::builder().delete(delete).build());
     }
     for (key, n) in &write.degree {
-        items.push(add_degree(table, key, -(*n as i64))?);
+        items.push(vertex_update(table, key, -(*n as i64), &[], &write.detach)?);
+    }
+    for key in write.detach.iter().flat_map(|d| &d.closure) {
+        items.push(delete_key(table, key.clone())?);
     }
     transact(client, items).await.map_err(|r| match r {
-        Refusal::Condition(i, _) => {
-            let key = write
-                .delete
-                .get(i)
-                .unwrap_or_else(|| &write.degree[i - 2].0);
-            StoreError::Missing(key.clone())
-        }
+        Refusal::Condition(i, _) if i < 2 => StoreError::Missing(write.delete[i].clone()),
+        Refusal::Condition(i, None) => StoreError::Missing(write.degree[i - 2].0.clone()),
+        Refusal::Condition(_, Some(_)) => StoreError::Conflict,
         Refusal::Store(e) => e,
     })
 }

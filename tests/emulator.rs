@@ -510,7 +510,10 @@ async fn a_removed_edge_is_gone_from_both_ends() {
     let (client, table) = people("remove-edge").await;
     let knows = edge("alice", "knows", "bob");
     let selfie = edge("alice", "knows", "alice");
-    let remove = async |e: &Edge| remove_edge(e, |w| delete_edge(&client, &table, w)).await;
+    let get = |keys| get_vertices(&client, &table, keys);
+    let remove = async |e: &Edge| {
+        remove_edge(e, &Trees::new(), get, |w| delete_edge(&client, &table, w)).await
+    };
     for e in [&knows, &selfie] {
         add(&client, &table, e).await.unwrap();
     }
@@ -712,9 +715,12 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
         Err(StoreError::Conflict)
     );
 
-    remove_edge(&knows, |w| delete_edge(&client, &table, w))
-        .await
-        .unwrap();
+    let get = |keys| get_vertices(&client, &table, keys);
+    remove_edge(&knows, &Trees::new(), get, |w| {
+        delete_edge(&client, &table, w)
+    })
+    .await
+    .unwrap();
     delete().await.unwrap();
 
     assert_eq!(read_v(&client, &table, "alice").await, None);
@@ -1582,5 +1588,66 @@ async fn an_attach_of_100_operations_is_written() {
     assert_eq!(
         attach(&client, &table, &edge("c96", "has_", "c97")).await,
         Err(GraphError::TransactionTooLarge(101))
+    );
+}
+
+async fn detach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
+    let read = |keys| get_vertices(client, table, keys);
+    remove_edge(e, &org_tree(), read, |write| {
+        delete_edge(client, table, write)
+    })
+    .await
+}
+
+/// Given acme has_site north, north has_building hall and hall has_sensor m1 in DynamoDB, when
+/// north has_building hall is removed, then it is refused (hall has children); when hall
+/// has_sensor m1 is removed, then m1 has no ancestors, hall no child and no closure item names
+/// m1; m1 then attaches under zeta, and with every tree edge removed m1 can be deleted.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn detaching_a_leaf_removes_its_tree_state() {
+    let (client, table) = plant("detach").await;
+    let tree_edges = [
+        edge("acme", "has_site", "north"),
+        edge("north", "has_building", "hall"),
+        edge("hall", "has_sensor", "m1"),
+    ];
+    for e in &tree_edges {
+        attach(&client, &table, e).await.unwrap();
+    }
+
+    assert_eq!(
+        detach(&client, &table, &tree_edges[1]).await,
+        Err(GraphError::TreeHasChildren(org(), v("hall")))
+    );
+    detach(&client, &table, &tree_edges[2]).await.unwrap();
+
+    assert_eq!(place(&client, &table, "m1").await, Place::default());
+    assert_eq!(place(&client, &table, "hall").await.children, 0);
+    let sk = |label: &str, depth: &str, id: &str| format!("{label}#{depth}#{}", ns(id));
+    assert_eq!(
+        closure(&client, &table, "acme", None).await,
+        [sk("building", "002", "hall"), sk("site", "001", "north")]
+    );
+    assert_eq!(
+        closure(&client, &table, "hall", None).await,
+        Vec::<String>::new()
+    );
+
+    let elsewhere = edge("zeta", "has_sensor", "m1");
+    attach(&client, &table, &elsewhere).await.unwrap();
+    assert_eq!(
+        closure(&client, &table, "zeta", None).await,
+        [sk("sensor", "001", "m1")]
+    );
+    detach(&client, &table, &elsewhere).await.unwrap();
+    let delete = |k| db_delete_vertex(&client, &table, k);
+    let get = |k| db_get_vertex(&client, &table, k);
+    delete_vertex(&v("m1"), &Indexes::new(), get, delete)
+        .await
+        .unwrap();
+    assert_eq!(
+        closure(&client, &table, "zeta", None).await,
+        Vec::<String>::new()
     );
 }

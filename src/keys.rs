@@ -82,12 +82,25 @@ pub struct EdgeUpdate {
     pub changes: BTreeMap<String, Option<Value>>,
 }
 
-/// One atomic write: both `delete` keys exist and go, and each `degree` vertex's degree
-/// drops by the count.
+/// One atomic write: both `delete` keys exist and go, each `degree` vertex's degree drops by
+/// the count, and each `detach` holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeDelete {
     pub delete: [Key; 2],
     pub degree: Vec<(Key, u64)>,
+    pub detach: Vec<Detach>,
+}
+
+/// Part of an edge delete: `child` leaves `parent` in `tree`. The child's ancestors are still
+/// `ancestors` (the parent last) and it has no children there; then its ancestors go, the
+/// parent counts one child less, and the `closure` items go. Both vertices are `degree` keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Detach {
+    pub tree: String,
+    pub parent: Key,
+    pub child: Key,
+    pub ancestors: Vec<String>,
+    pub closure: Vec<Key>,
 }
 
 /// One atomic write: the vertex item at `key` is still at `revision`; its properties become

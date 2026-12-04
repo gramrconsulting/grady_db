@@ -1,6 +1,6 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, Predicate, Properties,
@@ -8,7 +8,7 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    Attach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, Record, VertexDelete,
+    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, Record, VertexDelete,
     VertexUpdate, VertexWrite, closure_key, edge_from_key, edge_key, edge_prefix, index_key,
     range_key, vertex_key,
 };
@@ -359,16 +359,36 @@ where
 }
 
 /// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
-/// write atomically: `StoreError::Missing` if a `delete` key is absent, writing nothing.
-pub async fn remove_edge<F, Fut>(edge: &Edge, delete_edge_fn: F) -> Result<(), GraphError>
+/// write atomically: `StoreError::Missing` if a `delete` key is absent, else
+/// `StoreError::Conflict` if a `detach` no longer holds, writing nothing.
+///
+/// An edge of a tree that `trees` declares, through which its child end hangs under its parent
+/// end there, detaches the child in the same transaction: first the child is read with
+/// `get_vertices_fn` (only then). Only a leaf is detached ([`GraphError::TreeHasChildren`]);
+/// its ancestors and closure items go and the parent counts one child less. The write holds
+/// only if what was read still holds, else [`GraphError::Conflict`]: read again and retry.
+pub async fn remove_edge<G, GF, F, Fut>(
+    edge: &Edge,
+    trees: &Trees,
+    get_vertices_fn: G,
+    delete_edge_fn: F,
+) -> Result<(), GraphError>
 where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     F: FnOnce(EdgeDelete) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
     let delete = edge_keys(edge);
+    let roles = tree_roles(edge, trees);
+    let detach = match roles.is_empty() {
+        true => Vec::new(),
+        false => detaching(&roles, get_vertices_fn).await?,
+    };
     let write = EdgeDelete {
         delete: delete.clone(),
         degree: degree_changes(edge),
+        detach,
     };
     delete_edge_fn(write).await.map_err(|e| match e {
         StoreError::Missing(key) if delete.contains(&key) => GraphError::EdgeMissing(edge.clone()),
@@ -487,10 +507,7 @@ where
             .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
         let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
         ancestors.push((*parent).clone());
-        let depth = ancestors.len();
-        let closure = (ancestors.iter().enumerate())
-            .map(|(i, ancestor)| closure_key(tree, ancestor, &label, depth - i, child))
-            .collect();
+        let closure = closure_items(tree, &ancestors, &label, child);
         attach.push(Attach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
@@ -500,6 +517,70 @@ where
         });
     }
     Ok(attach)
+}
+
+/// The closure items recording `child`, labelled `label`, below each of its `ancestors`.
+fn closure_items(
+    tree: &TreeName,
+    ancestors: &[VertexId],
+    label: &Label,
+    child: &VertexId,
+) -> Vec<Key> {
+    let depth = ancestors.len();
+    (ancestors.iter().enumerate())
+        .map(|(i, ancestor)| closure_key(tree, ancestor, label, depth - i, child))
+        .collect()
+}
+
+/// The detachments of the children in `roles` that hang under their parent through this edge,
+/// from one read of the children; refused if such a child has children.
+async fn detaching<G, GF>(
+    roles: &[(&TreeName, &VertexId, &VertexId)],
+    get_vertices_fn: G,
+) -> Result<Vec<Detach>, GraphError>
+where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
+    let children: BTreeSet<&VertexId> = roles.iter().map(|(_, _, child)| *child).collect();
+    let keys = children.iter().map(|id| vertex_key(id)).collect();
+    let read: HashMap<Key, Record> = get_vertices_fn(keys)
+        .await
+        .map_err(storage)?
+        .into_iter()
+        .collect();
+    let mut detach = Vec::new();
+    for (tree, parent, child) in roles {
+        // A missing child has no edge to remove; the delete reports it.
+        let Some(record) = read.get(&vertex_key(child)) else {
+            continue;
+        };
+        let ancestors = ancestors_in(child, record, tree)?;
+        // An edge added without this tree declared is not in it.
+        if ancestors.last() != Some(*parent) {
+            continue;
+        }
+        if record
+            .trees
+            .get(tree.as_str())
+            .is_some_and(|p| p.children > 0)
+        {
+            return Err(GraphError::TreeHasChildren(
+                (*tree).clone(),
+                (*child).clone(),
+            ));
+        }
+        let label =
+            Label::parse(&record.label).map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
+        detach.push(Detach {
+            tree: tree.as_str().to_owned(),
+            parent: vertex_key(parent),
+            child: vertex_key(child),
+            closure: closure_items(tree, &ancestors, &label, child),
+            ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
+        });
+    }
+    Ok(detach)
 }
 
 /// `vertex`'s edges in `direction`, of one label or all, with their properties.
@@ -714,11 +795,26 @@ mod tests {
             if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
                 return Err(StoreError::Missing(missing.clone()));
             }
+            for d in &write.detach {
+                let child = place(&items, &d.child, &d.tree);
+                if child.ancestors != d.ancestors || child.children > 0 {
+                    return Err(StoreError::Conflict);
+                }
+            }
             for (k, n) in write.degree {
                 record(items.get_mut(&k)).degree -= n;
             }
             for k in write.delete {
                 items.remove(&k);
+            }
+            for d in write.detach {
+                let child = &mut record(items.get_mut(&d.child)).trees;
+                child.entry(d.tree.clone()).or_default().ancestors.clear();
+                let parent = &mut record(items.get_mut(&d.parent)).trees;
+                parent.entry(d.tree).or_default().children -= 1;
+                for k in d.closure {
+                    items.remove(&k);
+                }
             }
             Ok(())
         }
@@ -882,10 +978,26 @@ mod tests {
         }
 
         async fn remove(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
-            remove_edge(&edge(source, label, target), |write| {
+            self.remove_in(&Trees::new(), source, label, target).await
+        }
+
+        async fn remove_in(
+            &self,
+            trees: &Trees,
+            source: &str,
+            label: &str,
+            target: &str,
+        ) -> Result<(), GraphError> {
+            let get = |keys| self.get_vertices(keys);
+            remove_edge(&edge(source, label, target), trees, get, |write| {
                 self.delete_edge(write)
             })
             .await
+        }
+
+        /// Removes the edge with the trees of [`trees`] declared.
+        async fn detach(&self, source: &str, label: &str, target: &str) -> Result<(), GraphError> {
+            self.remove_in(&trees(), source, label, target).await
         }
 
         async fn edges(
@@ -2169,6 +2281,152 @@ mod tests {
         assert_eq!(*store.0.borrow(), before);
     }
 
+    /// The plant with acme has_site north, north has_building hall, hall has_sensor m1 and m2
+    /// in the org tree.
+    async fn planted() -> Store {
+        let store = plant();
+        for (source, label, target) in [
+            ("acme", "has_site", "north"),
+            ("north", "has_building", "hall"),
+            ("hall", "has_sensor", "m1"),
+            ("hall", "has_sensor", "m2"),
+        ] {
+            store.attach(source, label, target).await.unwrap();
+        }
+        store
+    }
+
+    /// Given the planted tree, when hall has_sensor m1 is removed with org declared, then m1 has
+    /// no ancestors, hall counts one child, and every closure item of m1 is gone; the edge too.
+    #[tokio::test]
+    async fn detaching_a_leaf_removes_its_ancestors_and_closure_items() {
+        let store = planted().await;
+        store.detach("hall", "has_sensor", "m1").await.unwrap();
+
+        assert_eq!(store.place("m1", "org"), (vec![], 0));
+        assert_eq!(store.place("hall", "org"), (names(&["acme", "north"]), 1));
+        assert_eq!(
+            store.closure(),
+            [
+                "org#acme: building#002#hall",
+                "org#acme: sensor#003#m2",
+                "org#acme: site#001#north",
+                "org#hall: sensor#001#m2",
+                "org#north: building#001#hall",
+                "org#north: sensor#002#m2",
+            ]
+        );
+        assert_eq!(store.edges(Direction::In, "m1", None).await, []);
+        assert_eq!(store.degree("m1"), 0);
+    }
+
+    /// Given the planted tree, when north has_building hall is removed, then it is refused
+    /// (hall has children) and nothing changes.
+    #[tokio::test]
+    async fn a_vertex_with_children_is_not_detached() {
+        let store = planted().await;
+        let before = store.0.borrow().clone();
+        assert_eq!(
+            store.detach("north", "has_building", "hall").await,
+            Err(GraphError::TreeHasChildren(org(), v("hall")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given m1 detached from hall, when zeta has_sensor m1 is added, then m1 hangs under zeta
+    /// alone, with zeta's closure item only.
+    #[tokio::test]
+    async fn a_detached_leaf_attaches_elsewhere() {
+        let store = planted().await;
+        store.detach("hall", "has_sensor", "m1").await.unwrap();
+        store.attach("zeta", "has_sensor", "m1").await.unwrap();
+
+        assert_eq!(store.place("m1", "org"), (names(&["zeta"]), 0));
+        let of_m1: Vec<String> = (store.closure().into_iter())
+            .filter(|item| item.ends_with("#m1"))
+            .collect();
+        assert_eq!(of_m1, ["org#zeta: sensor#001#m1"]);
+    }
+
+    /// Given hall read as able to take m3 under north's ancestors, when m1, m2 and then hall
+    /// are detached between the read and the write of hall has_sensor m3, then that write is
+    /// refused as a conflict and writes nothing.
+    #[tokio::test]
+    async fn an_attach_whose_parent_was_detached_since_the_read_conflicts() {
+        let store = planted().await;
+        let e = edge("hall", "has_sensor", "m3");
+        let read = |keys| store.get_vertices(keys);
+        let write = |w| async {
+            for (source, label, target) in [
+                ("hall", "has_sensor", "m1"),
+                ("hall", "has_sensor", "m2"),
+                ("north", "has_building", "hall"),
+            ] {
+                store.detach(source, label, target).await.unwrap();
+            }
+            store.put_edge(w).await
+        };
+        let found = add_edge(&e, &Properties::new(), &trees(), read, write).await;
+
+        assert_eq!(found, Err(GraphError::Conflict));
+        assert_eq!(store.place("m3", "org"), (vec![], 0));
+        assert_eq!(store.place("hall", "org"), (vec![], 0));
+        assert_eq!(store.closure(), ["org#acme: site#001#north"]);
+    }
+
+    /// Given m1 moved under zeta, and hall has_sensor m1 added again without the tree declared,
+    /// between the read and the write of a detach of hall has_sensor m1, when that write runs,
+    /// then it is refused as a conflict.
+    #[tokio::test]
+    async fn a_detach_of_a_child_that_moved_since_the_read_conflicts() {
+        let store = planted().await;
+        let read = |keys| store.get_vertices(keys);
+        let write = |w| async {
+            store.detach("hall", "has_sensor", "m1").await.unwrap();
+            store.attach("zeta", "has_sensor", "m1").await.unwrap();
+            store.add("hall", "has_sensor", "m1").await.unwrap();
+            store.delete_edge(w).await
+        };
+        let e = edge("hall", "has_sensor", "m1");
+        let found = remove_edge(&e, &trees(), read, write).await;
+        assert_eq!(found, Err(GraphError::Conflict));
+        assert_eq!(store.place("m1", "org"), (names(&["zeta"]), 0));
+    }
+
+    /// Given the planted tree and zeta has_sensor m3 added without the tree declared, when that
+    /// edge and the tree edges are removed leaf first with org declared, then hall, m1 and m3
+    /// can be deleted and no item of theirs is left: no vertex, edge, place or closure item.
+    #[tokio::test]
+    async fn a_vertex_deleted_after_detaching_leaves_no_tree_state() {
+        let store = planted().await;
+        store.add("zeta", "has_sensor", "m3").await.unwrap();
+        store.detach("zeta", "has_sensor", "m3").await.unwrap();
+        for (source, label, target) in [
+            ("hall", "has_sensor", "m1"),
+            ("hall", "has_sensor", "m2"),
+            ("north", "has_building", "hall"),
+        ] {
+            store.detach(source, label, target).await.unwrap();
+        }
+        for id in ["hall", "m1", "m3"] {
+            store.delete(id, &Indexes::new()).await.unwrap();
+        }
+
+        let items = store.0.borrow();
+        let mentions = |id: &str| {
+            let id = format!("#{id}");
+            items
+                .keys()
+                .any(|k| k.pk.ends_with(&id) || k.sk.ends_with(&id))
+        };
+        for id in ["hall", "m1", "m3"] {
+            assert!(!mentions(id), "{id} left behind");
+        }
+        drop(items);
+        assert_eq!(store.closure(), ["org#acme: site#001#north"]);
+        assert_eq!(store.place("north", "org"), (names(&["acme"]), 0));
+    }
+
     /// Given storage reports a conflict with another write, then every write reports the
     /// retryable `Conflict`.
     #[tokio::test]
@@ -2186,8 +2444,9 @@ mod tests {
             add_edge(&e, &Properties::new(), &Trees::new(), read, |_| conflict()).await,
             Err(GraphError::Conflict)
         );
+        let read = |_| async { Ok(vec![]) };
         assert_eq!(
-            remove_edge(&e, |_| conflict()).await,
+            remove_edge(&e, &Trees::new(), read, |_| conflict()).await,
             Err(GraphError::Conflict)
         );
         assert_eq!(
