@@ -1735,3 +1735,104 @@ async fn descendants_beyond_one_query_page_are_all_read() {
     let expected: Vec<VertexId> = sensors.iter().map(|s| v(s)).collect();
     assert_eq!(found, expected);
 }
+
+/// Given things whose ids hold `#`, `%`, `|` and NUL or look like keys, age indexed both ways,
+/// in DynamoDB, when they are joined by edges in both directions and in the org tree, an edge
+/// and a vertex are updated, and a leaf is detached and deleted, then every read, index start
+/// and tree step returns exactly those ids.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn ids_with_key_characters_survive_every_operation() {
+    let (client, table) = shared_table("hostile-ids").await;
+    let indexes: Indexes = [(key("age"), IndexKind::Both)].into();
+    let odd = "%23|\0";
+    let things = [
+        ("a", "company", 1),
+        ("a#b", "site", 2),
+        ("O#x#y", "sensor", 3),
+        (odd, "sensor", 4),
+        ("V", "person", 5),
+    ];
+    for (id, label, age) in things {
+        let thing = vertex(id, label, &[("age", Value::Int(age))]);
+        add_vertex(&thing, &indexes, |w| put_vertex(&client, &table, w))
+            .await
+            .unwrap();
+    }
+    for e in [
+        edge("a", "has_site", "a#b"),
+        edge("a#b", "has_sensor", "O#x#y"),
+        edge("a#b", "has_sensor", odd),
+    ] {
+        attach(&client, &table, &e).await.unwrap();
+    }
+    let knows = edge("V", "knows", "a#b");
+    let weight = |w| props(&[("w", Value::Int(w))]);
+    add_with(&client, &table, &knows, &weight(1)).await.unwrap();
+    let changes = [(key("w"), Some(Value::Int(2)))].into();
+    update_edge(&knows, &changes, |w| db_update_edge(&client, &table, w))
+        .await
+        .unwrap();
+    update(
+        &client,
+        &table,
+        "O#x#y",
+        &[("age", Some(Value::Int(30)))],
+        &indexes,
+    )
+    .await
+    .unwrap();
+
+    let expected = EdgeWithProperties {
+        edge: knows.clone(),
+        properties: weight(2),
+    };
+    assert_eq!(
+        read_props(&client, &table, Direction::Out, "V", None).await,
+        vec![expected]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::In, "a#b", None).await,
+        vec![knows, edge("a", "has_site", "a#b")]
+    );
+    assert_eq!(
+        read(&client, &table, Direction::Out, "a#b", Some("has_sensor")).await,
+        vec![
+            edge("a#b", "has_sensor", odd),
+            edge("a#b", "has_sensor", "O#x#y")
+        ]
+    );
+    let ancestors = place(&client, &table, "O#x#y").await.ancestors;
+    assert_eq!(ancestors, [ns("a"), ns("a#b")]);
+    let expected = vertex("O#x#y", "sensor", &[("age", Value::Int(30))]);
+    assert_eq!(read_v(&client, &table, "O#x#y").await, Some(expected));
+
+    let run = async |traversal: Traversal| run_ids(&client, &table, &traversal).await;
+    let from = |id: &str| Traversal::v_unchecked([v(id)]);
+    let down = || from("a").descendants(org(), None);
+    assert_eq!(run(down()).await, [odd, "O#x#y", "a#b"].map(v));
+    let up = from("O#x#y").ancestors(org());
+    assert_eq!(run(up).await, ["a", "a#b"].map(v));
+    let thirty = Traversal::v_has(&indexes, key("age"), Value::Int(30)).unwrap();
+    assert_eq!(run(thirty).await, [v("O#x#y")]);
+    let older = Predicate::Gte(Value::Int(3));
+    let started = Traversal::v_has_where(&indexes, key("age"), older.clone()).unwrap();
+    let all = Traversal::v(things.map(|(id, ..)| v(id)));
+    assert_eq!(run(started).await, [odd, "O#x#y", "V"].map(v));
+    assert_eq!(
+        run(all.has_where(key("age"), older)).await,
+        [odd, "O#x#y", "V"].map(v)
+    );
+
+    detach(&client, &table, &edge("a#b", "has_sensor", odd))
+        .await
+        .unwrap();
+    let get = |k| db_get_vertex(&client, &table, k);
+    delete_vertex(&v(odd), &indexes, get, |w| {
+        db_delete_vertex(&client, &table, w)
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_v(&client, &table, odd).await, None);
+    assert_eq!(run(down()).await, ["O#x#y", "a#b"].map(v));
+}
