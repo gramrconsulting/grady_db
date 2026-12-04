@@ -1565,4 +1565,11 @@ async fn imported_vertices_carry_their_source_attributes() {
         *COMPANY
     );
     assert_eq!(found.len(), rows.len());
+    let current = "per kind: level partitions, sensor and formula queries, a GetItem per user";
+    cost(
+        "every imported vertex with its attributes",
+        &calls,
+        found.len(),
+        current,
+    );
 }
