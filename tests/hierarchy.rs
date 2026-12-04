@@ -5,6 +5,7 @@
 //! emulator/test.sh --test hierarchy; RUST_TEST_NOCAPTURE=1 in front shows the cost table.
 
 use std::cell::Cell;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +16,7 @@ use aws_smithy_json::deserialize::{json_token_iter, token::expect_document};
 use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::{
-    Edge, IndexKind, Indexes, Label, Properties, PropertyKey, Value, Vertex, VertexId,
+    Edge, IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
@@ -442,6 +443,21 @@ fn cost(query: &str, calls: &Calls, items: usize, current: &str) {
     );
 }
 
+/// Every vertex that is a hierarchy node: only nodes have a level.
+fn is_node() -> Predicate {
+    Predicate::Gte(Value::Int(i64::MIN))
+}
+
+fn sorted<T: Ord>(mut values: Vec<T>) -> Vec<T> {
+    values.sort();
+    values
+}
+
+/// Source ids as this run's vertex ids, sorted.
+fn vids<S: AsRef<str>>(sources: impl IntoIterator<Item = S>) -> Vec<VertexId> {
+    sorted(sources.into_iter().map(|s| vid(s.as_ref())).collect())
+}
+
 fn tally(kinds: impl IntoIterator<Item = String>) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for kind in kinds {
@@ -536,6 +552,30 @@ fn with_access(node: &str, reverse: &str) -> Vec<String> {
         .collect()
 }
 
+/// The company node and every node below it.
+fn company_nodes() -> Vec<String> {
+    let company = COMPANY.as_str();
+    [company.to_owned()]
+        .into_iter()
+        .chain(subtree(company))
+        .collect()
+}
+
+/// The direct children of \`node\` by an edge sort-key prefix (\`has_\` or \`has_<label>#\`);
+/// \`has_sensor\` edges share the prefix and are dropped.
+fn children(node: &str, prefix: &str) -> Vec<String> {
+    let rows = query(node, prefix).into_iter().map(sk);
+    let rows = rows.filter(|s| !s.starts_with("has_sensor#"));
+    rows.map(|s| target(s).to_owned()).collect()
+}
+
+/// The candidate with the largest measure, ties to the smallest id: subjects are picked by
+/// structure, never by name.
+fn most<T: Ord>(candidates: &[String], measure: impl Fn(&str) -> T) -> String {
+    let key = |c: &&String| (measure(c), Reverse((*c).clone()));
+    candidates.iter().max_by_key(key).unwrap().clone()
+}
+
 // ---- Comparison with the current design ----
 
 /// Given the company imported, when everything connected to it is walked, then every vertex label
@@ -611,5 +651,207 @@ async fn imported_counts_match_the_source_per_kind() {
         &calls,
         vertices.len() + edges.len(),
         current,
+    );
+}
+
+/// Given the company, when the node with the most children is asked for its children, and for
+/// those of its most common child type, then the graph returns what the current design's edge
+/// sort-key prefix query returns.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn children_match_the_edge_prefix_query() {
+    imported();
+    let client = &emulator_client().await;
+    let parent = most(&company_nodes(), |n| children(n, "has_").len());
+    let verbs = children(&parent, "has_").into_iter().map(|child| {
+        let row = query(&parent, "has_")
+            .into_iter()
+            .find(|r| target(sk(r)) == child);
+        sk(row.unwrap()).split('#').next().unwrap().to_owned()
+    });
+    let verbs: Vec<String> = tally(verbs).into_keys().collect();
+    let verb = most(&verbs, |v| children(&parent, &format!("{v}#")).len());
+
+    let (all, typed) = (Calls::default(), Calls::default());
+    // out(None) also reaches sensors and formulas; only nodes have a level.
+    let every = Traversal::v([vid(&parent)])
+        .out(None)
+        .has_where(key("level"), is_node());
+    let every = sorted(run!(traversal::ids, &every, client, &all));
+    let of_type = Traversal::v([vid(&parent)]).out(label(&verb));
+    let of_type = sorted(run!(traversal::ids, &of_type, client, &typed));
+
+    assert_eq!(every, vids(children(&parent, "has_")));
+    assert_eq!(of_type, vids(children(&parent, &format!("{verb}#"))));
+    assert!(!of_type.is_empty());
+    cost(
+        "children of a node",
+        &all,
+        every.len(),
+        "1 Query (sk prefix has_)",
+    );
+    cost(
+        "children of one type",
+        &typed,
+        of_type.len(),
+        "1 Query (sk prefix has_<label>#)",
+    );
+}
+
+/// Given the company, when the subtree of the company and of the inner node with the most
+/// descendants are walked down the tree edges, then they hold the nodes the current design's
+/// per-level GSI queries on the path prefix find.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn subtrees_match_the_level_partition_queries() {
+    imported();
+    let client = &emulator_client().await;
+    let company = COMPANY.clone();
+    let inner: Vec<String> = subtree(&company);
+    let inner = most(&inner, |n| subtree(n).len());
+    for (what, node) in [
+        ("subtree of the company", company),
+        ("subtree of an inner node", inner),
+    ] {
+        let calls = Calls::default();
+        let down = |b: traversal::Body| b.out(None).has_where(key("level"), is_node());
+        let walk = Traversal::v([vid(&node)]).repeat_emit(down, 9);
+        let found = sorted(run!(traversal::ids, &walk, client, &calls));
+        assert_eq!(found, vids(subtree(&node)), "{what}");
+        let current = format!("{} GSI Queries, one per level below", 9 - level(&node));
+        cost(what, &calls, found.len(), &current);
+    }
+}
+
+/// Given the company, when the deepest node is walked up the tree edges, then it reaches the
+/// ancestors the current design reads off the node's materialized path, up to the company.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn ancestors_match_the_materialized_path() {
+    imported();
+    let client = &emulator_client().await;
+    let deepest = most(&company_nodes(), level);
+    let segments: Vec<&str> = path(get_item(&deepest)).split('|').collect();
+    let from = segments
+        .iter()
+        .position(|s| *s == COMPANY.as_str())
+        .unwrap();
+    let expected = vids(&segments[from..segments.len() - 1]);
+
+    let calls = Calls::default();
+    let up = |b: traversal::Body| b.in_(None).has_where(key("level"), is_node());
+    let walk = Traversal::v([vid(&deepest)]).repeat_emit(up, 9);
+    let found = sorted(run!(traversal::ids, &walk, client, &calls));
+
+    assert_eq!(found, expected);
+    assert!(!found.is_empty());
+    cost(
+        "ancestors of the deepest node",
+        &calls,
+        found.len(),
+        "1 GetItem (path on the row)",
+    );
+}
+
+/// Given the company, when the active sensors under the inner node with the most of them are
+/// gathered through the tree, then they are those the current design's company sensor
+/// partition holds under the node's path.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn sensors_under_a_subtree_match_the_sensor_partition() {
+    imported();
+    let client = &emulator_client().await;
+    let node = most(&subtree(&COMPANY), |n| sensors_under(n).len());
+    let expected = vids(sensors_under(&node).into_iter().map(pk));
+
+    // No emit-first repeat or union: the node's own sensors take a second traversal.
+    let calls = Calls::default();
+    let down = |b: traversal::Body| b.out(None).has_where(key("level"), is_node());
+    let below = Traversal::v([vid(&node)]).repeat_emit(down, 9);
+    let mut found = run!(
+        traversal::ids,
+        &below.out(label("has_sensor")),
+        client,
+        &calls
+    );
+    let own = Traversal::v([vid(&node)]).out(label("has_sensor"));
+    found.extend(run!(traversal::ids, &own, client, &calls));
+    let found = sorted(found);
+
+    assert_eq!(found, expected);
+    assert!(!found.is_empty());
+    let current = "1 GSI Query (company sensor partition, path prefix)";
+    cost(
+        "active sensors under a subtree",
+        &calls,
+        found.len(),
+        current,
+    );
+}
+
+/// Given the company, when its incoming access edges are followed per kind, then they come from
+/// the users the current design's reverse user-edge keys list for the company.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn users_per_access_kind_match_the_reverse_keys() {
+    imported();
+    let client = &emulator_client().await;
+    let company = COMPANY.as_str();
+    let calls = Calls::default();
+    let mut users = 0;
+    for (verb, reverse) in REVERSE {
+        let found = Traversal::v([vid(company)]).in_(label(verb));
+        let found = sorted(run!(traversal::ids, &found, client, &calls));
+        assert_eq!(found, vids(with_access(company, reverse)), "{verb}");
+        users += found.len();
+    }
+    if users == 0 {
+        println!("note: no user has an access edge onto {company} itself");
+    }
+    cost(
+        "users per access kind",
+        &calls,
+        users,
+        "1 GSI Query per kind",
+    );
+}
+
+/// Given name equality-indexed and level range-indexed, when the deepest node's name is looked
+/// up and levels 3 and 4 are asked for, then the index starts find what loading the company's
+/// level and sensor partitions and filtering finds.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn index_lookups_match_the_level_partitions() {
+    imported();
+    let client = &emulator_client().await;
+    let company = COMPANY.as_str();
+    let name = text(get_item(&most(&company_nodes(), level)), "name").unwrap();
+    let rows = company_nodes().into_iter().map(|n| get_item(&n));
+    let rows = rows.chain(sensors_under(company));
+    let named = vids(rows.filter(|r| text(r, "name") == Some(name)).map(pk));
+    let top = path(get_item(company));
+    let levels = [3, 4]
+        .into_iter()
+        .flat_map(|d| query_gsi(&format!("HN{d}"), top));
+    let levels = levels.filter(|i| text(i, "type") == Some("node") && below(path(i), top));
+    let levels = vids(levels.map(pk));
+
+    let (by_name, by_level) = (Calls::default(), Calls::default());
+    let lookup = Traversal::v_has(&indexes(), key("name"), Value::Str(name.into())).unwrap();
+    let found_named = sorted(run!(traversal::ids, &lookup, client, &by_name));
+    let between = Predicate::Between(Value::Int(3), Value::Int(5));
+    let range = Traversal::v_has_where(&indexes(), key("level"), between).unwrap();
+    let found_levels = sorted(run!(traversal::ids, &range, client, &by_level));
+
+    assert_eq!(found_named, named);
+    assert_eq!(found_levels, levels);
+    assert!(!found_named.is_empty() && !found_levels.is_empty());
+    let scan = "no name index: search items, or load the company and filter";
+    cost("a node by name", &by_name, found_named.len(), scan);
+    cost(
+        "nodes of levels 3 and 4",
+        &by_level,
+        found_levels.len(),
+        "2 GSI Queries",
     );
 }
