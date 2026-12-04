@@ -147,6 +147,13 @@ pub struct Edge {
     pub target: VertexId,
 }
 
+/// An edge with its properties. Its identity is `edge` alone: properties never tell edges apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeWithProperties {
+    pub edge: Edge,
+    pub properties: Properties,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Out,

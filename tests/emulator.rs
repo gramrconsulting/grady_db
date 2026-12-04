@@ -12,12 +12,12 @@ use aws_sdk_dynamodb::types::{
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 use graph_ddb::domain::{
-    Direction, Edge, IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex,
-    VertexId,
+    Direction, Edge, EdgeWithProperties, IndexKind, Indexes, Label, Predicate, Properties,
+    PropertyKey, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
     delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, put_edge,
-    put_vertex, query_prefix, query_range, update_vertex as db_update_vertex,
+    put_vertex, query_edges, query_prefix, query_range, update_vertex as db_update_vertex,
 };
 use graph_ddb::keys::{
     EdgeWrite, Key, VertexDelete, VertexUpdate, edge_key, range_key, vertex_key,
@@ -107,10 +107,16 @@ fn edge(source: &str, label: &str, target: &str) -> Edge {
 }
 
 async fn add(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
-    add_edge(e, &Properties::new(), |write| {
-        put_edge(client, table, write)
-    })
-    .await
+    add_with(client, table, e, &Properties::new()).await
+}
+
+async fn add_with(
+    client: &Client,
+    table: &str,
+    e: &Edge,
+    properties: &Properties,
+) -> Result<(), GraphError> {
+    add_edge(e, properties, |write| put_edge(client, table, write)).await
 }
 
 /// A vertex's edges, sorted: result order is unspecified.
@@ -121,14 +127,33 @@ async fn read(
     vertex: &str,
     label: Option<&str>,
 ) -> Vec<Edge> {
+    let found = read_props(client, table, direction, vertex, label).await;
+    found.into_iter().map(|e| e.edge).collect()
+}
+
+/// A vertex's edges with their properties, sorted by edge: result order is unspecified.
+async fn read_props(
+    client: &Client,
+    table: &str,
+    direction: Direction,
+    vertex: &str,
+    label: Option<&str>,
+) -> Vec<EdgeWithProperties> {
     let label = label.map(|l| Label::parse(l).unwrap());
     let mut found = edges(direction, &v(vertex), label.as_ref(), |p| {
-        query_prefix(client, table, p)
+        query_edges(client, table, p)
     })
     .await
     .unwrap();
-    found.sort();
+    found.sort_by(|a, b| a.edge.cmp(&b.edge));
     found
+}
+
+fn props(properties: &[(&str, Value)]) -> Properties {
+    properties
+        .iter()
+        .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+        .collect()
 }
 
 /// The ids a traversal ends on, sorted: result order is unspecified.
@@ -241,6 +266,43 @@ async fn edges_are_stored_and_read_from_both_ends() {
     assert_eq!(
         read(&client, &table, Direction::In, "alice", None).await,
         vec![]
+    );
+}
+
+/// Given alice knows bob (since 2020, close, note "a#b") and likes carol with no properties in
+/// DynamoDB, when each end is asked, then both ends return the properties from the one query.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn edge_properties_are_read_from_both_ends() {
+    let (client, table) = people("edge-props").await;
+    let knows = EdgeWithProperties {
+        edge: edge("alice", "knows", "bob"),
+        properties: props(&[
+            ("since", Value::Int(2020)),
+            ("close", Value::Bool(true)),
+            ("note", Value::Str("a#b".into())),
+        ]),
+    };
+    let likes = EdgeWithProperties {
+        edge: edge("alice", "likes", "carol"),
+        properties: Properties::new(),
+    };
+    add_with(&client, &table, &knows.edge, &knows.properties)
+        .await
+        .unwrap();
+    add(&client, &table, &likes.edge).await.unwrap();
+
+    assert_eq!(
+        read_props(&client, &table, Direction::Out, "alice", None).await,
+        vec![knows.clone(), likes.clone()]
+    );
+    assert_eq!(
+        read_props(&client, &table, Direction::In, "bob", None).await,
+        vec![knows]
+    );
+    assert_eq!(
+        read_props(&client, &table, Direction::In, "carol", None).await,
+        vec![likes]
     );
 }
 
@@ -606,8 +668,8 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
     );
 }
 
-/// Given a vertex whose out-edges exceed one 1 MB query page, when they are read,
-/// then all of them come back.
+/// Given a vertex whose out-edges, each with a property, exceed one 1 MB query page,
+/// when they are read, then all of them come back with their properties.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn edges_beyond_one_query_page_are_all_read() {
@@ -616,12 +678,19 @@ async fn edges_beyond_one_query_page_are_all_read() {
     let targets: Vec<String> = (0..1500)
         .map(|i| format!("{i:04}{}", "t".repeat(990)))
         .collect();
+    // The rank is the target's first four digits.
+    let rank = |target: &str| target[..4].parse::<i64>().unwrap();
     for chunk in targets.chunks(25) {
         let writes = chunk.iter().map(|target| {
             let key = edge_key(Direction::Out, &edge("hub", "links", target));
+            let props = [(
+                "rank".to_owned(),
+                AttributeValue::N(rank(target).to_string()),
+            )];
             let put = PutRequest::builder()
                 .item("pk", AttributeValue::S(key.pk))
                 .item("sk", AttributeValue::S(key.sk))
+                .item("props", AttributeValue::M(props.into()))
                 .build()
                 .unwrap();
             WriteRequest::builder().put_request(put).build()
@@ -647,10 +716,14 @@ async fn edges_beyond_one_query_page_are_all_read() {
         "the data must span several pages for this test to mean anything"
     );
 
-    let got = read(&client, &table, Direction::Out, "hub", Some("links")).await;
+    let got = read_props(&client, &table, Direction::Out, "hub", Some("links")).await;
 
-    let got: Vec<&str> = got.iter().map(|e| e.target.as_str()).collect();
-    assert_eq!(got, targets);
+    let ids: Vec<&str> = got.iter().map(|e| e.edge.target.as_str()).collect();
+    assert_eq!(ids, targets);
+    for e in &got {
+        let expected = props(&[("rank", Value::Int(rank(e.edge.target.as_str())))]);
+        assert_eq!(e.properties, expected);
+    }
 }
 
 /// Given alice knows bob and carol, who both know dave the robot, in DynamoDB,

@@ -29,6 +29,13 @@ pub struct Record {
     pub revision: u64,
 }
 
+/// An edge item as stored: its key and the edge's properties, not yet validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeItem {
+    pub key: Key,
+    pub properties: BTreeMap<String, Value>,
+}
+
 /// One atomic write: both `put` keys are new and each carries `properties`, and each `degree`
 /// vertex exists and its degree grows by the count.
 #[derive(Debug, Clone, PartialEq, Eq)]

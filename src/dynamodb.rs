@@ -13,7 +13,7 @@ use aws_sdk_dynamodb::types::{
 
 use crate::domain::Value;
 use crate::keys::{
-    EdgeDelete, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeItem, EdgeWrite, Key, KeyRange, Record, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -129,19 +129,44 @@ pub async fn delete_edge(
     })
 }
 
+fn prefix_query(client: &Client, table: &str, prefix: Key) -> QueryFluentBuilder {
+    client
+        .query()
+        .table_name(table)
+        .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
+        .expression_attribute_values(":pk", AttributeValue::S(prefix.pk))
+        .expression_attribute_values(":sk", AttributeValue::S(prefix.sk))
+}
+
 /// Every key in the partition whose sort key starts with the prefix, across all pages.
 pub async fn query_prefix(
     client: &Client,
     table: &str,
     prefix: Key,
 ) -> Result<Vec<Key>, StoreError> {
-    let query = client
-        .query()
-        .table_name(table)
-        .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
-        .expression_attribute_values(":pk", AttributeValue::S(prefix.pk))
-        .expression_attribute_values(":sk", AttributeValue::S(prefix.sk));
-    query_keys(query).await
+    query_keys(prefix_query(client, table, prefix)).await
+}
+
+/// Every edge item in the partition whose sort key starts with the prefix, with its
+/// properties, across all pages.
+pub async fn query_edges(
+    client: &Client,
+    table: &str,
+    prefix: Key,
+) -> Result<Vec<EdgeItem>, StoreError> {
+    let items = query_items(prefix_query(client, table, prefix)).await?;
+    items
+        .iter()
+        .map(|item| {
+            let properties = item.get("props").and_then(props_of);
+            let properties = properties
+                .ok_or_else(|| StoreError::Other(format!("malformed edge item: {item:?}")))?;
+            Ok(EdgeItem {
+                key: key_of(item)?,
+                properties,
+            })
+        })
+        .collect()
 }
 
 /// Every key in the partition whose sort key lies in the range, across all pages.
@@ -170,26 +195,38 @@ pub async fn query_range(
     query_keys(query).await
 }
 
-/// The keys of every item a query matches, following every page.
-async fn query_keys(query: QueryFluentBuilder) -> Result<Vec<Key>, StoreError> {
-    let items = query
+type Item = HashMap<String, AttributeValue>;
+
+/// Every item a query matches, following every page.
+async fn query_items(query: QueryFluentBuilder) -> Result<Vec<Item>, StoreError> {
+    query
         .into_paginator()
         .items()
         .send()
         .collect::<Result<Vec<_>, _>>()
         .await
-        .map_err(other)?;
-    items
-        .into_iter()
-        .map(|item| {
-            let s = |name| item.get(name).and_then(|v| v.as_s().ok()).cloned();
-            match (s("pk"), s("sk")) {
-                (Some(pk), Some(sk)) => Ok(Key { pk, sk }),
-                _ => Err(StoreError::Other(format!(
-                    "item without string pk and sk: {item:?}"
-                ))),
-            }
-        })
+        .map_err(other)
+}
+
+/// The keys of every item a query matches, following every page.
+async fn query_keys(query: QueryFluentBuilder) -> Result<Vec<Key>, StoreError> {
+    query_items(query).await?.iter().map(key_of).collect()
+}
+
+fn key_of(item: &Item) -> Result<Key, StoreError> {
+    let s = |name| item.get(name).and_then(|v| v.as_s().ok()).cloned();
+    match (s("pk"), s("sk")) {
+        (Some(pk), Some(sk)) => Ok(Key { pk, sk }),
+        _ => Err(StoreError::Other(format!(
+            "item without string pk and sk: {item:?}"
+        ))),
+    }
+}
+
+/// A stored `props` map; `None` if it is not a map of supported values.
+fn props_of(attr: &AttributeValue) -> Option<BTreeMap<String, Value>> {
+    (attr.as_m().ok()?.iter())
+        .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
         .collect()
 }
 
@@ -386,13 +423,7 @@ pub async fn get_vertex(
     };
     let record = || {
         let label = item.get("label")?.as_s().ok()?.clone();
-        let properties = item
-            .get("props")?
-            .as_m()
-            .ok()?
-            .iter()
-            .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
-            .collect::<Option<_>>()?;
+        let properties = props_of(item.get("props")?)?;
         let number = |name| item.get(name)?.as_n().ok()?.parse().ok();
         let (degree, revision) = (number("degree")?, number("revision")?);
         Some(Record {

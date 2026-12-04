@@ -11,7 +11,7 @@ use crate::domain::{Direction, Indexes, Label, Predicate, PropertyKey, Value, Ve
 use crate::keys::{
     Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key, vertex_from_range_key,
 };
-use crate::logic::{GraphError, StoreError, edges, get_vertex, storage};
+use crate::logic::{GraphError, StoreError, edge_ids, get_vertex, storage};
 
 /// Storage calls in flight at once while a frontier is expanded or loaded.
 const CONCURRENCY: usize = 16;
@@ -269,7 +269,7 @@ where
         .flat_map(|vertex| directions.iter().map(move |direction| (vertex, *direction)));
     let neighbours: HashMap<(&VertexId, usize), Vec<VertexId>> = stream::iter(lookups)
         .map(|(vertex, direction)| async move {
-            let found = edges(direction, vertex, label, query_prefix_fn).await?;
+            let found = edge_ids(direction, vertex, label, query_prefix_fn).await?;
             let ids = found.into_iter().map(|edge| match direction {
                 Direction::Out => edge.target,
                 Direction::In => edge.source,

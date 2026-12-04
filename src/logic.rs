@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 
 use crate::domain::{
-    Direction, Edge, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Predicate, Properties, PropertyKey, Value,
+    Vertex, VertexId,
 };
 
 use crate::keys::{
-    END, EdgeDelete, EdgeWrite, Key, Record, VertexDelete, VertexUpdate, VertexWrite,
+    END, EdgeDelete, EdgeItem, EdgeWrite, Key, Record, VertexDelete, VertexUpdate, VertexWrite,
     edge_from_key, edge_key, edge_prefix, index_key, range_key, vertex_key,
 };
 
@@ -39,6 +40,8 @@ pub enum GraphError {
     NotIndexed(PropertyKey),
     #[error("predicate {0:?} cannot be answered from the range index")]
     NotRangeIndexable(Predicate),
+    #[error("the stored item of edge {0:?} has an invalid property key")]
+    CorruptEdge(Edge),
     #[error("edge {0:?} already exists")]
     EdgeExists(Edge),
     #[error("edge {0:?} does not exist")]
@@ -333,9 +336,36 @@ fn degree_changes(edge: &Edge) -> Vec<(Key, u64)> {
     }
 }
 
-/// `vertex`'s edges in `direction`, of one label or all. `query_prefix_fn` returns every
-/// key in the partition whose sort key starts with the prefix.
+/// `vertex`'s edges in `direction`, of one label or all, with their properties.
+/// `query_edges_fn` returns every edge item in the partition whose sort key starts with the prefix.
 pub async fn edges<F, Fut>(
+    direction: Direction,
+    vertex: &VertexId,
+    label: Option<&Label>,
+    query_edges_fn: F,
+) -> Result<Vec<EdgeWithProperties>, GraphError>
+where
+    F: FnOnce(Key) -> Fut,
+    Fut: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+{
+    query_edges_fn(edge_prefix(direction, vertex, label))
+        .await
+        .map_err(storage)?
+        .into_iter()
+        .map(|item| {
+            let edge = edge_of(direction, item.key)?;
+            let corrupt = |_| GraphError::CorruptEdge(edge.clone());
+            let properties = (item.properties.into_iter())
+                .map(|(k, v)| Ok((PropertyKey::parse(&k).map_err(corrupt)?, v)))
+                .collect::<Result<_, GraphError>>()?;
+            Ok(EdgeWithProperties { edge, properties })
+        })
+        .collect()
+}
+
+/// Like [`edges`], but identities only, from bare keys: what traversals need.
+/// `query_prefix_fn` returns every key in the partition whose sort key starts with the prefix.
+pub(crate) async fn edge_ids<F, Fut>(
     direction: Direction,
     vertex: &VertexId,
     label: Option<&Label>,
@@ -349,8 +379,12 @@ where
         .await
         .map_err(storage)?
         .into_iter()
-        .map(|key| edge_from_key(direction, &key).ok_or(GraphError::CorruptKey(key)))
+        .map(|key| edge_of(direction, key))
         .collect()
+}
+
+fn edge_of(direction: Direction, key: Key) -> Result<Edge, GraphError> {
+    edge_from_key(direction, &key).ok_or(GraphError::CorruptKey(key))
 }
 
 #[cfg(test)]
@@ -487,6 +521,22 @@ mod tests {
                 .collect())
         }
 
+        async fn query_edges(&self, prefix: Key) -> Result<Vec<EdgeItem>, StoreError> {
+            let items = self.0.borrow();
+            let edge = |(key, item): (&Key, &Item)| match item {
+                Item::Edge(properties) => Some(EdgeItem {
+                    key: key.clone(),
+                    properties: properties.clone(),
+                }),
+                _ => None,
+            };
+            Ok(items
+                .iter()
+                .filter(|(k, _)| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
+                .filter_map(edge)
+                .collect())
+        }
+
         async fn query_range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
             let items = self.0.borrow();
             Ok(items
@@ -585,14 +635,24 @@ mod tests {
             vertex: &str,
             label: Option<&str>,
         ) -> Vec<Edge> {
+            let found = self.edges_with(direction, vertex, label).await;
+            found.into_iter().map(|e| e.edge).collect()
+        }
+
+        /// A vertex's edges with their properties, sorted by edge: result order is unspecified.
+        async fn edges_with(
+            &self,
+            direction: Direction,
+            vertex: &str,
+            label: Option<&str>,
+        ) -> Vec<EdgeWithProperties> {
             let label = label.map(|l| Label::parse(l).unwrap());
             let mut found = edges(direction, &v(vertex), label.as_ref(), |p| {
-                self.query_prefix(p)
+                self.query_edges(p)
             })
             .await
             .unwrap();
-            // Result order is unspecified.
-            found.sort();
+            found.sort_by(|a, b| a.edge.cmp(&b.edge));
             found
         }
     }
@@ -1036,6 +1096,57 @@ mod tests {
         assert_eq!(stored_on(&store, "V#bob", "I#knows#alice"), expected);
     }
 
+    fn with(e: Edge, properties: &[(&str, Value)]) -> EdgeWithProperties {
+        EdgeWithProperties {
+            edge: e,
+            properties: props(properties),
+        }
+    }
+
+    /// Given alice knows bob since 2020 and alice likes carol with no properties, when each
+    /// end is asked, then knows comes back with since 2020 from both ends and likes with none.
+    #[tokio::test]
+    async fn edge_properties_are_read_from_both_ends() {
+        let store = people();
+        let since = [("since", Value::Int(2020))];
+        store
+            .add_with("alice", "knows", "bob", &since)
+            .await
+            .unwrap();
+        store.add("alice", "likes", "carol").await.unwrap();
+
+        let knows = with(edge("alice", "knows", "bob"), &since);
+        let likes = with(edge("alice", "likes", "carol"), &[]);
+        assert_eq!(
+            store.edges_with(Direction::Out, "alice", None).await,
+            [knows.clone(), likes.clone()]
+        );
+        assert_eq!(store.edges_with(Direction::In, "bob", None).await, [knows]);
+        assert_eq!(
+            store.edges_with(Direction::In, "carol", None).await,
+            [likes]
+        );
+    }
+
+    /// Given alice knows bob since 2020 and close, when it is removed and added again with
+    /// weight 3 only, then both ends see weight 3 and nothing of the old properties.
+    #[tokio::test]
+    async fn a_re_added_edge_has_only_its_new_properties() {
+        let store = people();
+        let old = [("since", Value::Int(2020)), ("close", Value::Bool(true))];
+        store.add_with("alice", "knows", "bob", &old).await.unwrap();
+        store.remove("alice", "knows", "bob").await.unwrap();
+        let new = [("weight", Value::Int(3))];
+        store.add_with("alice", "knows", "bob", &new).await.unwrap();
+
+        let expected = [with(edge("alice", "knows", "bob"), &new)];
+        assert_eq!(
+            store.edges_with(Direction::Out, "alice", None).await,
+            expected
+        );
+        assert_eq!(store.edges_with(Direction::In, "bob", None).await, expected);
+    }
+
     /// Given alice knows bob since 2020, when it is added again since 1999, or an edge with
     /// properties to the missing zed is added, then both are refused and no property is written.
     #[tokio::test]
@@ -1404,11 +1515,29 @@ mod tests {
             pk: "V#alice".into(),
             sk: "O#knows".into(),
         };
+        let item = EdgeItem {
+            key: bad.clone(),
+            properties: BTreeMap::new(),
+        };
         let got = edges(Direction::Out, &v("alice"), None, |_| async {
-            Ok(vec![bad.clone()])
+            Ok(vec![item])
         })
         .await;
         assert_eq!(got, Err(GraphError::CorruptKey(bad.clone())));
+    }
+
+    #[tokio::test]
+    async fn a_stored_edge_with_an_invalid_property_key_is_reported() {
+        let e = edge("alice", "knows", "bob");
+        let item = EdgeItem {
+            key: edge_key(Direction::Out, &e),
+            properties: [("a#b".to_owned(), Value::Int(1))].into(),
+        };
+        let got = edges(Direction::Out, &v("alice"), None, |_| async {
+            Ok(vec![item])
+        })
+        .await;
+        assert_eq!(got, Err(GraphError::CorruptEdge(e)));
     }
 
     /// Given storage reports a conflict with another write, then every write reports the
