@@ -1829,13 +1829,44 @@ mod tests {
         assert_eq!(calls.take(), [0; 7]);
     }
 
-    /// The write futures can move to another thread, as a server's handlers need.
+    /// Given a handle over the memory storage, whose ports return `Send` futures, when any
+    /// write or terminal is called, then its future is `Send`; the handle itself is `Send` and
+    /// `Sync`, so an `Arc<Graph>` serves tasks spawned on a multi-threaded runtime.
     #[test]
-    fn write_futures_are_send() {
-        fn send<T: Send>(_: T) {}
+    fn every_future_of_the_handle_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+        fn shared<T: Send + Sync>() {}
+        shared::<Graph>();
+        shared::<Storage>();
         let g = Graph::builder().storage(Memory::new().storage()).build();
-        send(g.add_vertex("a", "person", [] as [(&str, Value); 0]));
-        send(g.remove_edge("a", "knows", "b"));
+        let none: [(&str, Value); 0] = [];
+        let unset: [(&str, Option<Value>); 0] = [];
+        assert_send(g.add_vertex("a", "person", none.clone()));
+        assert_send(g.get_vertex("a"));
+        assert_send(g.update_vertex("a", unset.clone()));
+        assert_send(g.delete_vertex("a"));
+        assert_send(g.add_edge("a", "knows", "b", none));
+        assert_send(g.update_edge("a", "knows", "b", unset));
+        assert_send(g.remove_edge("a", "knows", "b"));
+        let on_vertices = || g.v(["a"]).out("knows");
+        let on_edges = || g.v(["a"]).out_e("knows");
+        assert_send(on_vertices().ids());
+        assert_send(on_vertices().vertices());
+        assert_send(on_edges().edges());
+        assert_send(on_vertices().paths());
+        assert_send(on_edges().paths());
+        assert_send(on_vertices().count());
+        assert_send(on_edges().count());
+        assert_send(on_vertices().values("name"));
+        assert_send(on_edges().values("since"));
+        assert_send(on_vertices().value_rows(["name"]));
+        assert_send(on_edges().value_rows(["since"]));
+        assert_send(on_vertices().group_count());
+        assert_send(on_edges().group_count());
+        assert_send(on_vertices().group_count_by_label());
+        assert_send(on_edges().group_count_by_label());
+        assert_send(on_vertices().group_count_by("name"));
+        assert_send(on_edges().group_count_by("since"));
     }
 
     /// Given the fixture, then each repeat form reaches the core form with the same results

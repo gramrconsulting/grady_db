@@ -15,7 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 
 pub use crate::domain::Labels;
 use crate::domain::{
@@ -1019,6 +1020,24 @@ fn distinct<'a>(ids: impl IntoIterator<Item = &'a VertexId>) -> Vec<&'a VertexId
     ids
 }
 
+/// Runs `call` on every input, at most [`CONCURRENCY`] at once; the outputs come in any order.
+/// Inputs collected up front and a plain poll loop keep the future `Send`; stream closures over
+/// borrowed items do not ("implementation of `FnOnce` is not general enough").
+async fn bounded<I, T, E, F, Fut>(inputs: Vec<I>, call: F) -> Result<Vec<T>, E>
+where
+    F: Fn(I) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    let mut inputs = inputs.into_iter();
+    let mut running: FuturesUnordered<Fut> = inputs.by_ref().take(CONCURRENCY).map(&call).collect();
+    let mut outputs = Vec::new();
+    while let Some(output) = running.next().await {
+        outputs.push(output?);
+        running.extend(inputs.next().map(&call));
+    }
+    Ok(outputs)
+}
+
 /// Reads the vertices of `ids` that are not cached yet, each once, in batches of distinct ids.
 async fn load<'a, G, GF>(
     cache: &mut Cache,
@@ -1032,11 +1051,11 @@ where
     let missing: Vec<&VertexId> = (distinct(ids).into_iter())
         .filter(|id| !cache.vertices.contains_key(*id))
         .collect();
-    let read: Vec<Vec<_>> = stream::iter(missing.chunks(BATCH_SIZE))
-        .map(|batch| get_vertices(batch, get_vertices_fn))
-        .buffer_unordered(CONCURRENCY)
-        .try_collect()
-        .await?;
+    let batches = missing.chunks(BATCH_SIZE).map(<[_]>::to_vec).collect();
+    let read = bounded(batches, |batch: Vec<&VertexId>| async move {
+        get_vertices(&batch, get_vertices_fn).await
+    })
+    .await?;
     for (id, found) in read.into_iter().flatten() {
         let (vertex, ancestry) = found.unzip();
         cache
@@ -1060,7 +1079,7 @@ where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
-    let lookups = distinct(frontier.iter().map(|(id, _)| id))
+    let lookups: Vec<(&VertexId, Direction, Key)> = distinct(frontier.iter().map(|(id, _)| id))
         .into_iter()
         .flat_map(|vertex| directions.iter().map(move |direction| (vertex, *direction)))
         .flat_map(|(vertex, direction)| {
@@ -1068,15 +1087,13 @@ where
             prefixes
                 .into_iter()
                 .map(move |prefix| (vertex, direction, prefix))
-        });
-    let queried: Vec<((&VertexId, usize), Vec<EdgeWithProperties>)> = stream::iter(lookups)
-        .map(|(vertex, direction, prefix)| async move {
-            let edges = logic::edges_under(direction, prefix, query_edges_fn).await?;
-            Ok::<_, GraphError>(((vertex, direction as usize), edges))
         })
-        .buffer_unordered(CONCURRENCY)
-        .try_collect()
-        .await?;
+        .collect();
+    let queried = bounded(lookups, |(vertex, direction, prefix)| async move {
+        let edges = logic::edges_under(direction, prefix, query_edges_fn).await?;
+        Ok::<_, GraphError>(((vertex, direction as usize), edges))
+    })
+    .await?;
     // Distinct labels have disjoint prefixes, so no edge is found twice.
     let mut found: HashMap<(&VertexId, usize), Vec<EdgeWithProperties>> = HashMap::new();
     for (lookup, edges) in queried {
@@ -1147,12 +1164,8 @@ where
         .filter(|(key, _)| !cache.edges.contains_key(key))
         .collect();
     let keys: Vec<Key> = wanted.keys().cloned().collect();
-    let read: Vec<Vec<EdgeItem>> = stream::iter(keys.chunks(BATCH_SIZE))
-        .map(|batch| get_edges_fn(batch.to_vec()))
-        .buffer_unordered(CONCURRENCY)
-        .try_collect()
-        .await
-        .map_err(storage)?;
+    let batches = keys.chunks(BATCH_SIZE).map(<[_]>::to_vec).collect();
+    let read = bounded(batches, get_edges_fn).await.map_err(storage)?;
     cache.edges.extend(keys.into_iter().map(|key| (key, None)));
     for item in read.into_iter().flatten() {
         // Items returned but not requested are ignored, as for vertices.
@@ -1189,19 +1202,18 @@ where
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let found: HashMap<&VertexId, Vec<VertexId>> =
-        stream::iter(distinct(frontier.iter().map(|(id, _)| id)))
-            .map(|vertex| async move {
-                let prefix = closure_prefix(tree, vertex, label);
-                let keys = query_prefix_fn(prefix).await.map_err(storage)?;
-                let descendants = (keys.into_iter())
-                    .map(|k| descendant_from_closure_key(&k).ok_or(GraphError::CorruptKey(k)))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok::<_, GraphError>((vertex, descendants))
-            })
-            .buffer_unordered(CONCURRENCY)
-            .try_collect()
-            .await?;
+    let vertices = distinct(frontier.iter().map(|(id, _)| id));
+    let found: HashMap<&VertexId, Vec<VertexId>> = bounded(vertices, |vertex| async move {
+        let prefix = closure_prefix(tree, vertex, label);
+        let keys = query_prefix_fn(prefix).await.map_err(storage)?;
+        let descendants = (keys.into_iter())
+            .map(|k| descendant_from_closure_key(&k).ok_or(GraphError::CorruptKey(k)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, GraphError>((vertex, descendants))
+    })
+    .await?
+    .into_iter()
+    .collect();
     let mut reached = Vec::new();
     for (id, path) in frontier {
         let reach = |d: &VertexId| (d.clone(), visit(path, || Element::Vertex(d.clone())));
@@ -6189,5 +6201,45 @@ mod tests {
         let hasx = unchecked(&["ivy"]).out_e(narrowed);
         assert_eq!(store.edge_names(hasx).await, vec!["ivy hasx lou"]);
         assert_eq!(store.queries.get(), 5);
+    }
+
+    /// Given storage closures whose futures are `Send`, when any terminal is called, then its
+    /// future is `Send`: the fan-out of a hop, a batch read or a tree step holds no borrowed
+    /// stream closure.
+    #[test]
+    fn terminals_over_send_closures_are_send() {
+        use std::future::ready;
+        fn assert_send<T: Send>(_: T) {}
+        let query_edges_fn = |_: Key| ready(Ok::<Vec<EdgeItem>, StoreError>(Vec::new()));
+        let get_vertices_fn = |_: Vec<Key>| ready(Ok::<Vec<(Key, Record)>, StoreError>(Vec::new()));
+        let get_edges_fn = |_: Vec<Key>| ready(Ok::<Vec<EdgeItem>, StoreError>(Vec::new()));
+        let query_prefix_fn = |_: Key| ready(Ok::<Vec<Key>, StoreError>(Vec::new()));
+        let query_range_fn = |_: KeyRange| ready(Ok::<Vec<Key>, StoreError>(Vec::new()));
+        let on_vertices = Traversal::v([v("a")]);
+        let on_edges = on_vertices.clone().out_e(label("knows"));
+        let name = PropertyKey::parse("name").unwrap();
+        let names = [name.clone()];
+        macro_rules! send {
+            ($terminal:ident, $traversal:expr $(, $key:expr)?) => {
+                assert_send($terminal(&$traversal, $($key,)? query_edges_fn, get_vertices_fn, get_edges_fn, query_prefix_fn, query_range_fn))
+            };
+        }
+        send!(ids, on_vertices);
+        send!(vertices, on_vertices);
+        send!(edges, on_edges);
+        send!(paths, on_vertices);
+        send!(paths, on_edges);
+        send!(count, on_vertices);
+        send!(count, on_edges);
+        send!(values, on_vertices, &name);
+        send!(values, on_edges, &name);
+        send!(value_rows, on_vertices, &names);
+        send!(value_rows, on_edges, &names);
+        send!(group_count, on_vertices);
+        send!(group_count, on_edges);
+        send!(group_count_by_label, on_vertices);
+        send!(group_count_by_label, on_edges);
+        send!(group_count_by, on_vertices, &name);
+        send!(group_count_by, on_edges, &name);
     }
 }

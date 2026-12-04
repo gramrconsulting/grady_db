@@ -2772,4 +2772,51 @@ mod tests {
         .await;
         assert_eq!(failed, Err(GraphError::Storage("throttled".into())));
     }
+
+    /// Given storage closures whose futures are `Send`, when any graph operation is called,
+    /// then its future is `Send`.
+    #[test]
+    fn operations_over_send_closures_are_send() {
+        use std::future::{Ready, ready};
+        fn assert_send<T: Send>(_: T) {}
+        fn written<W>(_: W) -> Ready<Result<(), StoreError>> {
+            ready(Ok(()))
+        }
+        fn record(_: Key) -> Ready<Result<Option<Record>, StoreError>> {
+            ready(Ok(None))
+        }
+        fn records(_: Vec<Key>) -> Ready<Result<Vec<(Key, Record)>, StoreError>> {
+            ready(Ok(Vec::new()))
+        }
+        fn edge_items(_: Key) -> Ready<Result<Vec<EdgeItem>, StoreError>> {
+            ready(Ok(Vec::new()))
+        }
+        let vertex = Vertex {
+            id: v("a"),
+            label: Label::parse("person").unwrap(),
+            properties: Properties::new(),
+        };
+        let edge = Edge {
+            source: v("a"),
+            label: Label::parse("knows").unwrap(),
+            target: v("b"),
+        };
+        let (indexes, trees, changes) = (Indexes::new(), Trees::new(), BTreeMap::new());
+        assert_send(add_vertex(&vertex, &indexes, written));
+        assert_send(get_vertex(&vertex.id, record));
+        assert_send(update_vertex(
+            &vertex.id, &changes, &indexes, record, written,
+        ));
+        assert_send(delete_vertex(&vertex.id, &indexes, record, written));
+        assert_send(add_edge(
+            &edge,
+            &Properties::new(),
+            &trees,
+            records,
+            written,
+        ));
+        assert_send(update_edge(&edge, &changes, written));
+        assert_send(remove_edge(&edge, &trees, records, written));
+        assert_send(edges(Direction::Out, &vertex.id, None, edge_items));
+    }
 }
