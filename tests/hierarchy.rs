@@ -25,7 +25,7 @@ use graph_ddb::dynamodb::{
 };
 use graph_ddb::keys;
 use graph_ddb::logic::{GraphError, add_edge, add_vertex};
-use graph_ddb::traversal::{self, Element, Labels, OnEdge, OnVertex, Repeat, Traversal, Union};
+use graph_ddb::traversal::{self, Element, Labels, OnVertex, Repeat, Traversal, Union};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
@@ -1012,8 +1012,11 @@ async fn users_per_access_kind_match_the_reverse_keys() {
     let calls = Calls::default();
     let grants = Traversal::v_unchecked([vid(company)])
         .union(|u| u.branch(|b| b).branch(|b| b.ancestors(nodes())))
-        .in_e(Labels::any_of(ACCESS.map(label)));
+        .in_e(Labels::all().only(ACCESS.map(label)));
     let grants = run!(traversal::edges, &grants, client, &calls);
+    // The company's read (its ancestors), then one query per node on the path.
+    let spent = (calls.edges.get(), calls.gets.get(), calls.edge_gets.get());
+    assert_eq!(spent, (on_path.len(), 1, 0));
     let mut users = 0;
     for (verb, reverse) in REVERSE {
         let expected = on_path.iter().flat_map(|n| with_access(n, reverse));
@@ -1165,8 +1168,16 @@ async fn users_who_reach_a_sensor_are_found() {
     let calls = Calls::default();
     let users = Traversal::v_unchecked([vid(&sensor)])
         .ancestors(nodes())
-        .in_(Labels::any_of(GRANTS.map(label)));
+        .in_(Labels::all().only(GRANTS.map(label)));
     let found = run!(traversal::ids, &users, client, &calls);
+    // The sensor's read (its ancestors), then one query per node on its path.
+    let above = sensors
+        .iter()
+        .find(|s| pk(s) == sensor)
+        .map(|s| path(s))
+        .unwrap();
+    let spent = (calls.edges.get(), calls.gets.get(), calls.edge_gets.get());
+    assert_eq!(spent, (above.split('|').count() - 1, 1, 0));
     let found: Vec<VertexId> = found
         .into_iter()
         .collect::<BTreeSet<_>>()
@@ -1402,8 +1413,10 @@ fn effective_access(user: &str, node: &str) -> BTreeSet<String> {
 /// Given the users with access edges onto the company or its ancestors, when for each of them
 /// and each company node a block from the user on the node or an ancestor is ruled out by not
 /// over the node and its ancestors in the node tree, and the user's grants are taken on the
-/// nearest of the node and its ancestors holding any, then their kinds are the access kinds the
-/// current design's effective-permission rule gives, with no choice left to the client.
+/// nearest of the node and its ancestors holding any, all read by key, then their kinds are
+/// the access kinds the current design's effective-permission rule gives, with no choice left
+/// to the client, in 3 storage calls (the snapshot has no blocked edge, which would end it
+/// after 2).
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn effective_permissions_match_the_nearest_grant_rule() {
@@ -1413,24 +1426,23 @@ async fn effective_permissions_match_the_nearest_grant_rule() {
     let users: BTreeSet<String> = nodes_above
         .flat_map(|n| REVERSE.map(|(_, r)| with_access(&n, r)).concat())
         .collect();
-    let name = |u: &str| text(get_item(u), "name").unwrap_or_default().to_owned();
-    // The language has no id filter, so a user is told apart by name; a shared name is skipped.
-    let named = tally(users.iter().map(|u| name(u)));
     let deepest = most(&company_nodes(), level);
     let (mut pairs, mut granted, mut measured) = (0, 0, false);
-    for user in users.iter().filter(|u| named[&name(u)] == 1) {
-        let who = Value::Str(name(user));
-        let theirs = |e: traversal::Body<OnEdge>| e.out_v().has(key("name"), who.clone());
+    for user in &users {
+        let who = || [vid(user)];
         let chain = |u: Union<OnVertex, OnVertex>| u.branch(|b| b).branch(|b| b.ancestors(nodes()));
-        let grants = || Labels::any_of(GRANTS.map(label));
+        let grants = || GRANTS.map(label);
         for node in company_nodes() {
             let calls = Calls::default();
             let access = Traversal::v_unchecked([vid(&node)])
-                .not(|b| b.union(chain).in_e(label("blocked")).where_(theirs))
-                .nearest(nodes(), |b| b.in_e(grants()).where_(theirs))
-                .in_e(grants())
-                .where_(theirs);
+                .not(|b| b.union(chain).in_e_from([label("blocked")], who()))
+                .nearest(nodes(), |b| b.in_e_from(grants(), who()))
+                .in_e_from(grants(), who());
             let found = run!(traversal::edges, &access, client, &calls);
+            // The node's read (its ancestors), the blocks and the grants on its whole path:
+            // two batches, as a path holds far fewer than 100 keys; the last hop was read.
+            let spent = (calls.edges.get(), calls.gets.get(), calls.edge_gets.get());
+            assert_eq!(spent, (0, 1, 2), "{user} on {node}");
             let kinds: BTreeSet<String> = (found.iter())
                 .map(|grant| grant.edge.label.as_str().to_owned())
                 .collect();
