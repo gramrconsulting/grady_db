@@ -23,7 +23,7 @@ use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
 };
 use graph_ddb::logic::{GraphError, add_edge, add_vertex};
-use graph_ddb::traversal::{self, Element, Labels, Repeat, Traversal};
+use graph_ddb::traversal::{self, Element, Labels, OnEdge, OnVertex, Repeat, Traversal, Union};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
@@ -1242,4 +1242,99 @@ async fn nodes_with_the_most_sensors_are_counted() {
         found.len(),
         current,
     );
+}
+
+/// The access kinds of `user` on `node` in the current design, as GramrEMS decides them: none
+/// if the user is blocked on the node or any ancestor, else the grants on the nearest node of
+/// that chain that has any. Read off the materialized path and the reverse user-edge keys.
+fn effective_access(user: &str, node: &str) -> BTreeSet<String> {
+    let chain: Vec<String> = [node.to_owned()]
+        .into_iter()
+        .chain(ancestors(node).into_iter().rev())
+        .collect();
+    let has = |n: &str, reverse: &str| with_access(n, reverse).iter().any(|u| u == user);
+    if chain.iter().any(|n| has(n, "blocks")) {
+        return BTreeSet::new();
+    }
+    let kinds = |n: &String| -> BTreeSet<String> {
+        let granted = REVERSE
+            .iter()
+            .filter(|(verb, reverse)| GRANTS.contains(verb) && has(n, reverse));
+        granted.map(|(verb, _)| verb.to_string()).collect()
+    };
+    chain
+        .iter()
+        .map(kinds)
+        .find(|k| !k.is_empty())
+        .unwrap_or_default()
+}
+
+/// Levels run from the root (0) to at most 9.
+const DEEPEST: usize = 9;
+
+/// Given the users with access edges onto the company or its ancestors, when for each of them
+/// and each company node a block from the user on the node or above it is ruled out by not over
+/// a union of every walk up of 0..=9 hops, and the user's grants on the node and above it are
+/// gathered with their paths, then the grants on the shortest path, picked here, are the access
+/// kinds the current design's effective-permission rule gives.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn effective_permissions_match_the_nearest_grant_rule() {
+    imported();
+    let client = &emulator_client().await;
+    let nodes = ancestors(&COMPANY).into_iter().chain(company_nodes());
+    let users: BTreeSet<String> = nodes
+        .flat_map(|n| REVERSE.map(|(_, r)| with_access(&n, r)).concat())
+        .collect();
+    let name = |u: &str| text(get_item(u), "name").unwrap_or_default().to_owned();
+    // The language has no id filter, so a user is told apart by name; a shared name is skipped.
+    let named = tally(users.iter().map(|u| name(u)));
+    let deepest = most(&company_nodes(), level);
+    let (mut pairs, mut granted, mut measured) = (0, 0, false);
+    for user in users.iter().filter(|u| named[&name(u)] == 1) {
+        let who = Value::Str(name(user));
+        let theirs = |e: traversal::Body<OnEdge>| e.out_v().has(key("name"), who.clone());
+        let chain = |u: Union<OnVertex, OnVertex>| {
+            (0..=DEEPEST).fold(u, |u, hops| {
+                u.branch(move |b| (0..hops).fold(b, |b, _| up(b)))
+            })
+        };
+        for node in company_nodes() {
+            let calls = Calls::default();
+            let access = Traversal::v_unchecked([vid(&node)])
+                .not(|b| b.union(chain).in_e(label("blocked")).where_(theirs))
+                .repeat_with(up, Repeat::emit_first(DEEPEST))
+                .in_e(Labels::any_of(GRANTS.map(label)))
+                .where_(theirs);
+            let found = run!(traversal::paths, &access, client, &calls);
+            // The nearest grant: the language cannot pick the shortest path itself.
+            let nearest = found.iter().map(Vec::len).min();
+            let kinds = found.iter().filter(|p| Some(p.len()) == nearest);
+            let kinds: BTreeSet<String> = kinds
+                .map(|p| match p.last() {
+                    Some(Element::Edge(edge)) => edge.label.as_str().to_owned(),
+                    other => panic!("a grant path ends on its edge, not {other:?}"),
+                })
+                .collect();
+
+            assert_eq!(kinds, effective_access(user, &node), "{user} on {node}");
+            pairs += 1;
+            granted += usize::from(!kinds.is_empty());
+            if node == deepest && !measured {
+                measured = true;
+                let current = "2 GetItems (user, node path) + 2 Queries (user's blocks, grants)";
+                cost(
+                    "effective permission on the deepest node",
+                    &calls,
+                    kinds.len(),
+                    current,
+                );
+            }
+        }
+    }
+    println!(
+        "note: {pairs} user and node pairs of {}, {granted} with access; no blocked edge in the snapshot",
+        *COMPANY
+    );
+    assert!(pairs > 0);
 }
