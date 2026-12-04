@@ -849,12 +849,42 @@ mod tests {
     /// are prefixes of one another or look like other keys, and a long one.
     fn hostile_ids() -> Vec<VertexId> {
         let mut ids: Vec<String> = [
-            "%", "%%", "%25", "%23", "a%", "a", "ab", "a%b", "\0", "a\0b", "\u{1}", "|", "a|b",
-            "V", "O", "P", "R", "T", "V%23a", "é",
+            "%",
+            "%%",
+            "%25",
+            "%23",
+            "a%",
+            "a",
+            "ab",
+            "a%b",
+            "\0",
+            "a\0b",
+            "\u{1}",
+            "|",
+            "a|b",
+            "V",
+            "O",
+            "P",
+            "R",
+            "T",
+            "V%23a",
+            "é",
+            "#",
+            "##",
+            "a#",
+            "#a",
+            "a#b",
+            "a#%",
+            "%23#",
+            "O#x#y",
+            "V#a",
+            "I#knows#a",
+            "site#001#a",
         ]
         .map(String::from)
         .into();
         ids.push("x%".repeat(700));
+        ids.push("#".repeat(1000));
         ids.iter().map(|id| VertexId::parse(id).unwrap()).collect()
     }
 

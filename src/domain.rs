@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Separates key segments; ids and labels may not contain it, so prefix queries cannot over-match.
+/// Separates key segments; labels, property keys and tree names may not contain it, so prefix
+/// queries cannot over-match. Vertex ids may: the keys escape them.
 pub const SEP: char = '#';
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,12 +24,16 @@ fn segment(kind: &'static str, s: &str) -> Result<String, ParseError> {
     }
 }
 
+/// Any non-empty text: ids come from data, so the keys escape them (`keys::escape`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct VertexId(String);
 
 impl VertexId {
     pub fn parse(s: &str) -> Result<Self, ParseError> {
-        segment("vertex id", s).map(Self)
+        if s.is_empty() {
+            return Err(ParseError::Empty("vertex id"));
+        }
+        Ok(Self(s.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -419,11 +424,20 @@ mod tests {
         }
     }
 
+    /// Given text with the key separator, then it is refused as a label, property key or tree
+    /// name (chosen by programmers), but is a valid vertex id (data, escaped in keys).
     #[test]
-    fn the_key_separator_is_rejected_in_ids_and_labels() {
+    fn the_key_separator_is_rejected_in_labels_but_not_in_ids() {
+        for id in ["a#b", "#", "%23", "a\0|b"] {
+            assert_eq!(VertexId::parse(id).unwrap().as_str(), id);
+        }
         assert_eq!(
-            VertexId::parse("a#b"),
-            Err(ParseError::ContainsSeparator("vertex id", "a#b".into()))
+            PropertyKey::parse("a#"),
+            Err(ParseError::ContainsSeparator("property key", "a#".into()))
+        );
+        assert_eq!(
+            TreeName::parse("#org"),
+            Err(ParseError::ContainsSeparator("tree name", "#org".into()))
         );
         assert_eq!(
             Label::parse("knows#"),

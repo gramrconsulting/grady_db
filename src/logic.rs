@@ -2039,6 +2039,125 @@ mod tests {
 
     /// Two trees over the same vertices: `org`, every `has_` edge, parent at the source;
     /// `meters`, `sub_meter_of` edges, parent at the target (child -> parent).
+    /// Given things whose ids hold `#`, `%` and NUL or look like keys, with name indexed both
+    /// ways, when edges join them in both directions (one a self-loop), an edge and a vertex
+    /// are updated, and one is deleted, then every read gives back exactly the ids written.
+    #[tokio::test]
+    async fn ids_with_key_characters_survive_every_operation() {
+        let store = Store::default();
+        let indexes = declare(&[("name", IndexKind::Both)]);
+        let named = |n: &str| ("name", Value::Str(n.into()));
+        for id in ["a", "a#b", "a#", "%23", "O#x#y", "V", "a\0b"] {
+            let thing = vertex(id, "thing", &[named("n")]);
+            store.add_declared(&thing, &indexes).await.unwrap();
+        }
+        store
+            .add_with("a", "knows", "a#b", &[("w", Value::Int(1))])
+            .await
+            .unwrap();
+        store.add("O#x#y", "knows", "a").await.unwrap();
+        store.add("a#", "knows", "a").await.unwrap();
+        store.add("%23", "knows", "%23").await.unwrap();
+        store
+            .update_e("a", "knows", "a#b", &[("w", Some(Value::Int(2)))])
+            .await
+            .unwrap();
+        store
+            .update("a#b", &[("name", Some(Value::Str("m".into())))], &indexes)
+            .await
+            .unwrap();
+
+        let out = store.edges_with(Direction::Out, "a", None).await;
+        let expected = EdgeWithProperties {
+            edge: edge("a", "knows", "a#b"),
+            properties: props(&[("w", Value::Int(2))]),
+        };
+        assert_eq!(out, [expected]);
+        assert_eq!(
+            store.edges(Direction::In, "a", None).await,
+            [edge("O#x#y", "knows", "a"), edge("a#", "knows", "a")]
+        );
+        assert_eq!(
+            store.edges(Direction::In, "a#b", Some("knows")).await,
+            [edge("a", "knows", "a#b")]
+        );
+        assert_eq!(
+            store.edges(Direction::Out, "%23", None).await,
+            [edge("%23", "knows", "%23")]
+        );
+        assert_eq!(
+            store.edges(Direction::Out, "a#", None).await,
+            [edge("a#", "knows", "a")]
+        );
+        assert_eq!(
+            store.vertex("a#b").await,
+            Some(vertex("a#b", "thing", &[named("m")]))
+        );
+        let by_name = |n: &str| Traversal::v_has(&indexes, key("name"), Value::Str(n.into()));
+        let from = |n: &str| {
+            Traversal::v_has_where(&indexes, key("name"), Predicate::Gte(Value::Str(n.into())))
+        };
+        assert_eq!(
+            store.found(by_name("n")).await,
+            ["%23", "O#x#y", "V", "a", "a\0b", "a#"].map(v)
+        );
+        assert_eq!(store.found(by_name("m")).await, [v("a#b")]);
+        assert_eq!(store.found(from("m")).await.len(), 7);
+
+        store.remove("a#", "knows", "a").await.unwrap();
+        store.delete("a#", &indexes).await.unwrap();
+        assert_eq!(store.vertex("a#").await, None);
+        assert_eq!(
+            store.edges(Direction::In, "a", None).await,
+            [edge("O#x#y", "knows", "a")]
+        );
+        assert_eq!(store.found(by_name("n")).await.len(), 5);
+    }
+
+    /// Given acme#1, north%, h#a#l#l and m# in the org tree, when acme#1 has_site north%,
+    /// north% has_building h#a#l#l and h#a#l#l has_sensor m# are attached, then the ancestors and
+    /// closure items hold the ids, escaped in the keys; detaching m# removes its items again.
+    #[tokio::test]
+    async fn ids_with_key_characters_attach_and_detach_in_a_tree() {
+        let store = Store::default();
+        let things = [
+            ("acme#1", "company"),
+            ("north%", "site"),
+            ("h#a#l#l", "building"),
+            ("m#", "sensor"),
+        ];
+        for (id, kind) in things {
+            store.add_vertex(&vertex(id, kind, &[])).await.unwrap();
+        }
+        store.attach("acme#1", "has_site", "north%").await.unwrap();
+        store
+            .attach("north%", "has_building", "h#a#l#l")
+            .await
+            .unwrap();
+        store.attach("h#a#l#l", "has_sensor", "m#").await.unwrap();
+
+        assert_eq!(
+            store.place("m#", "org"),
+            (names(&["acme#1", "north%", "h#a#l#l"]), 0)
+        );
+        assert_eq!(store.place("north%", "org"), (names(&["acme#1"]), 1));
+        assert_eq!(
+            store.closure(),
+            [
+                "org#acme%231: building#002#h%23a%23l%23l",
+                "org#acme%231: sensor#003#m%23",
+                "org#acme%231: site#001#north%25",
+                "org#h%23a%23l%23l: sensor#001#m%23",
+                "org#north%25: building#001#h%23a%23l%23l",
+                "org#north%25: sensor#002#m%23",
+            ]
+        );
+
+        store.detach("h#a#l#l", "has_sensor", "m#").await.unwrap();
+        assert_eq!(store.place("m#", "org"), (vec![], 0));
+        assert_eq!(store.closure().len(), 3);
+    }
+
     fn trees() -> Trees {
         let tree = |name: &str| TreeName::parse(name).unwrap();
         Trees::from([

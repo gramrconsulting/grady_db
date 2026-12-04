@@ -4969,6 +4969,143 @@ mod tests {
         }
     }
 
+    impl Store {
+        /// The fixture plus ids built to break keys, ages range- and equality-indexed: in the
+        /// tree org, company `a` has_site `a#b` (30), which has_sensor `O#x#y` (42) and
+        /// `%23` (7); outside it, person `V` (50) knows `a#b`.
+        fn with_hostile_ids() -> Self {
+            let mut store = Store::new();
+            let vertices = [
+                ("a", "company", None, None, 1),
+                ("a#b", "site", Some("a"), Some(30), 2),
+                ("O#x#y", "sensor", Some("a#b"), Some(42), 0),
+                ("%23", "sensor", Some("a#b"), Some(7), 0),
+                ("V", "person", None, Some(50), 0),
+            ];
+            let parent = |id: &str| vertices.iter().find(|v| v.0 == id).and_then(|v| v.2);
+            let mut edges = vec![("V", "knows".to_owned(), "a#b")];
+            for (id, kind, up, years, children) in vertices {
+                let mut ancestors: Vec<&str> = std::iter::successors(up, |a| parent(a)).collect();
+                ancestors.reverse();
+                let depth = ancestors.len();
+                for (i, ancestor) in ancestors.iter().enumerate() {
+                    let item = closure_key(&org(), &v(ancestor), &label(kind), depth - i, &v(id));
+                    store.items.insert(item, Item::Closure);
+                }
+                let mut properties = BTreeMap::new();
+                if let Some(years) = years {
+                    let value = Value::Int(years);
+                    let index = crate::keys::index_key(&age(), &value, &v(id));
+                    store.items.insert(index, Item::Index);
+                    let range = crate::keys::range_key(&age(), &value, &v(id)).unwrap();
+                    store.items.insert(range, Item::Index);
+                    properties.insert("age".to_owned(), value);
+                }
+                let place = Place {
+                    ancestors: ancestors.iter().map(|a| a.to_string()).collect(),
+                    children,
+                };
+                let record = Record {
+                    label: kind.into(),
+                    properties,
+                    degree: 0,
+                    revision: 0,
+                    trees: BTreeMap::from([("org".to_owned(), place)]),
+                };
+                store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
+                edges.extend(up.map(|up| (up, format!("has_{kind}"), id)));
+            }
+            for (source, name, target) in edges {
+                let edge = Edge {
+                    source: v(source),
+                    label: label(&name),
+                    target: v(target),
+                };
+                for direction in [Direction::Out, Direction::In] {
+                    store
+                        .items
+                        .insert(edge_key(direction, &edge), Item::Edge(BTreeMap::new()));
+                }
+            }
+            store
+        }
+    }
+
+    /// Given ids holding `#` and `%` or looking like keys, when hops, paths, filters and order
+    /// run over them, then they reach and return exactly those ids.
+    #[tokio::test]
+    async fn hops_filters_and_order_return_ids_with_key_characters() {
+        let store = Store::with_hostile_ids();
+        assert_eq!(store.ids(start(&["V"]).out(knows())).await, ["a#b"]);
+        assert_eq!(store.ids(start(&["a#b"]).in_(None)).await, ["V", "a"]);
+        let sensors = start(&["a"])
+            .out(label("has_site"))
+            .out(label("has_sensor"));
+        assert_eq!(
+            store.paths(sensors.clone()).await,
+            ["a > a#b > %23", "a > a#b > O#x#y"]
+        );
+        let all = || start(&["a", "a#b", "O#x#y", "%23", "V"]);
+        assert_eq!(store.ids(all().has(age(), Value::Int(42))).await, ["O#x#y"]);
+        assert_eq!(
+            store.ordered_ids(all().order(age(), Order::Desc)).await,
+            ["V", "O#x#y", "a#b", "%23"]
+        );
+        assert_eq!(
+            store.ids(sensors.has_label(label("sensor"))).await,
+            ["%23", "O#x#y"]
+        );
+    }
+
+    /// Given ids holding `#` and `%`, when the value and range indexes start a traversal, then
+    /// they find the same vertices as the equivalent filter over every vertex.
+    #[tokio::test]
+    async fn index_starts_find_ids_with_key_characters() {
+        let store = Store::with_hostile_ids();
+        let all = || start(&["a", "a#b", "O#x#y", "%23", "V"]);
+        let indexes = Indexes::from([(age(), IndexKind::Both)]);
+        let found = Traversal::v_has(&indexes, age(), Value::Int(42)).unwrap();
+        assert_eq!(store.ids(found).await, ["O#x#y"]);
+        for (predicate, expected) in [
+            (Predicate::Gte(Value::Int(30)), vec!["O#x#y", "V", "a#b"]),
+            (Predicate::Lt(Value::Int(30)), vec!["%23"]),
+            (
+                Predicate::Between(Value::Int(7), Value::Int(43)),
+                vec!["%23", "O#x#y", "a#b"],
+            ),
+        ] {
+            let started = Traversal::v_has_where(&indexes, age(), predicate.clone()).unwrap();
+            assert_eq!(store.ids(started).await, expected, "{predicate:?}");
+            assert_eq!(store.ids(all().has_where(age(), predicate)).await, expected);
+        }
+    }
+
+    /// Given ids holding `#` and `%` in the org tree, when ancestors, descendants and nearest
+    /// run from them, then they return those ids, and paths hold the vertex reached.
+    #[tokio::test]
+    async fn tree_steps_return_ids_with_key_characters() {
+        let store = Store::with_hostile_ids();
+        assert_eq!(
+            store.ids(unchecked(&["a"]).descendants(org(), None)).await,
+            ["%23", "O#x#y", "a#b"]
+        );
+        assert_eq!(
+            store
+                .ids(unchecked(&["a#b"]).descendants(org(), Some(label("sensor"))))
+                .await,
+            ["%23", "O#x#y"]
+        );
+        assert_eq!(
+            store.paths(unchecked(&["O#x#y"]).ancestors(org())).await,
+            ["O#x#y > a", "O#x#y > a#b"]
+        );
+        let company = |b: Body| b.has_label(label("company"));
+        assert_eq!(
+            store.ids(unchecked(&["%23"]).nearest(org(), company)).await,
+            ["a"]
+        );
+    }
+
     fn unchecked(ids: &[&str]) -> Traversal {
         Traversal::v_unchecked(ids.iter().map(|id| v(id)))
     }
