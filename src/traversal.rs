@@ -11,7 +11,7 @@
 //! that order. A step that moves traversers (`out`, `in_v`, `repeat`, ...) makes it
 //! unspecified again.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -1588,6 +1588,130 @@ where
             .collect()
     };
     Ok(found.into_iter().map(row).collect())
+}
+
+/// Like [`ids`], for vertex and edge traversals alike: how many traversers end on each
+/// element, as Gremlin's `groupCount()`. Reads no vertex that no step needs. The elements with
+/// the most traversers are a sort of the result away.
+pub async fn group_count<At, E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<At>,
+    query_edges_fn: E,
+    get_vertices_fn: G,
+    query_prefix_fn: Q,
+    query_range_fn: R,
+) -> Result<BTreeMap<Element, usize>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(
+        traversal,
+        &query_edges_fn,
+        &get_vertices_fn,
+        query_prefix_fn,
+        query_range_fn,
+        &mut cache,
+        false,
+    )
+    .await?;
+    let groups: Vec<Element> = match found {
+        Frontier::Vertices(ids) => ids.into_iter().map(|(id, _)| Element::Vertex(id)).collect(),
+        Frontier::Edges(edges) => (edges.into_iter())
+            .map(|((e, _), _)| Element::Edge(e.edge))
+            .collect(),
+    };
+    let mut counts = BTreeMap::new();
+    for group in groups {
+        *counts.entry(group).or_default() += 1;
+    }
+    Ok(counts)
+}
+
+/// Like [`group_count`], grouped by the label of the traversers' elements, as
+/// `groupCount().by(label)`. A vertex that does not exist is not counted. Vertices are read
+/// once per run; edges need no read.
+pub async fn group_count_by_label<At, E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<At>,
+    query_edges_fn: E,
+    get_vertices_fn: G,
+    query_prefix_fn: Q,
+    query_range_fn: R,
+) -> Result<BTreeMap<Label, usize>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(
+        traversal,
+        &query_edges_fn,
+        &get_vertices_fn,
+        query_prefix_fn,
+        query_range_fn,
+        &mut cache,
+        false,
+    )
+    .await?;
+    let found = described(found, &mut cache, &get_vertices_fn).await?;
+    let groups = found.into_iter().map(|(label, _)| label);
+    let mut counts = BTreeMap::new();
+    for group in groups {
+        *counts.entry(group).or_default() += 1;
+    }
+    Ok(counts)
+}
+
+/// Like [`group_count`], grouped by the value of the property `key`, as
+/// `groupCount().by(key)`. An element without the key is not counted.
+pub async fn group_count_by<At, E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<At>,
+    key: &PropertyKey,
+    query_edges_fn: E,
+    get_vertices_fn: G,
+    query_prefix_fn: Q,
+    query_range_fn: R,
+) -> Result<BTreeMap<Value, usize>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(
+        traversal,
+        &query_edges_fn,
+        &get_vertices_fn,
+        query_prefix_fn,
+        query_range_fn,
+        &mut cache,
+        false,
+    )
+    .await?;
+    let found = described(found, &mut cache, &get_vertices_fn).await?;
+    let groups = (found.into_iter()).filter_map(|(_, mut properties)| properties.remove(key));
+    let mut counts = BTreeMap::new();
+    for group in groups {
+        *counts.entry(group).or_default() += 1;
+    }
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -4389,6 +4513,119 @@ mod tests {
                 vec![Some(Value::Int(2019)), None],
                 vec![Some(Value::Int(2021)), Some(Value::Bool(true))]
             ]
+        );
+    }
+
+    /// Runs one group_count terminal on the fixture.
+    macro_rules! grouped {
+        ($store:expr, $terminal:ident ($traversal:expr $(, $key:expr)?)) => {{
+            let store = &$store;
+            $terminal(
+                &$traversal,
+                $($key,)?
+                |k| store.query_edges(k),
+                |keys| store.get(keys),
+                |k| store.query(k),
+                |r| store.range(r),
+            )
+            .await
+            .unwrap()
+        }};
+    }
+
+    /// Given alice knows bob and carol and likes dave, and bob and carol know dave, when the
+    /// neighbours of alice, bob and carol are counted per vertex, then dave has 3 and is the
+    /// top 1 after a sort, without a vertex read beyond the start; edges count per edge.
+    #[tokio::test]
+    async fn group_count_counts_traversers_per_element() {
+        let store = Store::new();
+        let three = start(&["alice", "bob", "carol"]).out(None);
+        let counts = grouped!(store, group_count(three));
+        let vertex = |id: &str| Element::Vertex(v(id));
+        assert_eq!(
+            counts,
+            BTreeMap::from([
+                (vertex("bob"), 1),
+                (vertex("carol"), 1),
+                (vertex("dave"), 3)
+            ])
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (3, 3));
+        let mut most: Vec<(Element, usize)> = counts.into_iter().collect();
+        most.sort_by(|(_, a), (_, b)| b.cmp(a));
+        assert_eq!(most[0], (vertex("dave"), 3));
+
+        let edges = start(&["alice", "bob"]).both_e(knows());
+        let edge = |s: &str, t: &str| {
+            Element::Edge(Edge {
+                source: v(s),
+                label: knows(),
+                target: v(t),
+            })
+        };
+        assert_eq!(
+            grouped!(store, group_count(edges)),
+            BTreeMap::from([
+                (edge("alice", "bob"), 2),
+                (edge("alice", "carol"), 1),
+                (edge("bob", "dave"), 1)
+            ])
+        );
+        let nobody = start(&["dave"]).out(None);
+        assert_eq!(grouped!(store, group_count(nobody)), BTreeMap::new());
+    }
+
+    /// Given alice's neighbours bob, carol (people) and dave (a robot), and her edges knows,
+    /// knows and likes, when counted per label, then vertices are read for their labels and
+    /// edges are not; an unknown id is not counted.
+    #[tokio::test]
+    async fn group_count_by_label_counts_per_label() {
+        let store = Store::new();
+        let neighbours = start(&["alice"]).out(None);
+        assert_eq!(
+            grouped!(store, group_count_by_label(neighbours)),
+            BTreeMap::from([(label("person"), 2), (label("robot"), 1)])
+        );
+        assert_eq!(store.gets.get(), 4);
+        let edges = Traversal::v_unchecked([v("alice")]).out_e(None);
+        assert_eq!(
+            grouped!(store, group_count_by_label(edges)),
+            BTreeMap::from([(knows(), 2), (label("likes"), 1)])
+        );
+        assert_eq!(store.gets.get(), 4);
+        let unknown = Traversal::v_unchecked([v("ghost"), v("dave")]);
+        assert_eq!(
+            grouped!(store, group_count_by_label(unknown)),
+            BTreeMap::from([(label("robot"), 1)])
+        );
+    }
+
+    /// Given alice and carol aged 42, bob 30 and dave without an age, and knows edges since
+    /// 2019, 2021, 2022, the text "2020" and 2020, when counted by that property, then each value
+    /// counts its elements, values of different types stay apart and dave is not counted.
+    #[tokio::test]
+    async fn group_count_by_counts_per_property_value() {
+        let store = Store::new();
+        let four = start(&["alice", "bob", "carol", "dave"]);
+        assert_eq!(
+            grouped!(store, group_count_by(four, &age())),
+            BTreeMap::from([(Value::Int(30), 1), (Value::Int(42), 2)])
+        );
+        let edges = start(&["alice", "bob", "carol", "eve"]).out_e(knows());
+        assert_eq!(
+            grouped!(store, group_count_by(edges, &since())),
+            BTreeMap::from([
+                (Value::Int(2019), 1),
+                (Value::Int(2020), 1),
+                (Value::Int(2021), 1),
+                (Value::Int(2022), 1),
+                (Value::Str("2020".into()), 1)
+            ])
+        );
+        let nobody = start(&["dave"]).out(None);
+        assert_eq!(
+            grouped!(store, group_count_by(nobody, &age())),
+            BTreeMap::new()
         );
     }
 }
