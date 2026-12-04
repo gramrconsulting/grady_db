@@ -12,7 +12,7 @@ use aws_sdk_dynamodb::types::{
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 use graph_ddb::domain::{
-    Direction, Edge, EdgeWithProperties, IndexKind, Indexes, Label, Predicate, Properties,
+    Direction, Edge, EdgeWithProperties, IndexKind, Indexes, Label, Order, Predicate, Properties,
     PropertyKey, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
@@ -27,7 +27,7 @@ use graph_ddb::logic::{
     GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
     update_edge, update_vertex,
 };
-use graph_ddb::traversal::{self, Traversal, ids, vertices};
+use graph_ddb::traversal::{self, Element, Traversal, ids, vertices};
 
 /// A client that can only reach a local emulator, and a fresh table for one test.
 async fn fresh_table(test: &str) -> (Client, String) {
@@ -989,6 +989,102 @@ async fn a_repeat_runs_against_dynamodb() {
     assert_eq!(
         run_ids(&client, &table, &every).await,
         vec![v("alice"), v("bob"), v("bob"), v("carol")]
+    );
+}
+
+/// Given alice (42), bob (30) and carol (35) know each other in a ring (alice, bob, carol,
+/// alice) since 2019, 2021 and 2020, and dave has no age, in DynamoDB, when paths, simple_path
+/// and order run, then a path lists vertex, edge, vertex, vertex; a repeat with simple_path
+/// stops when the ring closes; order with limit gives the top two in order.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn paths_simple_path_and_order_run_against_dynamodb() {
+    let (client, table) = fresh_table("path-order").await;
+    for (id, age) in [("alice", 42), ("bob", 30), ("carol", 35)] {
+        add_v(
+            &client,
+            &table,
+            &vertex(id, "person", &[("age", Value::Int(age))]),
+        )
+        .await
+        .unwrap();
+    }
+    add_v(&client, &table, &vertex("dave", "robot", &[]))
+        .await
+        .unwrap();
+    for (source, target, year) in [
+        ("alice", "bob", 2019),
+        ("bob", "carol", 2021),
+        ("carol", "alice", 2020),
+    ] {
+        let since = props(&[("since", Value::Int(year))]);
+        add_with(&client, &table, &edge(source, "knows", target), &since)
+            .await
+            .unwrap();
+    }
+    let key = |k: &str| PropertyKey::parse(k).unwrap();
+    let knows = || Label::parse("knows").unwrap();
+    let edges = |k| query_edges(&client, &table, k);
+    let get = |k| db_get_vertex(&client, &table, k);
+    let query = |k| query_prefix(&client, &table, k);
+    let range = |r| query_range(&client, &table, r);
+    let vertex_at = |id: &str| Element::Vertex(v(id));
+
+    let mixed = Traversal::v([v("alice")])
+        .out_e(knows())
+        .in_v()
+        .out(knows());
+    assert_eq!(
+        traversal::paths(&mixed, edges, get, query, range)
+            .await
+            .unwrap(),
+        vec![vec![
+            vertex_at("alice"),
+            Element::Edge(edge("alice", "knows", "bob")),
+            vertex_at("bob"),
+            vertex_at("carol"),
+        ]]
+    );
+
+    let walk = Traversal::v([v("alice")]).repeat_emit(|b| b.out(knows()).simple_path(), 10);
+    assert_eq!(
+        run_ids(&client, &table, &walk).await,
+        vec![v("bob"), v("carol")]
+    );
+    let mut walked = traversal::paths(&walk, edges, get, query, range)
+        .await
+        .unwrap();
+    walked.sort();
+    assert_eq!(
+        walked,
+        vec![
+            vec![vertex_at("alice"), vertex_at("bob")],
+            vec![vertex_at("alice"), vertex_at("bob"), vertex_at("carol")],
+        ]
+    );
+
+    // Order is specified after order(..): compared as returned, not sorted.
+    let oldest = Traversal::v([v("bob"), v("dave"), v("carol"), v("alice")])
+        .order(key("age"), Order::Desc)
+        .limit(2);
+    assert_eq!(
+        ids(&oldest, edges, get, query, range).await.unwrap(),
+        vec![v("alice"), v("carol")]
+    );
+    let earliest = Traversal::v([v("alice"), v("bob"), v("carol")])
+        .out_e(knows())
+        .order(key("since"), Order::Asc)
+        .limit(2);
+    let earliest = traversal::edges(&earliest, edges, get, query, range)
+        .await
+        .unwrap();
+    let earliest: Vec<Edge> = earliest.into_iter().map(|e| e.edge).collect();
+    assert_eq!(
+        earliest,
+        vec![
+            edge("alice", "knows", "bob"),
+            edge("carol", "knows", "alice")
+        ]
     );
 }
 

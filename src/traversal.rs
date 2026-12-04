@@ -405,7 +405,7 @@ impl Traversal<OnEdge> {
 type EdgeAt = (EdgeWithProperties, Direction);
 
 /// One element of a path: a vertex, or an edge by its identity.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Element {
     Vertex(VertexId),
     Edge(Edge),
