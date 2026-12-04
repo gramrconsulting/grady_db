@@ -53,7 +53,10 @@ where
 {
     query_prefix_fn(edge_prefix(direction, vertex, label))
         .await
-        .map_err(|e| GraphError::Storage(e.to_string()))?
+        .map_err(|e| match e {
+            StoreError::Other(msg) => GraphError::Storage(msg),
+            e => GraphError::Storage(e.to_string()),
+        })?
         .into_iter()
         .map(|key| edge_from_key(direction, &key).ok_or(GraphError::CorruptKey(key)))
         .collect()
@@ -199,6 +202,12 @@ mod tests {
     #[tokio::test]
     async fn a_storage_failure_is_passed_on() {
         let failed = add_edge(&edge("alice", "knows", "bob"), |_| async {
+            Err(StoreError::Other("throttled".into()))
+        })
+        .await;
+        assert_eq!(failed, Err(GraphError::Storage("throttled".into())));
+
+        let failed = edges(Direction::Out, &v("alice"), None, |_| async {
             Err(StoreError::Other("throttled".into()))
         })
         .await;

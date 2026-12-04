@@ -25,6 +25,7 @@ Record decisions here as they are made. The query language surface, vertex items
 - **Provisional (Claude's choice, not yet confirmed by the user):**
   - Adding an edge that already exists is refused with `EdgeExists`; it is not an idempotent upsert.
   - `add_edge` does not check that the two vertices exist. There are no vertex items yet.
+- **Open:** `VertexId` and `Label` have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key at 2,048.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
 ## Architecture
