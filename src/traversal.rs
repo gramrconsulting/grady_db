@@ -5106,6 +5106,110 @@ mod tests {
         );
     }
 
+    fn float(f: f64) -> Value {
+        Value::Float(crate::domain::Float::parse(f).unwrap())
+    }
+
+    fn reading() -> PropertyKey {
+        PropertyKey::parse("reading").unwrap()
+    }
+
+    impl Store {
+        /// The fixture plus meters whose reading, indexed both ways, is a float, an integer or
+        /// text: f1 -1.5, f2 -0.0 (that is 0.0), f3 2.5, f4 f64::MAX, i2 the integer 2, s "2.5".
+        fn with_floats() -> Self {
+            let mut store = Store::new();
+            let meters = [
+                ("f1", float(-1.5)),
+                ("f2", float(-0.0)),
+                ("f3", float(2.5)),
+                ("f4", float(f64::MAX)),
+                ("i2", Value::Int(2)),
+                ("s", Value::Str("2.5".into())),
+            ];
+            for (id, value) in meters {
+                let index = crate::keys::index_key(&reading(), &value, &v(id));
+                store.items.insert(index, Item::Index);
+                let range = crate::keys::range_key(&reading(), &value, &v(id)).unwrap();
+                store.items.insert(range, Item::Index);
+                let record = Record {
+                    label: "meter".into(),
+                    properties: BTreeMap::from([("reading".to_owned(), value)]),
+                    degree: 0,
+                    revision: 0,
+                    trees: BTreeMap::new(),
+                };
+                store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
+            }
+            store
+        }
+    }
+
+    fn meters() -> Traversal {
+        start(&["f1", "f2", "f3", "f4", "i2", "s"])
+    }
+
+    /// Given the meters, when a predicate on floats starts from the range index and filters
+    /// every meter, then both find the same meters: floats numerically, never the integer 2
+    /// or the text "2.5"; an integer predicate finds only the integer.
+    #[tokio::test]
+    async fn float_range_starts_find_what_the_equivalent_filter_keeps() {
+        use Predicate::*;
+        let indexes = Indexes::from([(reading(), IndexKind::Both)]);
+        let cases = [
+            (Gt(float(0.0)), vec!["f3", "f4"]),
+            (Gte(float(-0.0)), vec!["f2", "f3", "f4"]),
+            (Gt(float(1.0)), vec!["f3", "f4"]),
+            (Lt(float(2.5)), vec!["f1", "f2"]),
+            (Lte(float(f64::MAX)), vec!["f1", "f2", "f3", "f4"]),
+            (Between(float(-1.5), float(2.5)), vec!["f1", "f2"]),
+            (Eq(float(2.5)), vec!["f3"]),
+            (Gte(Value::Int(0)), vec!["i2"]),
+        ];
+        for (predicate, expected) in cases {
+            let store = Store::with_floats();
+            let started = Traversal::v_has_where(&indexes, reading(), predicate.clone());
+            assert_eq!(store.ids(started.unwrap()).await, expected, "{predicate:?}");
+            let filtered = meters().has_where(reading(), predicate.clone());
+            assert_eq!(store.ids(filtered).await, expected, "{predicate:?}");
+        }
+    }
+
+    /// Given the meters, when the value index and `has` look for -0.0 and 2.5, then both find
+    /// f2 (stored as -0.0) and f3, not the integer 2 or the text "2.5".
+    #[tokio::test]
+    async fn a_float_index_start_finds_what_has_keeps() {
+        let indexes = Indexes::from([(reading(), IndexKind::Both)]);
+        for (value, expected) in [(float(-0.0), "f2"), (float(2.5), "f3")] {
+            let store = Store::with_floats();
+            let started = Traversal::v_has(&indexes, reading(), value.clone()).unwrap();
+            assert_eq!(store.ids(started).await, [expected]);
+            assert_eq!(store.ids(meters().has(reading(), value)).await, [expected]);
+        }
+    }
+
+    /// Given the meters, when ordered by reading, then the integer comes first, the floats
+    /// follow numerically and the text last; descending reverses it.
+    #[tokio::test]
+    async fn order_sorts_floats_numerically_between_integers_and_text() {
+        let store = Store::with_floats();
+        let ascending = ["i2", "f1", "f2", "f3", "f4", "s"];
+        assert_eq!(
+            store
+                .ordered_ids(meters().order(reading(), Order::Asc))
+                .await,
+            ascending
+        );
+        let mut descending = ascending;
+        descending.reverse();
+        assert_eq!(
+            store
+                .ordered_ids(meters().order(reading(), Order::Desc))
+                .await,
+            descending
+        );
+    }
+
     fn unchecked(ids: &[&str]) -> Traversal {
         Traversal::v_unchecked(ids.iter().map(|id| v(id)))
     }

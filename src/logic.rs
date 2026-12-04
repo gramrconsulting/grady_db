@@ -86,7 +86,7 @@ pub(crate) fn storage(e: StoreError) -> GraphError {
 /// writing nothing, if the vertex key exists.
 ///
 /// The index only knows vertices added with the key declared: there is no backfill.
-/// A range index covers integer and text values; a bool under a range-declared key gets no
+/// A range index covers integer, float and text values; a bool under a range-declared key gets no
 /// range item. Text under a range-declared key may not contain NUL ([`GraphError::NulInRangeText`]).
 pub async fn add_vertex<F, Fut>(
     vertex: &Vertex,
@@ -2156,6 +2156,60 @@ mod tests {
         store.detach("h#a#l#l", "has_sensor", "m#").await.unwrap();
         assert_eq!(store.place("m#", "org"), (vec![], 0));
         assert_eq!(store.closure().len(), 3);
+    }
+
+    fn float(f: f64) -> Value {
+        Value::Float(crate::domain::Float::parse(f).unwrap())
+    }
+
+    /// Given meter m1 reading 0.5 (both-indexed) under hall by an edge with factor 1.25, when
+    /// the reading becomes -0.0 and the factor f64::MAX, then both read back exactly (-0.0 as
+    /// 0.0), the index finds m1 at 0.0 and from -1e-300 up, and neither at 0.5 nor as integer 0.
+    #[tokio::test]
+    async fn floats_are_stored_updated_and_indexed_on_vertices_and_edges() {
+        let store = Store::default();
+        let indexes = declare(&[("reading", IndexKind::Both)]);
+        let m1 = vertex("m1", "meter", &[("reading", float(0.5))]);
+        store.add_declared(&m1, &indexes).await.unwrap();
+        store
+            .add_vertex(&vertex("hall", "building", &[]))
+            .await
+            .unwrap();
+        store
+            .add_with("hall", "has", "m1", &[("factor", float(1.25))])
+            .await
+            .unwrap();
+
+        store
+            .update("m1", &[("reading", Some(float(-0.0)))], &indexes)
+            .await
+            .unwrap();
+        let max = Some(float(f64::MAX));
+        store
+            .update_e("hall", "has", "m1", &[("factor", max)])
+            .await
+            .unwrap();
+
+        let expected = vertex("m1", "meter", &[("reading", float(0.0))]);
+        assert_eq!(store.vertex("m1").await, Some(expected));
+        let expected = EdgeWithProperties {
+            edge: edge("hall", "has", "m1"),
+            properties: props(&[("factor", float(f64::MAX))]),
+        };
+        assert_eq!(
+            store.edges_with(Direction::Out, "hall", None).await,
+            [expected]
+        );
+        let at = |value| Traversal::v_has(&indexes, key("reading"), value);
+        let from = |p| Traversal::v_has_where(&indexes, key("reading"), p);
+        assert_eq!(store.found(at(float(0.0))).await, [v("m1")]);
+        assert_eq!(store.found(at(float(0.5))).await, []);
+        assert_eq!(store.found(at(Value::Int(0))).await, []);
+        assert_eq!(
+            store.found(from(Predicate::Gte(float(-1e-300)))).await,
+            [v("m1")]
+        );
+        assert_eq!(store.found(from(Predicate::Lt(float(0.0)))).await, []);
     }
 
     fn trees() -> Trees {

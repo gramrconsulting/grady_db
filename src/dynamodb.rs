@@ -8,12 +8,13 @@ use aws_sdk_dynamodb::config::AsyncSleep;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{
     AttributeValue, CancellationReason, Delete, KeysAndAttributes, Put,
     ReturnValuesOnConditionCheckFailure, TransactWriteItem, Update,
 };
 
-use crate::domain::Value;
+use crate::domain::{Float, Value};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record,
     VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
@@ -383,6 +384,9 @@ fn to_attr(value: Value) -> AttributeValue {
     match value {
         Value::Str(s) => AttributeValue::S(s),
         Value::Int(i) => AttributeValue::N(i.to_string()),
+        // A number would read back as an integer (DynamoDB stores 1.0 as 1) and cannot hold
+        // all of f64's range, so a float is its 8 bytes, big-endian.
+        Value::Float(f) => AttributeValue::B(Blob::new(f.get().to_be_bytes())),
         Value::Bool(b) => AttributeValue::Bool(b),
     }
 }
@@ -391,6 +395,12 @@ fn from_attr(attr: &AttributeValue) -> Option<Value> {
     match attr {
         AttributeValue::S(s) => Some(Value::Str(s.clone())),
         AttributeValue::N(n) => n.parse().ok().map(Value::Int),
+        AttributeValue::B(b) => {
+            let bytes = b.as_ref().try_into().ok()?;
+            Float::parse(f64::from_be_bytes(bytes))
+                .ok()
+                .map(Value::Float)
+        }
         AttributeValue::Bool(b) => Some(Value::Bool(*b)),
         _ => None,
     }
@@ -670,6 +680,35 @@ where
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Given 1 as an integer and as a float, and the extremes of both, then an integer is
+    /// stored as a number and a float as its 8 bytes, and each reads back as the same value;
+    /// a number with a fraction and bytes that are not a finite float do not read.
+    #[test]
+    fn integers_and_floats_are_stored_apart_and_read_back_exactly() {
+        let float = |f: f64| Value::Float(Float::parse(f).unwrap());
+        assert_eq!(to_attr(Value::Int(1)), AttributeValue::N("1".into()));
+        let one = Blob::new([0x3f, 0xf0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(to_attr(float(1.0)), AttributeValue::B(one));
+        let subnormal = f64::from_bits(1);
+        for value in [
+            Value::Int(1),
+            Value::Int(i64::MIN),
+            Value::Int(i64::MAX),
+            float(1.0),
+            float(-0.0),
+            float(f64::MAX),
+            float(f64::MIN),
+            float(subnormal),
+            float(-subnormal),
+        ] {
+            assert_eq!(from_attr(&to_attr(value.clone())), Some(value));
+        }
+        assert_eq!(from_attr(&AttributeValue::N("1.5".into())), None);
+        let nan = Blob::new(f64::NAN.to_be_bytes());
+        assert_eq!(from_attr(&AttributeValue::B(nan)), None);
+        assert_eq!(from_attr(&AttributeValue::B(Blob::new([0; 4]))), None);
+    }
 
     fn item(pk: &str) -> Item {
         key_item(Key {

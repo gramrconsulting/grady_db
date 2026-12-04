@@ -1,8 +1,8 @@
 //! Key layout of every item. Pure: no DynamoDB types.
 //!
 //! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label` and `props`
-//! - Index:    pk = `P#<property key>#<S|I|B>#<value>`, sk = `V#<id>`, for declared property keys
-//! - Range:    pk = `R#<property key>#<S|I>`, sk = `<ordered value>\0<id>`, for range-declared keys
+//! - Index:    pk = `P#<property key>#<S|I|F|B>#<value>`, sk = `V#<id>`, for declared property keys
+//! - Range:    pk = `R#<property key>#<S|I|F>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, attribute `props`
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, attribute `props` (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+use crate::domain::Float;
 use crate::domain::{
     Direction, Edge, Label, Predicate, PropertyKey, SEP, TreeName, Value, VertexId,
 };
@@ -184,6 +186,8 @@ fn index_partition(key: &PropertyKey, value: &Value) -> String {
     let value = match value {
         Value::Str(s) => format!("S{SEP}{s}"),
         Value::Int(i) => format!("I{SEP}{i}"),
+        // Shortest text that reads back as the same float: one text per value.
+        Value::Float(f) => format!("F{SEP}{:e}", f.get()),
         Value::Bool(b) => format!("B{SEP}{b}"),
     };
     format!("P{SEP}{}{SEP}{value}", key.as_str())
@@ -226,6 +230,17 @@ fn ordered(value: &Value) -> Option<(char, String)> {
     match value {
         // Flipping the sign bit maps i64 order onto u64 order; fixed-width hex keeps it.
         Value::Int(i) => Some(('I', format!("{:016x}", (*i as u64) ^ (1 << 63)))),
+        // Negative floats' bits run against their order, so flip them all; for the others the
+        // sign bit alone, as for integers.
+        Value::Float(f) => {
+            let bits = f.get().to_bits();
+            let ordered = if bits >> 63 == 1 {
+                !bits
+            } else {
+                bits ^ (1 << 63)
+            };
+            Some(('F', format!("{ordered:016x}")))
+        }
         Value::Str(s) => Some(('S', s.clone())),
         Value::Bool(_) => None,
     }
@@ -1006,6 +1021,88 @@ mod tests {
     fn escaping_lengthens_a_key_by_two_bytes_per_escaped_character() {
         let id = VertexId::parse(&"x%".repeat(700)).unwrap();
         assert_eq!(vertex_key(&id).pk.len(), 2 + 2800);
+    }
+
+    fn float(f: f64) -> Value {
+        Value::Float(Float::parse(f).unwrap())
+    }
+
+    /// Floats from the most negative to the largest, the zero and subnormals included.
+    fn float_extremes() -> Vec<f64> {
+        let subnormal = f64::from_bits(1);
+        let above_min = f64::from_bits(f64::MIN.to_bits() - 1);
+        vec![
+            f64::MIN,
+            above_min,
+            -1.5,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -subnormal,
+            0.0,
+            subnormal,
+            f64::MIN_POSITIVE,
+            1.0,
+            1.5,
+            f64::MAX,
+        ]
+    }
+
+    /// Given 1 as an integer and as a float, then their index items differ; a float's index
+    /// value is its shortest text, its range value its ordered bits; -0.0 is 0.0 in both.
+    #[test]
+    fn a_float_is_indexed_apart_from_the_integer_of_the_same_value() {
+        let alice = VertexId::parse("alice").unwrap();
+        assert_eq!(
+            index_key(&age(), &float(1.0), &alice),
+            key("P#age#F#1e0", "V#alice")
+        );
+        assert_eq!(index_key(&age(), &Value::Int(1), &alice).pk, "P#age#I#1");
+        assert_eq!(index_prefix(&age(), &float(0.1)).pk, "P#age#F#1e-1");
+        assert_eq!(
+            index_key(&age(), &float(-0.0), &alice),
+            index_key(&age(), &float(0.0), &alice)
+        );
+        assert_eq!(
+            range_key(&age(), &float(1.0), &alice),
+            Some(key("R#age#F", "bff0000000000000\0alice"))
+        );
+        assert_eq!(
+            range_key(&age(), &float(-1.0), &alice),
+            Some(key("R#age#F", "400fffffffffffff\0alice"))
+        );
+        assert_eq!(
+            range_key(&age(), &float(-0.0), &alice),
+            Some(key("R#age#F", "8000000000000000\0alice"))
+        );
+    }
+
+    /// Given floats in scrambled order, each on a vertex named after its rank, when their range
+    /// items are sorted by sort key, then the vertices come in numeric order.
+    #[test]
+    fn float_range_keys_sort_numerically() {
+        let extremes = float_extremes();
+        let ranks: Vec<String> = (0..extremes.len()).map(|i| format!("r{i:02}")).collect();
+        let mut items: Vec<(Value, &str)> = (extremes.iter().zip(&ranks))
+            .map(|(f, rank)| (float(*f), rank.as_str()))
+            .collect();
+        items.reverse();
+        items.swap(0, 5);
+        assert_eq!(ids_in_sort_key_order(&items), ranks);
+    }
+
+    #[test]
+    fn float_ranges_hold_exactly_the_matching_items() {
+        let values: Vec<Value> = float_extremes().into_iter().map(float).collect();
+        assert_ranges_are_exact(&values);
+    }
+
+    /// Given a between from an integer to a float, then the range index cannot answer it.
+    #[test]
+    fn a_between_of_an_integer_and_a_float_has_no_range() {
+        let between = Predicate::Between(Value::Int(0), float(1.0));
+        assert_eq!(range_of(&age(), &between), None);
+        let both = Predicate::Between(float(0.0), float(1.0));
+        assert_eq!(range_of(&age(), &both).unwrap().pk, "R#age#F");
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub enum ParseError {
     Empty(&'static str),
     #[error("{0} must not contain '#': {1}")]
     ContainsSeparator(&'static str, String),
+    #[error("a float must be finite, not {0}")]
+    NotFinite(String),
 }
 
 fn segment(kind: &'static str, s: &str) -> Result<String, ParseError> {
@@ -81,14 +83,61 @@ impl PropertyKey {
     }
 }
 
-// shortcut: no floats, a DynamoDB number would not round-trip to Int or Float; add a variant when needed.
-/// Ordered totally, for sorting values of mixed types: by type first (bool, then integer, then
-/// string, Gremlin's type order), then by value: false before true, integers numerically,
-/// strings byte-wise. The variant order defines the type order.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// A finite float. NaN and the infinities are refused (no DynamoDB or JSON number holds them)
+/// and -0.0 is 0.0, so floats are totally ordered and equal exactly when their bits are.
+#[derive(Debug, Clone, Copy)]
+pub struct Float(f64);
+
+impl Float {
+    pub fn parse(f: f64) -> Result<Self, ParseError> {
+        if !f.is_finite() {
+            return Err(ParseError::NotFinite(f.to_string()));
+        }
+        // Adding 0.0 turns -0.0 into 0.0 and leaves every other value as it is.
+        Ok(Self(f + 0.0))
+    }
+
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for Float {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for Float {}
+
+impl std::hash::Hash for Float {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl PartialOrd for Float {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Float {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Numeric order, as there is no NaN and no -0.0.
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Ordered totally, for sorting values of mixed types: by type first (bool, integer, float,
+/// string), then by value: false before true, numbers numerically, strings byte-wise. The
+/// variant order defines the type order. Integers and floats are separate types: `Int(1)` and
+/// `Float(1.0)` are different values and never compare in a predicate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Value {
     Bool(bool),
     Int(i64),
+    Float(Float),
     Str(String),
 }
 
@@ -122,8 +171,9 @@ pub struct Vertex {
     pub properties: Properties,
 }
 
-/// Gremlin's comparison predicates. Only values of one type compare (int with int, string
-/// with string, bool with bool for `Eq` and `Neq` only); any other pairing does not match.
+/// Gremlin's comparison predicates. Only values of one type compare (int with int, float with
+/// float, string with string, bool with bool for `Eq` and `Neq` only); any other pairing,
+/// int with float included, does not match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Predicate {
     Eq(Value),
@@ -142,6 +192,7 @@ impl Predicate {
         use std::cmp::Ordering::{Equal, Greater, Less};
         let order = |bound: &Value| match (value, bound) {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+            (Value::Float(a), Value::Float(b)) => Some(a.cmp(b)),
             (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
             _ => None,
         };
@@ -387,6 +438,98 @@ mod tests {
             s("a"),
         ];
         assert_eq!(values, expected);
+    }
+
+    fn float(f: f64) -> Value {
+        Value::Float(Float::parse(f).unwrap())
+    }
+
+    /// Given NaN and the infinities, then they are refused; -0.0 becomes 0.0, and the extremes
+    /// of f64 (largest, smallest normal, smallest subnormal) are kept exactly.
+    #[test]
+    fn a_float_is_finite_with_one_zero() {
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(Float::parse(f), Err(ParseError::NotFinite(f.to_string())));
+        }
+        let zero = Float::parse(-0.0).unwrap();
+        assert_eq!(zero, Float::parse(0.0).unwrap());
+        assert_eq!(zero.get().to_bits(), 0);
+        let subnormal = f64::from_bits(1);
+        for f in [
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            subnormal,
+            -subnormal,
+            0.1,
+        ] {
+            assert_eq!(Float::parse(f).unwrap().get().to_bits(), f.to_bits());
+        }
+    }
+
+    /// Given floats from the most negative to the largest, then they sort numerically, after
+    /// every integer and before every string; -0.0 and 0.0 are one value.
+    #[test]
+    fn floats_sort_numerically_between_integers_and_strings() {
+        let subnormal = f64::from_bits(1);
+        let mut values = vec![
+            float(1.0),
+            Value::Str(String::new()),
+            float(-subnormal),
+            float(f64::MAX),
+            float(0.0),
+            Value::Int(i64::MAX),
+            float(f64::MIN),
+            float(subnormal),
+            float(-1.5),
+            float(f64::MIN_POSITIVE),
+        ];
+        values.sort();
+        let expected = vec![
+            Value::Int(i64::MAX),
+            float(f64::MIN),
+            float(-1.5),
+            float(-subnormal),
+            float(-0.0),
+            float(subnormal),
+            float(f64::MIN_POSITIVE),
+            float(1.0),
+            float(f64::MAX),
+            Value::Str(String::new()),
+        ];
+        assert_eq!(values, expected);
+    }
+
+    /// Given a bound of 1.5, when floats just below, at and just above it are tested, then each
+    /// predicate matches exactly its side of the bound; an integer never compares with a float.
+    #[test]
+    fn float_predicates_hold_at_their_bounds_and_ignore_integers() {
+        use Predicate::*;
+        let below = f64::from_bits(1.5f64.to_bits() - 1);
+        let above = f64::from_bits(1.5f64.to_bits() + 1);
+        let cases = [
+            (Eq(float(1.5)), [false, true, false]),
+            (Neq(float(1.5)), [true, false, true]),
+            (Gt(float(1.5)), [false, false, true]),
+            (Gte(float(1.5)), [false, true, true]),
+            (Lt(float(1.5)), [true, false, false]),
+            (Lte(float(1.5)), [true, true, false]),
+            (Between(float(1.5), float(above)), [false, true, false]),
+        ];
+        for (p, expected) in cases {
+            assert_eq!(
+                [below, 1.5, above].map(|f| p.test(&float(f))),
+                expected,
+                "{p:?}"
+            );
+        }
+        assert!(Eq(float(-0.0)).test(&float(0.0)));
+        for p in [Eq(Value::Int(1)), Neq(Value::Int(2)), Gte(Value::Int(0))] {
+            assert!(!p.test(&float(1.0)), "{p:?}");
+        }
+        for p in [Eq(float(1.0)), Neq(float(2.0)), Lt(float(9.0))] {
+            assert!(!p.test(&Value::Int(1)), "{p:?}");
+        }
     }
 
     /// Given has_site, has_, has, hasx and knows, then every label is in `all`, a set holds its
