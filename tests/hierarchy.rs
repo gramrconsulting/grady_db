@@ -21,7 +21,7 @@ use graph_ddb::domain::{
     TreeName, Trees, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
-    get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
+    get_edges, get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
 };
 use graph_ddb::keys;
 use graph_ddb::logic::{GraphError, add_edge, add_vertex};
@@ -561,6 +561,7 @@ async fn import() -> Imported {
 struct Calls {
     edges: Cell<usize>,
     gets: Cell<usize>,
+    edge_gets: Cell<usize>,
     starts: Cell<usize>,
 }
 
@@ -584,6 +585,10 @@ macro_rules! run {
                 bump(&calls.gets);
                 get_vertices(client, TABLE, keys)
             },
+            |keys| {
+                bump(&calls.edge_gets);
+                get_edges(client, TABLE, keys)
+            },
             |k| {
                 bump(&calls.starts);
                 query_prefix(client, TABLE, k)
@@ -602,10 +607,11 @@ macro_rules! run {
 /// the items it returned, and the DynamoDB requests the current design needs.
 fn cost(query: &str, calls: &Calls, items: usize, current: &str) {
     let (e, g, s) = (calls.edges.get(), calls.gets.get(), calls.starts.get());
-    let total = e + g + s;
+    let b = calls.edge_gets.get();
+    let total = e + g + b + s;
     println!(
-        "cost | {query} | {total} ({e} edge queries, {g} vertex batches, {s} index or closure queries) \
-         | {items} | {current}"
+        "cost | {query} | {total} ({e} edge queries, {g} vertex batches, {b} edge batches, \
+         {s} index or closure queries) | {items} | {current}"
     );
 }
 

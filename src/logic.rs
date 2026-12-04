@@ -639,15 +639,21 @@ where
         .await
         .map_err(storage)?
         .into_iter()
-        .map(|item| {
-            let edge = edge_of(direction, item.key)?;
-            let corrupt = |_| GraphError::CorruptEdge(edge.clone());
-            let properties = (item.properties.into_iter())
-                .map(|(k, v)| Ok((PropertyKey::parse(&k).map_err(corrupt)?, v)))
-                .collect::<Result<_, GraphError>>()?;
-            Ok(EdgeWithProperties { edge, properties })
-        })
+        .map(|item| edge_with_properties(direction, item))
         .collect()
+}
+
+/// The edge an item read in `direction` stands for, with its properties.
+pub(crate) fn edge_with_properties(
+    direction: Direction,
+    item: EdgeItem,
+) -> Result<EdgeWithProperties, GraphError> {
+    let edge = edge_of(direction, item.key)?;
+    let corrupt = |_| GraphError::CorruptEdge(edge.clone());
+    let properties = (item.properties.into_iter())
+        .map(|(k, v)| Ok((PropertyKey::parse(&k).map_err(corrupt)?, v)))
+        .collect::<Result<_, GraphError>>()?;
+    Ok(EdgeWithProperties { edge, properties })
 }
 
 fn edge_of(direction: Direction, key: Key) -> Result<Edge, GraphError> {
@@ -753,6 +759,18 @@ mod tests {
                 _ => None,
             };
             Ok(keys.into_iter().filter_map(vertex).collect())
+        }
+
+        async fn get_edges(&self, keys: Vec<Key>) -> Result<Vec<EdgeItem>, StoreError> {
+            let items = self.0.borrow();
+            let edge = |key: Key| match items.get(&key) {
+                Some(Item::Edge(properties)) => Some(EdgeItem {
+                    key,
+                    properties: properties.clone(),
+                }),
+                _ => None,
+            };
+            Ok(keys.into_iter().filter_map(edge).collect())
         }
 
         async fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
@@ -883,7 +901,8 @@ mod tests {
             let get = |keys| self.get_vertices(keys);
             let query = |k| self.query_prefix(k);
             let range = |r| self.query_range(r);
-            let found = ids(&traversal.unwrap(), edges, get, query, range).await;
+            let edge_items = |keys| self.get_edges(keys);
+            let found = ids(&traversal.unwrap(), edges, get, edge_items, query, range).await;
             let mut found = found.unwrap();
             found.sort();
             found

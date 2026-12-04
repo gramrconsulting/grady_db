@@ -81,6 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &name,
         |prefix| dynamodb::query_edges(client, table, prefix),
         |keys| dynamodb::get_vertices(client, table, keys),
+        |keys| dynamodb::get_edges(client, table, keys),
         |prefix| dynamodb::query_prefix(client, table, prefix),
         |range| dynamodb::query_range(client, table, range),
     )
@@ -90,7 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Every traversal terminal takes the same four closures, in this order: edge queries, batch vertex reads, index prefix queries, range queries.
+Every traversal terminal takes the same five closures, in this order: edge queries, batch vertex reads, batch edge reads, index prefix queries, range queries.
 
 ### Without DynamoDB
 
@@ -134,6 +135,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         ready(Ok::<_, StoreError>(found))
     };
+    let get_edges = |keys: Vec<Key>| {
+        let found: Vec<EdgeItem> = (edges.borrow().iter())
+            .filter(|e| keys.contains(&e.key))
+            .cloned()
+            .collect();
+        ready(Ok::<_, StoreError>(found))
+    };
     let no_index = |_: Key| ready(Ok::<Vec<Key>, StoreError>(Vec::new()));
     let no_range = |_: KeyRange| ready(Ok::<Vec<Key>, StoreError>(Vec::new()));
 
@@ -154,7 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Friends of friends: two hops along "knows".
     let t = Traversal::v([id("alice")]).repeat(|b| b.out(knows.clone()), 2);
-    let found = traversal::ids(&t, query_edges, get_vertices, no_index, no_range).await?;
+    let found = traversal::ids(&t, query_edges, get_vertices, get_edges, no_index, no_range).await?;
     assert_eq!(found, [id("carol")]);
     Ok(())
 }
