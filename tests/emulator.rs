@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::operation::batch_write_item::BatchWriteItemError;
 use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::{
@@ -59,21 +60,41 @@ async fn shared_table(test: &str) -> (Client, String) {
     (client, TABLE.to_owned())
 }
 
-/// Writes raw items in one batch. Real DynamoDB throttles a new table and hands part of a
-/// batch back, so the unprocessed part is sent again until none is left.
+/// Writes raw items in one batch. Real DynamoDB throttles a new table, refusing a batch or
+/// handing part of it back, so what is left is sent again until none is.
 async fn write_all(client: &Client, table: &str, writes: Vec<WriteRequest>) {
     let mut pending = HashMap::from([(table.to_owned(), writes)]);
     while !pending.is_empty() {
-        let out = client
+        let sent = client
             .batch_write_item()
-            .set_request_items(Some(pending))
+            .set_request_items(Some(pending.clone()))
             .send()
-            .await
-            .unwrap();
+            .await;
+        let throttled = |e: &BatchWriteItemError| {
+            e.is_throttling_exception() || e.is_provisioned_throughput_exceeded_exception()
+        };
+        let out = match sent {
+            Err(e) if e.as_service_error().is_some_and(throttled) => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            sent => sent.unwrap(),
+        };
         pending = out.unprocessed_items().cloned().unwrap_or_default();
         pending.retain(|_, writes| !writes.is_empty());
         if !pending.is_empty() {
             std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Runs a write again while it is refused for capacity, as a caller would: real DynamoDB
+/// throttles a new table while the tests fill it in parallel.
+async fn unthrottled<T>(write: impl AsyncFn() -> Result<T, GraphError>) -> Result<T, GraphError> {
+    loop {
+        match write().await {
+            Err(GraphError::Throttled) => tokio::time::sleep(Duration::from_millis(200)).await,
+            result => return result,
         }
     }
 }
@@ -124,9 +145,10 @@ async fn add_with(
     e: &Edge,
     properties: &Properties,
 ) -> Result<(), GraphError> {
-    let read = |keys| get_vertices(client, table, keys);
-    add_edge(e, properties, &Trees::new(), read, |write| {
-        put_edge(client, table, write)
+    unthrottled(async || {
+        let read = |keys| get_vertices(client, table, keys);
+        let write = |w| put_edge(client, table, w);
+        add_edge(e, properties, &Trees::new(), read, write).await
     })
     .await
 }
@@ -207,7 +229,7 @@ async fn add_indexed(
         .iter()
         .map(|k| (key(k), IndexKind::Equality))
         .collect();
-    add_vertex(vertex, &indexed, |write| put_vertex(client, table, write)).await
+    unthrottled(async || add_vertex(vertex, &indexed, |w| put_vertex(client, table, w)).await).await
 }
 
 /// The shared table, holding this test's vertices alice, bob and carol.
@@ -555,9 +577,12 @@ async fn update(
         .iter()
         .map(|(k, value)| (key(k), value.clone()))
         .collect();
-    let get = |k| db_get_vertex(client, table, k);
-    let write = |w| db_update_vertex(client, table, w);
-    update_vertex(&v(id), &changes, indexes, get, write).await
+    unthrottled(async || {
+        let get = |k| db_get_vertex(client, table, k);
+        let write = |w| db_update_vertex(client, table, w);
+        update_vertex(&v(id), &changes, indexes, get, write).await
+    })
+    .await
 }
 
 /// Given alice (age 42, name Al, nick A) knows bob in DynamoDB, with age range-indexed, name
@@ -582,7 +607,7 @@ async fn an_update_moves_index_entries() {
         "person",
         &[("age", Value::Int(42)), ("name", s("Al")), ("nick", s("A"))],
     );
-    add_vertex(&alice, &indexes, |w| put_vertex(&client, &table, w))
+    unthrottled(async || add_vertex(&alice, &indexes, |w| put_vertex(&client, &table, w)).await)
         .await
         .unwrap();
     add(&client, &table, &edge("alice", "knows", "bob"))
@@ -693,7 +718,7 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
         "person",
         &[("age", Value::Int(42)), ("name", s("Al"))],
     );
-    add_vertex(&alice, &indexes, |w| put_vertex(&client, &table, w))
+    unthrottled(async || add_vertex(&alice, &indexes, |w| put_vertex(&client, &table, w)).await)
         .await
         .unwrap();
     add_v(&client, &table, &vertex("bob", "person", &[]))
@@ -1207,7 +1232,7 @@ async fn a_traversal_starts_from_the_range_index() {
         person("c", 0, "a#b"),
         person("d", 3, "ab"),
     ] {
-        add_vertex(&p, &indexes, |write| put_vertex(&client, &table, write))
+        unthrottled(async || add_vertex(&p, &indexes, |w| put_vertex(&client, &table, w)).await)
             .await
             .unwrap();
     }
@@ -1558,9 +1583,10 @@ fn org_tree() -> Trees {
 }
 
 async fn attach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
-    let read = |keys| get_vertices(client, table, keys);
-    add_edge(e, &Properties::new(), &org_tree(), read, |write| {
-        put_edge(client, table, write)
+    unthrottled(async || {
+        let read = |keys| get_vertices(client, table, keys);
+        let write = |w| put_edge(client, table, w);
+        add_edge(e, &Properties::new(), &org_tree(), read, write).await
     })
     .await
 }
@@ -1718,9 +1744,10 @@ async fn an_attach_of_100_operations_is_written() {
 }
 
 async fn detach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
-    let read = |keys| get_vertices(client, table, keys);
-    remove_edge(e, &org_tree(), read, |write| {
-        delete_edge(client, table, write)
+    unthrottled(async || {
+        let read = |keys| get_vertices(client, table, keys);
+        let write = |w| delete_edge(client, table, w);
+        remove_edge(e, &org_tree(), read, write).await
     })
     .await
 }
@@ -1814,15 +1841,10 @@ async fn tree_steps_read_the_tree_state() {
 }
 
 /// Runs a write again while it is refused as a conflict or for capacity, as a caller would.
-async fn retrying<F, Fut>(write: F) -> Result<(), GraphError>
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<(), GraphError>>,
-{
+async fn retrying(write: impl AsyncFn() -> Result<(), GraphError>) -> Result<(), GraphError> {
     loop {
-        match write().await {
+        match unthrottled(&write).await {
             Err(GraphError::Conflict) => continue,
-            Err(GraphError::Throttled) => std::thread::sleep(Duration::from_millis(200)),
             result => return result,
         }
     }
@@ -1893,9 +1915,11 @@ async fn ids_with_key_characters_survive_every_operation() {
     ];
     for (id, label, age) in things {
         let thing = vertex(id, label, &[("age", Value::Int(age))]);
-        add_vertex(&thing, &indexes, |w| put_vertex(&client, &table, w))
-            .await
-            .unwrap();
+        unthrottled(async || {
+            add_vertex(&thing, &indexes, |w| put_vertex(&client, &table, w)).await
+        })
+        .await
+        .unwrap();
     }
     for e in [
         edge("a", "has_site", "a#b"),
@@ -2001,9 +2025,11 @@ async fn floats_round_trip_exactly_and_are_indexed() {
     ];
     for (id, value) in &readings {
         let meter = vertex(id, "meter", &[("reading", value.clone())]);
-        add_vertex(&meter, &indexes, |w| put_vertex(&client, &table, w))
-            .await
-            .unwrap();
+        unthrottled(async || {
+            add_vertex(&meter, &indexes, |w| put_vertex(&client, &table, w)).await
+        })
+        .await
+        .unwrap();
     }
     let feeds = EdgeWithProperties {
         edge: edge("max", "feeds", "min"),
@@ -2099,7 +2125,7 @@ async fn nested_values_round_trip_and_are_replaced_whole() {
             ("empty", map(&[])),
         ],
     );
-    add_vertex(&north, &indexes, |w| put_vertex(&client, &table, w))
+    unthrottled(async || add_vertex(&north, &indexes, |w| put_vertex(&client, &table, w)).await)
         .await
         .unwrap();
     add_v(&client, &table, &vertex("hall", "building", &[]))
@@ -2187,13 +2213,13 @@ async fn the_graph_handle_runs_over_the_table() {
     ];
     for (id, label, name, level) in things {
         let properties = [(key("name"), name.into()), (key("level"), level.into())];
-        g.add_vertex(v(id), label, properties).await.unwrap();
+        let add = async || g.add_vertex(v(id), label, properties.clone()).await;
+        unthrottled(add).await.unwrap();
     }
     let none: [(PropertyKey, Value); 0] = [];
     for (source, target) in [("hub", "room"), ("room", "s1"), ("hub", "s2")] {
-        g.add_edge(v(source), "has", v(target), none.clone())
-            .await
-            .unwrap();
+        let add = async || g.add_edge(v(source), "has", v(target), none.clone()).await;
+        unthrottled(add).await.unwrap();
     }
     let sorted = |mut ids: Vec<VertexId>| {
         ids.sort();
@@ -2215,11 +2241,17 @@ async fn the_graph_handle_runs_over_the_table() {
     let down = down.until(|c| c.has_label("sensor")).times(5).ids().await;
     assert_eq!(sorted(down.unwrap()), [v("s1"), v("s2")]);
 
-    g.update_vertex(v("s1"), [(key("name"), Some("T1".into()))])
+    let rename = async || {
+        g.update_vertex(v("s1"), [(key("name"), Some("T1".into()))])
+            .await
+    };
+    unthrottled(rename).await.unwrap();
+    unthrottled(async || g.remove_edge(v("hub"), "has", v("s2")).await)
         .await
         .unwrap();
-    g.remove_edge(v("hub"), "has", v("s2")).await.unwrap();
-    g.delete_vertex(v("s2")).await.unwrap();
+    unthrottled(async || g.delete_vertex(v("s2")).await)
+        .await
+        .unwrap();
     assert_eq!(g.v_has(key("name"), "T1").ids().await, Ok(vec![v("s1")]));
     assert_eq!(g.v_has(key("name"), "S2").count().await, Ok(0));
     let below = g.v([v("hub")]).descendants("org", None).ids().await;
@@ -2246,12 +2278,13 @@ async fn queries_run_in_spawned_tasks_over_the_table() {
         .build();
     let none: [(PropertyKey, Value); 0] = [];
     for id in ["hub", "room", "s1", "s2"] {
-        g.add_vertex(v(id), "node", none.clone()).await.unwrap();
-    }
-    for (source, target) in [("hub", "room"), ("room", "s1"), ("hub", "s2")] {
-        g.add_edge(v(source), "has", v(target), none.clone())
+        unthrottled(async || g.add_vertex(v(id), "node", none.clone()).await)
             .await
             .unwrap();
+    }
+    for (source, target) in [("hub", "room"), ("room", "s1"), ("hub", "s2")] {
+        let add = async || g.add_edge(v(source), "has", v(target), none.clone()).await;
+        unthrottled(add).await.unwrap();
     }
     // Ids are namespaced on the test's thread, before the tasks move to the workers.
     let g = Arc::new(g);
