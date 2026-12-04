@@ -25,31 +25,42 @@ Record decisions here as they are made. Counts, updates and deletes are still op
   - No GSI for the reverse edge. Counts are still open.
 - **Value index:** base-table items, no GSI. For each property whose key the caller declares, `pk = P#<property key>#<S|I|B>#<value>`, `sk = V#<id>`, written in the same transaction as the vertex.
   - Equality only: the value is in the partition key, so range lookups (`age > 30`) need a second layout.
-  - Declared by the caller: a `BTreeSet<PropertyKey>` passed to `add_vertex` and to `Traversal::v_has`, which refuses an undeclared key.
+  - Declared by the caller: `Indexes` (a map from `PropertyKey` to `IndexKind`: `Equality`, `Range` or `Both`) passed to `add_vertex`, `Traversal::v_has` and `Traversal::v_has_where`, which refuse a key without the index they need. Nothing is stored in the table.
   - No backfill: a vertex added before a key was declared, or by a writer with a different declaration, is missing from the index, and a lookup cannot tell.
   - A delete must remove the index items in the vertex's transaction; index starts skip the existence read.
   - All vertices sharing one key and value sit in one partition, and an index start reads all of it.
+- **Range index:** base-table items, no GSI, written in the vertex's transaction beside any equality item. `pk = R#<property key>#<S|I>`, `sk = <ordered value>\0<id>`.
+  - Integers: the value with its sign bit flipped, as 16 hex digits, so byte order is numeric order. Strings: themselves (byte-wise UTF-8, DynamoDB's order).
+  - NUL (`keys::END`) ends the value: it sorts below every other character, so a value sorts before its extensions, and the id is everything after the first NUL. Text under a range-declared key may not contain NUL: `add_vertex` refuses it with `NulInRangeText`, writing nothing.
+  - Every item of value v sorts strictly between `v\0` and `v\u{1}`, so each predicate maps (`keys::range_of`) to a `KeyRange` with inclusive, optionally open bounds that never equal an item: one DynamoDB key condition (`BETWEEN`, `>=`, `<=`).
+  - Bools are not range-indexed: a bool under a range-declared key gets no range item.
+  - All vertices with one key and value type share a partition (a `shortcut:`); bucket when it gets hot.
+  - Same limits as the equality index: no backfill, a delete must remove the items, the start skips the existence read.
+  - Provisional (Claude's choice): the `R#` prefix, the NUL terminator and hex integer encoding, inclusive-only `KeyRange` bounds, and a reversed `between` answered with nothing and no query (DynamoDB refuses `BETWEEN` with lower > upper).
 - **Duplicate edge:** adding an edge that already exists is refused with `EdgeExists`; it is not an idempotent upsert.
 - **Vertices:** a vertex has an id, a label and properties. `add_edge` requires both vertices to exist, checked in the same transaction as the edge pair.
 - **Table management:** creating the table is not part of the library API; tests create their own.
 - **Open:** `VertexId`, `Label` and indexed string values have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key (`V#<id>`, `P#<key>#S#<value>`) at 2,048. Over-long keys fail in DynamoDB as a `Storage` error.
 - **Traversal language:** an embedded Rust builder (`Traversal::v(ids).out(label).has(key, value)`) producing a list of steps; no text syntax yet.
-  - A traversal starts from vertex ids (`Traversal::v`) or from the value index (`Traversal::v_has`). `V()` without either needs a scan; never scan.
-  - Steps: `out`, `in_`, `both` (one label or `None`), `has_label`, `has` (equality), `dedup`, `limit`. Terminals: `ids`, `vertices`.
+  - A traversal starts from vertex ids (`Traversal::v`), from the value index (`Traversal::v_has`) or from the range index (`Traversal::v_has_where(indexes, key, predicate)`). `V()` without either needs a scan; never scan.
+  - `v_has_where` is one paged range query and no vertex reads. It is refused at build with `NotIndexed` (no range index on the key) or `NotRangeIndexable` (`Neq`, a bool, mixed types in `Between`, text containing NUL).
+  - Predicates (`domain::Predicate`): `Eq`, `Neq`, `Gt`, `Gte`, `Lt`, `Lte`, `Between` (lower inclusive, upper exclusive, as Gremlin's `P.between`). Only one type compares (int, string; bool only `Eq`/`Neq`); another type or a missing property never matches, `Neq` included.
+  - Steps: `out`, `in_`, `both` (one label or `None`), `has_label`, `has` (equality), `has_where` (predicate), `dedup`, `limit`. Terminals: `ids`, `vertices`.
+  - Provisional (Claude's choice): the names `Predicate`, `has_where`, `v_has_where`, `IndexKind`, `Indexes`, and `query_range_fn` as the last parameter of `ids` and `vertices`.
   - Bag semantics as in Gremlin: two paths to a vertex yield it twice; `both` yields a self-loop vertex twice. Unknown start ids are dropped.
   - Result order is unspecified, for traversals and for `logic::edges`. Tests sort results before comparing; `limit` keeps any `n`.
   - `repeat(body, times)` and `repeat_emit(body, times)`: the body is a `Body`, a builder with the plain steps only, so repeats cannot nest and there is no unbounded form. `repeat` returns the traversers after exactly `times` rounds (0 changes nothing); `repeat_emit` returns the bag of rounds 1..times, without the start (Gremlin's `repeat().emit().times()`). A round is a normal run of the body steps, so the cost rule holds per round (one query per distinct vertex and direction, each vertex read once per run). It stops early on an empty frontier.
   - Provisional (Claude's choice): the names `repeat` / `repeat_emit`, the bound as a second argument (not a `.times(n)` call, so a missing bound is a compile error), the body as a closure over `Body` (not a `Traversal`, so no runtime check is needed), and an empty body allowed (identity).
-  - Not built: `path`, edge steps, range predicates, `order`, nested `repeat`, `until`.
+  - Not built: `path`, edge steps, `order`, nested `repeat`, `until`.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
 ## Architecture
 
-- `domain`: `VertexId`, `Label`, `PropertyKey`, `Value` (string, integer or bool; no floats yet), `Vertex`, `Edge`, `Direction`. Ids, labels and keys are built only through `parse`.
-- `keys`: the item key layout above, as pure functions (encode, prefix, decode).
+- `domain`: `VertexId`, `Label`, `PropertyKey`, `Value` (string, integer or bool; no floats yet), `Vertex`, `Edge`, `Direction`, `IndexKind`/`Indexes`, `Predicate`. Ids, labels and keys are built only through `parse`.
+- `keys`: the item key layout above, as pure functions (encode, prefix, range, decode), and `KeyRange`, the description a range query closure receives.
 - `logic`: graph operations (`add_vertex`, `get_vertex`, `add_edge`, `edges`). Storage comes in as closures over `Key`s; unit tests pass an in-memory map.
 - `traversal`: the stage list (a plain step or a bounded repeat of plain steps), its builder and the interpreter. It runs one frontier at a time on top of `logic::edges` and `logic::get_vertex`: one query per distinct vertex and direction per hop, at most 16 storage calls in flight, and each vertex read once per run. Its unit tests count storage calls.
-- `dynamodb`: the adapter (`put_vertex`, `get_vertex`, `put_edge`, `query_prefix`), the only module that names the AWS SDK. `put_edge` is one transaction: two puts plus an existence check per vertex (one for a self-loop). Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
+- `dynamodb`: the adapter (`put_vertex`, `get_vertex`, `put_edge`, `query_prefix`, `query_range`), the only module that names the AWS SDK. `put_edge` is one transaction: two puts plus an existence check per vertex (one for a self-loop). Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
 
 ## Commands
 
