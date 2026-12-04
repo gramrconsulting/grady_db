@@ -173,6 +173,34 @@ enum Ends {
     Last,
     /// The traversers after each round.
     Emit,
+    /// After each round, the traversers whose vertex passes every filter; the others go on.
+    Until(Vec<Step>),
+}
+
+/// The condition of [`Repeat::until`]: vertex filters that must all hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Until(Vec<Step>);
+
+impl Until {
+    /// Holds for a vertex with this label.
+    pub fn has_label(self, label: Label) -> Self {
+        self.then(Step::HasLabel(label))
+    }
+
+    /// Holds for a vertex whose property `key` equals `value`.
+    pub fn has(self, key: PropertyKey, value: Value) -> Self {
+        self.then(Step::Has(key, value))
+    }
+
+    /// Holds for a vertex whose property `key` satisfies `predicate`.
+    pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
+        self.then(Step::HasWhere(key, predicate))
+    }
+
+    fn then(mut self, step: Step) -> Self {
+        self.0.push(step);
+        self
+    }
 }
 
 impl Repeat {
@@ -184,6 +212,14 @@ impl Repeat {
     /// Up to `rounds` applications; the result is the traversers after each, as a bag.
     pub fn emit(rounds: usize) -> Self {
         Self::ending(Ends::Emit, rounds)
+    }
+
+    /// Gremlin's `repeat(body).until(condition)`, bounded: after each round, the traversers whose
+    /// vertex satisfies `condition` leave the loop as results and the others go on. Traversers
+    /// still in the loop after `max_rounds` are dropped (Gremlin has no bound). The start
+    /// traversers are not tested.
+    pub fn until(condition: impl FnOnce(Until) -> Until, max_rounds: usize) -> Self {
+        Self::ending(Ends::Until(condition(Until(Vec::new())).0), max_rounds)
     }
 
     fn ending(ends: Ends, rounds: usize) -> Self {
@@ -446,8 +482,8 @@ impl Traversal {
     }
 
     /// Applies the body round after round, as `repeat` describes; stops early once no
-    /// traverser is left.
-    fn repeat_with(mut self, body: impl FnOnce(Body) -> Body, repeat: Repeat) -> Self {
+    /// traverser is left. Condition reads go through the per-run cache, as filters do.
+    pub fn repeat_with(mut self, body: impl FnOnce(Body) -> Body, repeat: Repeat) -> Self {
         let body = body(Body(Vec::new(), PhantomData)).0;
         self.stages.push(Stage::Repeat { body, repeat });
         self
@@ -714,6 +750,18 @@ where
         .collect())
 }
 
+/// Whether `vertex` passes the vertex filter `step`.
+fn holds(step: &Step, vertex: &Vertex) -> bool {
+    match step {
+        Step::HasLabel(label) => vertex.label == *label,
+        Step::Has(key, value) => vertex.properties.get(key) == Some(value),
+        Step::HasWhere(key, predicate) => {
+            (vertex.properties.get(key)).is_some_and(|x| predicate.test(x))
+        }
+        step => unreachable!("{step:?} is no vertex filter"),
+    }
+}
+
 /// The traversers whose element has a value, stably sorted by it; the others are dropped.
 fn sorted<T>(traversers: Vec<T>, value: impl Fn(&T) -> Option<Value>, order: Order) -> Vec<T> {
     let mut kept: Vec<(Value, T)> = (traversers.into_iter())
@@ -829,16 +877,8 @@ where
         (Step::HasWhere(key, predicate), Edges(edges)) => keep(edges, &|e| {
             e.properties.get(key).is_some_and(|x| predicate.test(x))
         }),
-        (Step::HasLabel(label), Vertices(ids)) => {
-            Vertices(filter(ids, cache, get_vertices_fn, |v| v.label == *label).await?)
-        }
-        (Step::Has(key, value), Vertices(ids)) => {
-            let keep = |v: &Vertex| v.properties.get(key) == Some(value);
-            Vertices(filter(ids, cache, get_vertices_fn, keep).await?)
-        }
-        (Step::HasWhere(key, predicate), Vertices(ids)) => {
-            let keep = |v: &Vertex| v.properties.get(key).is_some_and(|x| predicate.test(x));
-            Vertices(filter(ids, cache, get_vertices_fn, keep).await?)
+        (Step::HasLabel(_) | Step::Has(..) | Step::HasWhere(..), Vertices(ids)) => {
+            Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?)
         }
         (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
     })
@@ -870,13 +910,24 @@ where
             frontier = apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
         }
         current = frontier.vertices();
-        if repeat.ends == Ends::Emit {
-            found.extend(current.iter().cloned());
+        match &repeat.ends {
+            Ends::Last => {}
+            Ends::Emit => found.extend(current.iter().cloned()),
+            Ends::Until(condition) => {
+                load(cache, current.iter().map(|(id, _)| id), get_vertices_fn).await?;
+                let done = |(id, _): &(VertexId, Path)| {
+                    let vertex = cache[id].as_ref();
+                    vertex.is_some_and(|v| condition.iter().all(|step| holds(step, v)))
+                };
+                let (done, rest) = current.into_iter().partition(done);
+                found.extend(done);
+                current = rest;
+            }
         }
     }
     Ok(match repeat.ends {
         Ends::Last => current,
-        Ends::Emit => found,
+        Ends::Emit | Ends::Until(_) => found,
     })
 }
 
@@ -1994,6 +2045,71 @@ mod tests {
     ///
     /// x29, x30 and x31 have ages 29, 30, 31 and names "a", "a#", "a#b"; y has the text "30"
     /// as age and the name "ab"; z has no properties.
+    fn robot() -> impl FnOnce(Until) -> Until {
+        |c| c.has_label(label("robot"))
+    }
+
+    /// Given alice likes the robot dave and knows bob and carol, who know dave, when out is
+    /// repeated until a robot is reached, then dave leaves the loop after round 1 by likes and
+    /// after round 2 through bob and through carol: three results, each with its own path.
+    #[tokio::test]
+    async fn until_lets_each_traverser_leave_at_its_own_depth() {
+        let store = Store::new();
+        let walk = || start(&["alice"]).repeat_with(|b| b.out(None), Repeat::until(robot(), 5));
+        assert_eq!(store.ids(walk()).await, vec!["dave", "dave", "dave"]);
+        assert_eq!(
+            store.paths(walk()).await,
+            vec!["alice > bob > dave", "alice > carol > dave", "alice > dave"]
+        );
+    }
+
+    /// The until walk above: alice read at the start, bob, carol and dave read once for the
+    /// condition; alice queried in round 1, bob and carol in round 2; round 3 has no traverser
+    /// and makes no call.
+    #[tokio::test]
+    async fn until_reads_each_tested_vertex_once_and_stops_on_an_empty_frontier() {
+        let store = Store::new();
+        let walk = start(&["alice"]).repeat_with(|b| b.out(None), Repeat::until(robot(), 5));
+        store.ids(walk).await;
+        assert_eq!((store.gets.get(), store.queries.get()), (4, 3));
+    }
+
+    /// Given alice knows bob (30) and carol (42), who know dave (no age), when out(knows) is
+    /// repeated until age 42, then carol leaves after round 1 and bob goes on to dave, who never
+    /// satisfies it: the bound drops him, whatever it is.
+    #[tokio::test]
+    async fn until_drops_the_traversers_left_at_the_bound() {
+        let store = Store::new();
+        let aged = |n| {
+            let until = Repeat::until(|c| c.has(age(), Value::Int(42)), n);
+            start(&["alice"]).repeat_with(|b| b.out(knows()), until)
+        };
+        assert_eq!(store.ids(aged(1)).await, vec!["carol"]);
+        assert_eq!(store.ids(aged(5)).await, vec!["carol"]);
+        assert_eq!(store.ids(aged(0)).await, Vec::<String>::new());
+
+        let robots =
+            |n| start(&["alice"]).repeat_with(|b| b.out(knows()), Repeat::until(robot(), n));
+        assert_eq!(store.ids(robots(1)).await, Vec::<String>::new());
+        assert_eq!(store.ids(robots(2)).await, vec!["dave", "dave"]);
+    }
+
+    /// Given fay, gus and hal know each other in a cycle of people, when out(knows) is repeated
+    /// until a robot, then no one ever leaves and the bound drops everyone; alice, a person
+    /// herself, is not tested at the start.
+    #[tokio::test]
+    async fn until_tests_only_after_a_round() {
+        let store = Store::new();
+        let cycle = start(&["fay"]).repeat_with(|b| b.out(knows()), Repeat::until(robot(), 7));
+        assert_eq!(store.ids(cycle).await, Vec::<String>::new());
+        let people = Repeat::until(|c| c.has_label(label("person")), 3);
+        let first = start(&["alice"]).repeat_with(|b| b.out(knows()), people);
+        assert_eq!(store.ids(first).await, vec!["bob", "carol"]);
+        let has_where = Repeat::until(|c| c.has_where(age(), Predicate::Lt(Value::Int(40))), 3);
+        let young = start(&["alice"]).repeat_with(|b| b.out(knows()), has_where);
+        assert_eq!(store.ids(young).await, vec!["bob"]);
+    }
+
     async fn boundary_people(indexes: &Indexes) -> Store {
         let mut store = Store::new();
         let items = std::cell::RefCell::new(BTreeMap::new());
