@@ -38,7 +38,9 @@ Record decisions here as they are made. Counts, updates and deletes are still op
   - Steps: `out`, `in_`, `both` (one label or `None`), `has_label`, `has` (equality), `dedup`, `limit`. Terminals: `ids`, `vertices`.
   - Bag semantics as in Gremlin: two paths to a vertex yield it twice; `both` yields a self-loop vertex twice. Unknown start ids are dropped.
   - Result order is unspecified, for traversals and for `logic::edges`. Tests sort results before comparing; `limit` keeps any `n`.
-  - Not built: `repeat`, `path`, edge steps, range predicates, `order`.
+  - `repeat(body, times)` and `repeat_emit(body, times)`: the body is a `Body`, a builder with the plain steps only, so repeats cannot nest and there is no unbounded form. `repeat` returns the traversers after exactly `times` rounds (0 changes nothing); `repeat_emit` returns the bag of rounds 1..times, without the start (Gremlin's `repeat().emit().times()`). A round is a normal run of the body steps, so the cost rule holds per round (one query per distinct vertex and direction, each vertex read once per run). It stops early on an empty frontier.
+  - Provisional (Claude's choice): the names `repeat` / `repeat_emit`, the bound as a second argument (not a `.times(n)` call, so a missing bound is a compile error), the body as a closure over `Body` (not a `Traversal`, so no runtime check is needed), and an empty body allowed (identity).
+  - Not built: `path`, edge steps, range predicates, `order`, nested `repeat`, `until`.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
 ## Architecture
@@ -46,7 +48,7 @@ Record decisions here as they are made. Counts, updates and deletes are still op
 - `domain`: `VertexId`, `Label`, `PropertyKey`, `Value` (string, integer or bool; no floats yet), `Vertex`, `Edge`, `Direction`. Ids, labels and keys are built only through `parse`.
 - `keys`: the item key layout above, as pure functions (encode, prefix, decode).
 - `logic`: graph operations (`add_vertex`, `get_vertex`, `add_edge`, `edges`). Storage comes in as closures over `Key`s; unit tests pass an in-memory map.
-- `traversal`: the step list, its builder and the interpreter. It runs one frontier at a time on top of `logic::edges` and `logic::get_vertex`: one query per distinct vertex and direction per hop, at most 16 storage calls in flight, and each vertex read once per run. Its unit tests count storage calls.
+- `traversal`: the stage list (a plain step or a bounded repeat of plain steps), its builder and the interpreter. It runs one frontier at a time on top of `logic::edges` and `logic::get_vertex`: one query per distinct vertex and direction per hop, at most 16 storage calls in flight, and each vertex read once per run. Its unit tests count storage calls.
 - `dynamodb`: the adapter (`put_vertex`, `get_vertex`, `put_edge`, `query_prefix`), the only module that names the AWS SDK. `put_edge` is one transaction: two puts plus an existence check per vertex (one for a self-loop). Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
 
 ## Commands
