@@ -15,6 +15,7 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use aws_smithy_json::deserialize::{json_token_iter, token::expect_document};
 use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
+use graph_ddb::domain::Order;
 use graph_ddb::domain::{
     Edge, IndexKind, Indexes, Label, Predicate, Properties, PropertyKey, Value, Vertex, VertexId,
 };
@@ -22,7 +23,7 @@ use graph_ddb::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
 };
 use graph_ddb::logic::{GraphError, add_edge, add_vertex};
-use graph_ddb::traversal::{self, Traversal};
+use graph_ddb::traversal::{self, Element, Traversal};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
@@ -761,6 +762,10 @@ async fn ancestors_match_the_materialized_path() {
 async fn sensors_under_a_subtree_match_the_sensor_partition() {
     imported();
     let client = &emulator_client().await;
+    if sensors_under(&COMPANY).is_empty() {
+        println!("note: {} has no active sensor", *COMPANY);
+        return;
+    }
     let node = most(&subtree(&COMPANY), |n| sensors_under(n).len());
     let expected = vids(sensors_under(&node).into_iter().map(pk));
 
@@ -853,5 +858,263 @@ async fn index_lookups_match_the_level_partitions() {
         &by_level,
         found_levels.len(),
         "2 GSI Queries",
+    );
+}
+
+// ---- Queries the current design has no index for, against brute force ----
+
+/// The node walk up from a vertex: its owning node (for a sensor) and every ancestor.
+fn up(b: traversal::Body) -> traversal::Body {
+    b.in_(None).has_where(key("level"), is_node())
+}
+
+/// Given the company's formulas, when the sensor referenced by the most formulas is walked back
+/// along references and on to the formulas' nodes, then it finds the formulas whose terms name it
+/// and the nodes that own them.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn formulas_referencing_a_sensor_are_found() {
+    imported();
+    let client = &emulator_client().await;
+    let formulas = formulas();
+    let referencing = |s: &str| -> Vec<&Item> {
+        let names = |f: &&&Item| references(f).iter().any(|r| r == s);
+        formulas.iter().filter(names).copied().collect()
+    };
+    let referenced: Vec<String> = formulas.iter().flat_map(|f| references(f)).collect();
+    let referenced: Vec<String> = referenced
+        .into_iter()
+        .filter(|r| r.starts_with("S#"))
+        .collect();
+    if referenced.is_empty() {
+        println!("note: no formula of {} references a sensor", *COMPANY);
+        return;
+    }
+    let sensor = most(&referenced, |s| referencing(s).len());
+    let expected_formulas = vids(
+        referencing(&sensor)
+            .iter()
+            .map(|f| format!("{}#{}", pk(f), sk(f))),
+    );
+    let expected_nodes = vids(referencing(&sensor).iter().map(|f| pk(f)));
+
+    let (by_formula, by_node) = (Calls::default(), Calls::default());
+    let back = Traversal::v([vid(&sensor)]).in_(label("references"));
+    let found_formulas = sorted(run!(traversal::ids, &back, client, &by_formula));
+    let owners = back.in_(label("has_formula"));
+    let found_nodes = sorted(run!(traversal::ids, &owners, client, &by_node));
+
+    assert_eq!(found_formulas, expected_formulas);
+    assert_eq!(found_nodes, expected_nodes);
+    let current = "no index: 1 GSI Query for the company's formulas, terms scanned in memory";
+    cost(
+        "formulas referencing a sensor",
+        &by_formula,
+        found_formulas.len(),
+        current,
+    );
+    cost(
+        "nodes owning those formulas",
+        &by_node,
+        found_nodes.len(),
+        current,
+    );
+}
+
+const GRANTS: [&str; 3] = ["administrates", "reads", "writes"];
+
+/// Given the company's access edges, when the sensor reachable by the most users is walked up to
+/// its node and every ancestor, then the incoming grants there come from exactly the users whose
+/// administrates, reads or writes edge targets a node on the sensor's path within the company.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn users_who_reach_a_sensor_are_found() {
+    imported();
+    let client = &emulator_client().await;
+    if sensors_under(&COMPANY).is_empty() {
+        println!("note: {} has no active sensor", *COMPANY);
+        return;
+    }
+    let sensors = sensors_under(&COMPANY);
+    let reaching = |sensor: &str| {
+        let row = sensors.iter().find(|s| pk(s) == sensor).unwrap();
+        let segments: Vec<&str> = path(row).split('|').collect();
+        let from = segments
+            .iter()
+            .position(|s| *s == COMPANY.as_str())
+            .unwrap();
+        let on_path = &segments[from..segments.len() - 1];
+        let grants = items().iter().filter(|i| {
+            let (verb, node) = sk(i).split_once('#').unwrap_or_default();
+            pk(i).starts_with("U#") && GRANTS.contains(&verb) && on_path.contains(&node)
+        });
+        grants.map(pk).collect::<BTreeSet<_>>()
+    };
+    let ids: Vec<String> = sensors.iter().map(|s| pk(s)).collect();
+    let sensor = most(&ids, |s| reaching(s).len());
+    let expected = vids(reaching(&sensor));
+
+    let calls = Calls::default();
+    let nodes = Traversal::v([vid(&sensor)]).repeat_emit(up, 9);
+    // No union of labels: one traversal per kind of grant.
+    let mut found = Vec::new();
+    for verb in GRANTS {
+        let users = nodes.clone().in_(label(verb));
+        found.extend(run!(traversal::ids, &users, client, &calls));
+    }
+    let found: Vec<VertexId> = found
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    assert_eq!(found, expected);
+    if found.is_empty() {
+        println!(
+            "note: no user has a grant inside {} on a sensor's path",
+            *COMPANY
+        );
+    }
+    let current = "1 Query (sensor row, path) + 3 GSI Queries per node on the path";
+    cost("users who reach a sensor", &calls, found.len(), current);
+}
+
+/// Given the deepest sensor, when it is walked up until the company's level, then its one path
+/// lists the sensor, its node and each ancestor up to the company, as its materialized path does
+/// in reverse.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn the_path_from_a_sensor_to_the_company_is_found() {
+    imported();
+    let client = &emulator_client().await;
+    if sensors_under(&COMPANY).is_empty() {
+        println!("note: {} has no active sensor", *COMPANY);
+        return;
+    }
+    let sensors = sensors_under(&COMPANY);
+    let ids: Vec<String> = sensors.iter().map(|s| pk(s)).collect();
+    let depth = |s: &str| {
+        path(sensors.iter().find(|r| pk(r) == s).unwrap())
+            .split('|')
+            .count()
+    };
+    let sensor = most(&ids, depth);
+    let segments: Vec<&str> = path(sensors.iter().find(|r| pk(r) == sensor).unwrap())
+        .split('|')
+        .collect();
+    let from = segments
+        .iter()
+        .position(|s| *s == COMPANY.as_str())
+        .unwrap();
+    let expected: Vec<Element> = segments[from..]
+        .iter()
+        .rev()
+        .map(|s| Element::Vertex(vid(s)))
+        .collect();
+
+    let calls = Calls::default();
+    let company_level = Value::Int(level(&COMPANY));
+    let walk = Traversal::v([vid(&sensor)])
+        .repeat_emit(up, 9)
+        .has(key("level"), company_level);
+    let found = run!(traversal::paths, &walk, client, &calls);
+
+    assert_eq!(found, vec![expected]);
+    cost(
+        "path from a sensor to the company",
+        &calls,
+        found[0].len(),
+        "1 Query (path on the sensor row)",
+    );
+}
+
+/// Given the company's sub-meter links, when the main meter with the most direct sub-meters is
+/// walked back along sub_meter_of, then it reaches every sensor whose chain of sub_meter_of leads
+/// to it.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn sub_meter_chains_are_followed() {
+    imported();
+    let client = &emulator_client().await;
+    let sensors = sensors_under(&COMPANY);
+    let main_of: HashMap<String, String> = sensors
+        .iter()
+        .filter_map(|s| Some((pk(s), text(s, "sub_meter_of")?.to_owned())))
+        .collect();
+    if main_of.is_empty() {
+        println!("note: no sensor of {} is a sub-meter", *COMPANY);
+        return;
+    }
+    let chain = |s: &str| {
+        std::iter::successors(main_of.get(s), |m| main_of.get(m.as_str()))
+            .take(10)
+            .count()
+    };
+    let mains: Vec<String> = main_of.values().cloned().collect();
+    let main = most(&mains, |m| main_of.values().filter(|v| *v == m).count());
+    let under = main_of.keys().filter(|s| {
+        std::iter::successors(main_of.get(s.as_str()), |m| main_of.get(m.as_str()))
+            .take(10)
+            .any(|m| *m == main)
+    });
+    let expected = vids(under);
+
+    let calls = Calls::default();
+    let walk = Traversal::v([vid(&main)]).repeat_emit(|b| b.in_(label("sub_meter_of")), 9);
+    let found = sorted(run!(traversal::ids, &walk, client, &calls));
+
+    assert_eq!(found, expected);
+    let longest = main_of.keys().map(|s| chain(s)).max().unwrap();
+    println!(
+        "note: the longest sub-meter chain of {} has {longest} link(s)",
+        *COMPANY
+    );
+    let current =
+        "no reverse index: 1 GSI Query for the company's sensors, links followed in memory";
+    cost("sub-meters of a main meter", &calls, found.len(), current);
+}
+
+/// Given the node with the most sensors, when its sensors are ordered by name and limited to 3,
+/// then the names are the first 3 of its sensors' names in byte order.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn sensors_of_a_node_ordered_by_name_are_limited() {
+    imported();
+    let client = &emulator_client().await;
+    let sensors_of = |n: &str| query(n, "has_sensor#");
+    let node = most(&company_nodes(), |n| sensors_of(n).len());
+    let rows = sensors_under(&COMPANY);
+    let name = |s: &str| {
+        text(rows.iter().find(|r| pk(r) == s).unwrap(), "name")
+            .unwrap()
+            .to_owned()
+    };
+    let names = sorted(
+        sensors_of(&node)
+            .iter()
+            .map(|e| name(target(sk(e))))
+            .collect(),
+    );
+    let expected: Vec<Value> = names.into_iter().take(3).map(Value::Str).collect();
+
+    let calls = Calls::default();
+    let first = Traversal::v([vid(&node)])
+        .out(label("has_sensor"))
+        .order(key("name"), Order::Asc)
+        .limit(3);
+    let found = run!(traversal::vertices, &first, client, &calls);
+    let found: Vec<Value> = found
+        .iter()
+        .map(|v| v.properties[&key("name")].clone())
+        .collect();
+
+    // After order, the result order is specified: no sorting here.
+    assert_eq!(found, expected);
+    let current = "1 Query + 1 Query per sensor, sorted in memory";
+    cost(
+        "first 3 sensors of a node by name",
+        &calls,
+        found.len(),
+        current,
     );
 }
