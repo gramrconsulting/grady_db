@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, Predicate, Properties,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, ParseError, Predicate, Properties,
     PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 
@@ -76,6 +76,9 @@ pub enum GraphError {
     TreeLoop(TreeName, VertexId),
     #[error("storage: {0}")]
     Storage(String),
+    /// A plain argument of the graph handle did not parse; nothing was read or written.
+    #[error("invalid argument: {0}")]
+    Invalid(ParseError),
 }
 
 /// The most operations DynamoDB allows in one transaction.
