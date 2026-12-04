@@ -1,12 +1,13 @@
-//! Key layout of the two items that make up an edge. Pure: no DynamoDB types.
+//! Key layout of every item. Pure: no DynamoDB types.
 //!
 //! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label` and `props`
+//! - Index:    pk = `P#<property key>#<S|I|B>#<value>`, sk = `V#<id>`, for declared property keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`
 
 use std::collections::BTreeMap;
 
-use crate::domain::{Direction, Edge, Label, SEP, Value, VertexId};
+use crate::domain::{Direction, Edge, Label, PropertyKey, SEP, Value, VertexId};
 
 /// A full item key, or a partition key plus sort-key prefix for a query.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -34,6 +35,39 @@ pub fn vertex_key(vertex: &VertexId) -> Key {
         pk: partition(vertex),
         sk: "V".into(),
     }
+}
+
+// shortcut: all vertices sharing one key and value are in one partition; bucket it when a value gets hot.
+fn index_partition(key: &PropertyKey, value: &Value) -> String {
+    // The type tag keeps Int(42) and Str("42") apart; the value comes last, so it may contain `#`.
+    let value = match value {
+        Value::Str(s) => format!("S{SEP}{s}"),
+        Value::Int(i) => format!("I{SEP}{i}"),
+        Value::Bool(b) => format!("B{SEP}{b}"),
+    };
+    format!("P{SEP}{}{SEP}{value}", key.as_str())
+}
+
+/// The key of the item that makes `vertex` findable by `key = value`.
+pub fn index_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Key {
+    Key {
+        pk: index_partition(key, value),
+        sk: partition(vertex),
+    }
+}
+
+/// Partition and sort-key prefix matching every vertex with `key = value`.
+pub fn index_prefix(key: &PropertyKey, value: &Value) -> Key {
+    Key {
+        pk: index_partition(key, value),
+        sk: format!("V{SEP}"),
+    }
+}
+
+/// The vertex an index item points at; `None` if the key is not an index key.
+pub fn vertex_from_index_key(key: &Key) -> Option<VertexId> {
+    key.pk.strip_prefix("P#")?;
+    VertexId::parse(key.sk.strip_prefix("V#")?).ok()
 }
 
 fn tag(direction: Direction) -> char {
@@ -167,6 +201,49 @@ mod tests {
             assert_eq!(vertex.pk, prefix.pk);
             assert!(!vertex.sk.starts_with(&prefix.sk));
         }
+    }
+
+    fn age() -> PropertyKey {
+        PropertyKey::parse("age").unwrap()
+    }
+
+    #[test]
+    fn an_index_item_is_keyed_by_property_and_value_then_vertex() {
+        let alice = VertexId::parse("alice").unwrap();
+        let item = index_key(&age(), &Value::Int(42), &alice);
+        assert_eq!(item, key("P#age#I#42", "V#alice"));
+        let prefix = index_prefix(&age(), &Value::Int(42));
+        assert_eq!(prefix.pk, item.pk);
+        assert!(item.sk.starts_with(&prefix.sk));
+        assert!(!prefix.sk.is_empty());
+        assert_eq!(vertex_from_index_key(&item), Some(alice));
+    }
+
+    #[test]
+    fn values_of_different_types_or_keys_have_different_index_partitions() {
+        let name = PropertyKey::parse("name").unwrap();
+        let partitions = [
+            index_prefix(&age(), &Value::Int(42)).pk,
+            index_prefix(&age(), &Value::Str("42".into())).pk,
+            index_prefix(&age(), &Value::Int(-42)).pk,
+            index_prefix(&age(), &Value::Bool(true)).pk,
+            index_prefix(&age(), &Value::Str("true".into())).pk,
+            index_prefix(&name, &Value::Int(42)).pk,
+            index_prefix(&name, &Value::Str("a#b".into())).pk,
+            index_prefix(&name, &Value::Str("a".into())).pk,
+        ];
+        let distinct: std::collections::BTreeSet<_> = partitions.iter().collect();
+        assert_eq!(distinct.len(), partitions.len());
+    }
+
+    #[test]
+    fn a_key_that_is_not_an_index_key_points_at_no_vertex() {
+        assert_eq!(vertex_from_index_key(&key("V#alice", "V#bob")), None);
+        assert_eq!(
+            vertex_from_index_key(&key("P#age#I#42", "O#knows#bob")),
+            None
+        );
+        assert_eq!(vertex_from_index_key(&key("P#age#I#42", "V#")), None);
     }
 
     #[test]
