@@ -30,6 +30,14 @@ pub struct EdgeWrite {
     pub must_exist: Vec<Key>,
 }
 
+/// One atomic write: the vertex item is new, and its index items go in with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexWrite {
+    pub key: Key,
+    pub record: Record,
+    pub index: Vec<Key>,
+}
+
 pub fn vertex_key(vertex: &VertexId) -> Key {
     Key {
         pk: partition(vertex),

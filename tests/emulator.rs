@@ -125,7 +125,20 @@ fn vertex(id: &str, label: &str, properties: &[(&str, Value)]) -> Vertex {
 }
 
 async fn add_v(client: &Client, table: &str, vertex: &Vertex) -> Result<(), GraphError> {
-    add_vertex(vertex, |k, r| put_vertex(client, table, k, r)).await
+    add_indexed(client, table, vertex, &[]).await
+}
+
+async fn add_indexed(
+    client: &Client,
+    table: &str,
+    vertex: &Vertex,
+    indexed: &[&str],
+) -> Result<(), GraphError> {
+    let indexed = indexed
+        .iter()
+        .map(|k| PropertyKey::parse(k).unwrap())
+        .collect();
+    add_vertex(vertex, &indexed, |write| put_vertex(client, table, write)).await
 }
 
 /// A fresh table holding the vertices alice, bob and carol.

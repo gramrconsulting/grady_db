@@ -1,7 +1,12 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
 use crate::domain::{Direction, Edge, Label, PropertyKey, Vertex, VertexId};
-use crate::keys::{EdgeWrite, Key, Record, edge_from_key, edge_key, edge_prefix, vertex_key};
+use std::collections::BTreeSet;
+
+use crate::keys::{
+    EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix, index_key,
+    vertex_key,
+};
 
 /// What a storage closure can report.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -24,26 +29,39 @@ pub enum GraphError {
     VertexMissing(VertexId),
     #[error("edge {0:?} already exists")]
     EdgeExists(Edge),
-    #[error("item {0:?} is not a valid edge key")]
+    #[error("item {0:?} is not a valid key of its kind")]
     CorruptKey(Key),
     #[error("storage: {0}")]
     Storage(String),
 }
 
-fn storage(e: StoreError) -> GraphError {
+pub(crate) fn storage(e: StoreError) -> GraphError {
     match e {
         StoreError::Other(msg) => GraphError::Storage(msg),
         e => GraphError::Storage(e.to_string()),
     }
 }
 
-/// Adds `vertex`. `put_vertex_fn` must fail with `StoreError::AlreadyExists`, writing
-/// nothing, if the key exists.
-pub async fn add_vertex<F, Fut>(vertex: &Vertex, put_vertex_fn: F) -> Result<(), GraphError>
+/// Adds `vertex`, findable afterwards by each of its properties whose key is in `indexed`.
+/// `put_vertex_fn` must apply the write atomically and fail with `StoreError::AlreadyExists`,
+/// writing nothing, if the vertex key exists.
+///
+/// The index only knows vertices added with the key declared: there is no backfill.
+pub async fn add_vertex<F, Fut>(
+    vertex: &Vertex,
+    indexed: &BTreeSet<PropertyKey>,
+    put_vertex_fn: F,
+) -> Result<(), GraphError>
 where
-    F: FnOnce(Key, Record) -> Fut,
+    F: FnOnce(VertexWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
+    let index = vertex
+        .properties
+        .iter()
+        .filter(|(key, _)| indexed.contains(*key))
+        .map(|(key, value)| index_key(key, value, &vertex.id))
+        .collect();
     let record = Record {
         label: vertex.label.as_str().to_owned(),
         properties: vertex
@@ -52,12 +70,15 @@ where
             .map(|(k, v)| (k.as_str().to_owned(), v.clone()))
             .collect(),
     };
-    put_vertex_fn(vertex_key(&vertex.id), record)
-        .await
-        .map_err(|e| match e {
-            StoreError::AlreadyExists => GraphError::VertexExists(vertex.id.clone()),
-            e => storage(e),
-        })
+    let write = VertexWrite {
+        key: vertex_key(&vertex.id),
+        record,
+        index,
+    };
+    put_vertex_fn(write).await.map_err(|e| match e {
+        StoreError::AlreadyExists => GraphError::VertexExists(vertex.id.clone()),
+        e => storage(e),
+    })
 }
 
 /// The vertex with `id`, if there is one.
@@ -148,12 +169,13 @@ mod tests {
     struct Store(RefCell<BTreeMap<Key, Option<Record>>>);
 
     impl Store {
-        async fn put_vertex(&self, key: Key, record: Record) -> Result<(), StoreError> {
+        async fn put_vertex(&self, write: VertexWrite) -> Result<(), StoreError> {
             let mut items = self.0.borrow_mut();
-            if items.contains_key(&key) {
+            if items.contains_key(&write.key) {
                 return Err(StoreError::AlreadyExists);
             }
-            items.insert(key, Some(record));
+            items.insert(write.key, Some(write.record));
+            items.extend(write.index.into_iter().map(|k| (k, None)));
             Ok(())
         }
 
@@ -183,7 +205,23 @@ mod tests {
         }
 
         async fn add_vertex(&self, vertex: &Vertex) -> Result<(), GraphError> {
-            add_vertex(vertex, |k, r| self.put_vertex(k, r)).await
+            self.add_indexed(vertex, &[]).await
+        }
+
+        async fn add_indexed(&self, vertex: &Vertex, indexed: &[&str]) -> Result<(), GraphError> {
+            let indexed = indexed
+                .iter()
+                .map(|k| PropertyKey::parse(k).unwrap())
+                .collect();
+            add_vertex(vertex, &indexed, |write| self.put_vertex(write)).await
+        }
+
+        fn has_item(&self, pk: &str, sk: &str) -> bool {
+            let key = Key {
+                pk: pk.into(),
+                sk: sk.into(),
+            };
+            self.0.borrow().contains_key(&key)
         }
 
         async fn vertex(&self, id: &str) -> Option<Vertex> {
@@ -259,6 +297,43 @@ mod tests {
             Err(GraphError::VertexExists(v("alice")))
         );
         assert_eq!(store.vertex("alice").await, Some(alice));
+    }
+
+    /// Given age is indexed and name is not, when alice (age 42, name Alice) is added,
+    /// then there is an index item for her age and none for her name.
+    #[tokio::test]
+    async fn a_vertex_is_indexed_by_its_declared_properties_only() {
+        let store = Store::default();
+        let alice = vertex(
+            "alice",
+            "person",
+            &[
+                ("age", Value::Int(42)),
+                ("name", Value::Str("Alice".into())),
+            ],
+        );
+        store.add_indexed(&alice, &["age", "height"]).await.unwrap();
+
+        assert!(store.has_item("P#age#I#42", "V#alice"));
+        assert_eq!(store.0.borrow().len(), 2);
+        assert_eq!(store.vertex("alice").await, Some(alice));
+    }
+
+    /// Given alice exists at age 42, when another alice aged 30 is refused,
+    /// then no index item for 30 is left behind.
+    #[tokio::test]
+    async fn a_refused_vertex_leaves_no_index_item() {
+        let store = Store::default();
+        let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+        store.add_indexed(&alice, &["age"]).await.unwrap();
+
+        let other = vertex("alice", "person", &[("age", Value::Int(30))]);
+        assert_eq!(
+            store.add_indexed(&other, &["age"]).await,
+            Err(GraphError::VertexExists(v("alice")))
+        );
+        assert!(!store.has_item("P#age#I#30", "V#alice"));
+        assert!(store.has_item("P#age#I#42", "V#alice"));
     }
 
     /// Given alice exists with no edges, when her edges are read, then there are none.

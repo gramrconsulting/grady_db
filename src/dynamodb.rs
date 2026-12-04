@@ -1,12 +1,14 @@
 //! DynamoDB adapter: the only module that names the AWS SDK. Wrap these in closures for `logic`.
 
+use std::collections::HashMap;
+
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem};
 
 use crate::domain::Value;
-use crate::keys::{EdgeWrite, Key, Record};
+use crate::keys::{EdgeWrite, Key, Record, VertexWrite};
 use crate::logic::StoreError;
 
 fn other<E: std::error::Error>(e: E) -> StoreError {
@@ -114,37 +116,77 @@ fn from_attr(attr: &AttributeValue) -> Option<Value> {
     }
 }
 
-/// Writes a vertex item; `AlreadyExists`, with nothing written, if the key exists.
+fn key_item(key: Key) -> HashMap<String, AttributeValue> {
+    [
+        ("pk".to_owned(), AttributeValue::S(key.pk)),
+        ("sk".to_owned(), AttributeValue::S(key.sk)),
+    ]
+    .into()
+}
+
+/// Writes a vertex item and its index items; `AlreadyExists`, with nothing written, if the
+/// vertex key exists. One transaction when there are index items, else a plain put.
 pub async fn put_vertex(
     client: &Client,
     table: &str,
-    key: Key,
-    record: Record,
+    write: VertexWrite,
 ) -> Result<(), StoreError> {
-    let props = record
+    let props = write
+        .record
         .properties
         .into_iter()
         .map(|(k, v)| (k, to_attr(v)))
         .collect();
-    client
-        .put_item()
+    let mut item = key_item(write.key);
+    item.insert("label".into(), AttributeValue::S(write.record.label));
+    item.insert("props".into(), AttributeValue::M(props));
+    let new = "attribute_not_exists(pk)";
+
+    if write.index.is_empty() {
+        let put = client.put_item().table_name(table).set_item(Some(item));
+        return put
+            .condition_expression(new)
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                let e = e.into_service_error();
+                if e.is_conditional_check_failed_exception() {
+                    StoreError::AlreadyExists
+                } else {
+                    other(e)
+                }
+            });
+    }
+
+    let vertex = Put::builder()
         .table_name(table)
-        .item("pk", AttributeValue::S(key.pk))
-        .item("sk", AttributeValue::S(key.sk))
-        .item("label", AttributeValue::S(record.label))
-        .item("props", AttributeValue::M(props))
-        .condition_expression("attribute_not_exists(pk)")
-        .send()
-        .await
-        .map(|_| ())
-        .map_err(|e| {
-            let e = e.into_service_error();
-            if e.is_conditional_check_failed_exception() {
-                StoreError::AlreadyExists
-            } else {
-                other(e)
-            }
-        })
+        .set_item(Some(item))
+        .condition_expression(new)
+        .build()
+        .map_err(other)?;
+    let mut request = client
+        .transact_write_items()
+        .transact_items(TransactWriteItem::builder().put(vertex).build());
+    for key in write.index {
+        let put = Put::builder()
+            .table_name(table)
+            .set_item(Some(key_item(key)))
+            .build()
+            .map_err(other)?;
+        request = request.transact_items(TransactWriteItem::builder().put(put).build());
+    }
+    request.send().await.map(|_| ()).map_err(|e| {
+        let e = e.into_service_error();
+        // Only the vertex put has a condition, and it is the first operation.
+        let exists = matches!(&e, TransactWriteItemsError::TransactionCanceledException(c)
+            if c.cancellation_reasons().first().and_then(|r| r.code()) == Some("ConditionalCheckFailed"));
+        if exists {
+            StoreError::AlreadyExists
+        } else {
+            other(e)
+        }
+    })
 }
 
 /// The vertex item at `key`, if there is one.
