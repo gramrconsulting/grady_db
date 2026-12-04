@@ -16,7 +16,7 @@ use aws_sdk_dynamodb::types::{
 use crate::domain::Value;
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record,
-    VertexDelete, VertexUpdate, VertexWrite,
+    VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -59,8 +59,8 @@ fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
     first("TransactionConflict").map(|_| Refusal::Store(StoreError::Conflict))
 }
 
-/// The vertex attribute holding its ancestors in a tree, root-most first, joined by `#`
-/// (ids hold none); absent when it has no parent.
+/// The vertex attribute holding its ancestors in a tree, root-most first, as
+/// `keys::ancestor_list` joins them; absent when it has no parent.
 const UP: &str = "up#";
 /// The vertex attribute counting its children in a tree; absent until it has had one.
 const KIDS: &str = "kids#";
@@ -84,7 +84,10 @@ fn vertex_update(
         let (up, kids) = (format!("#u{i}"), format!("#k{i}"));
         if a.child == *key {
             set.push(format!("{up} = :u{i}"));
-            values.insert(format!(":u{i}"), AttributeValue::S(a.ancestors.join("#")));
+            values.insert(
+                format!(":u{i}"),
+                AttributeValue::S(ancestor_list(&a.ancestors)),
+            );
             conditions.push(format!(
                 "attribute_not_exists({up}) AND (attribute_not_exists({kids}) OR {kids} = :zero)"
             ));
@@ -97,7 +100,7 @@ fn vertex_update(
                 [] => conditions.push(format!("attribute_not_exists({up})")),
                 above => {
                     conditions.push(format!("{up} = :p{i}"));
-                    values.insert(format!(":p{i}"), AttributeValue::S(above.join("#")));
+                    values.insert(format!(":p{i}"), AttributeValue::S(ancestor_list(above)));
                 }
             }
         }
@@ -110,7 +113,10 @@ fn vertex_update(
         let (up, kids) = (format!("#du{i}"), format!("#dk{i}"));
         if d.child == *key {
             remove.push(up.clone());
-            values.insert(format!(":d{i}"), AttributeValue::S(d.ancestors.join("#")));
+            values.insert(
+                format!(":d{i}"),
+                AttributeValue::S(ancestor_list(&d.ancestors)),
+            );
             conditions.push(format!(
                 "{up} = :d{i} AND (attribute_not_exists({kids}) OR {kids} = :zero)"
             ));
@@ -574,8 +580,8 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
         let mut trees: BTreeMap<String, Place> = BTreeMap::new();
         for (name, value) in item {
             if let Some(tree) = name.strip_prefix(UP) {
-                let up = value.as_s().ok()?.split('#').map(str::to_owned);
-                trees.entry(tree.to_owned()).or_default().ancestors = up.collect();
+                let up = ancestors_from_list(value.as_s().ok()?)?;
+                trees.entry(tree.to_owned()).or_default().ancestors = up;
             } else if let Some(tree) = name.strip_prefix(KIDS) {
                 trees.entry(tree.to_owned()).or_default().children = number(name)?;
             }

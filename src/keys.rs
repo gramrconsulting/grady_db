@@ -6,6 +6,8 @@
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, attribute `props`
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, attribute `props` (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
+//!
+//! Every vertex id in a key, and in the joined ancestor list, is [`escape`]d: it holds no `#`.
 
 use std::collections::BTreeMap;
 
@@ -131,6 +133,44 @@ pub struct VertexWrite {
     pub index: Vec<Key>,
 }
 
+/// Escapes a vertex id for a key or the ancestor list: `%` becomes `%25` and `#` `%23`, so it
+/// holds no separator. Injective, and an id with neither character stays as it is.
+pub fn escape(id: &str) -> String {
+    id.replace('%', "%25").replace(SEP, "%23")
+}
+
+/// The id [`escape`] made `text` from; `None` if no id escapes to it.
+pub fn unescape(text: &str) -> Option<String> {
+    let mut id = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(['%', SEP]) {
+        id.push_str(&rest[..i]);
+        id.push(match rest.get(i..i + 3)? {
+            "%25" => '%',
+            "%23" => SEP,
+            _ => return None,
+        });
+        rest = &rest[i + 3..];
+    }
+    id.push_str(rest);
+    Some(id)
+}
+
+fn id_of(text: &str) -> Option<VertexId> {
+    VertexId::parse(&unescape(text)?).ok()
+}
+
+/// A vertex's ancestors, root-most first, as one stored string: escaped and joined by `#`.
+pub fn ancestor_list(ancestors: &[String]) -> String {
+    let escaped: Vec<String> = ancestors.iter().map(|a| escape(a)).collect();
+    escaped.join(&SEP.to_string())
+}
+
+/// The ancestors [`ancestor_list`] joined into `list`; `None` if it is not such a list.
+pub fn ancestors_from_list(list: &str) -> Option<Vec<String>> {
+    list.split(SEP).map(unescape).collect()
+}
+
 pub fn vertex_key(vertex: &VertexId) -> Key {
     Key {
         pk: partition(vertex),
@@ -168,7 +208,7 @@ pub fn index_prefix(key: &PropertyKey, value: &Value) -> Key {
 /// The vertex an index item points at; `None` if the key is not an index key.
 pub fn vertex_from_index_key(key: &Key) -> Option<VertexId> {
     key.pk.strip_prefix("P#")?;
-    VertexId::parse(key.sk.strip_prefix("V#")?).ok()
+    id_of(key.sk.strip_prefix("V#")?)
 }
 
 /// Ends the value in a range sort key. It sorts below every other character, so a value sorts
@@ -197,7 +237,7 @@ pub fn range_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Option<
     let (tag, text) = ordered(value)?;
     Some(Key {
         pk: range_partition(key, tag),
-        sk: format!("{text}{END}{}", vertex.as_str()),
+        sk: format!("{text}{END}{}", escape(vertex.as_str())),
     })
 }
 
@@ -259,7 +299,7 @@ pub fn range_of(key: &PropertyKey, predicate: &Predicate) -> Option<KeyRange> {
 /// The vertex a range item points at; `None` if the key is not a range key.
 pub fn vertex_from_range_key(key: &Key) -> Option<VertexId> {
     key.pk.strip_prefix("R#")?;
-    VertexId::parse(key.sk.split_once(END)?.1).ok()
+    id_of(key.sk.split_once(END)?.1)
 }
 
 fn tag(direction: Direction) -> char {
@@ -270,7 +310,7 @@ fn tag(direction: Direction) -> char {
 }
 
 fn partition(vertex: &VertexId) -> String {
-    format!("V{SEP}{}", vertex.as_str())
+    format!("V{SEP}{}", escape(vertex.as_str()))
 }
 
 /// The key of the item that makes `edge` readable in `direction`.
@@ -285,7 +325,7 @@ pub fn edge_key(direction: Direction, edge: &Edge) -> Key {
             "{}{SEP}{}{SEP}{}",
             tag(direction),
             edge.label.as_str(),
-            other.as_str()
+            escape(other.as_str())
         ),
     }
 }
@@ -314,13 +354,13 @@ pub fn edge_label_prefix(direction: Direction, vertex: &VertexId, prefix: &Label
 
 /// The edge an item key stands for; `None` if the key is not an edge key of `direction`.
 pub fn edge_from_key(direction: Direction, key: &Key) -> Option<Edge> {
-    let own = VertexId::parse(key.pk.strip_prefix("V#")?).ok()?;
+    let own = id_of(key.pk.strip_prefix("V#")?)?;
     let mut parts = key.sk.split(SEP);
     if parts.next()? != tag(direction).to_string() {
         return None;
     }
     let label = Label::parse(parts.next()?).ok()?;
-    let other = VertexId::parse(parts.next()?).ok()?;
+    let other = id_of(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -336,7 +376,7 @@ pub fn edge_from_key(direction: Direction, key: &Key) -> Option<Edge> {
 }
 
 fn closure_partition(tree: &TreeName, ancestor: &VertexId) -> String {
-    format!("T{SEP}{}{SEP}{}", tree.as_str(), ancestor.as_str())
+    format!("T{SEP}{}{SEP}{}", tree.as_str(), escape(ancestor.as_str()))
 }
 
 /// The item recording that `descendant`, labelled `label`, lies `depth` levels below
@@ -354,7 +394,7 @@ pub fn closure_key(
         sk: format!(
             "{}{SEP}{depth:03}{SEP}{}",
             label.as_str(),
-            descendant.as_str()
+            escape(descendant.as_str())
         ),
     }
 }
@@ -378,7 +418,7 @@ pub fn descendant_from_closure_key(key: &Key) -> Option<VertexId> {
     if depth.len() != 3 || !depth.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let descendant = VertexId::parse(parts.next()?).ok()?;
+    let descendant = id_of(parts.next()?)?;
     parts.next().is_none().then_some(descendant)
 }
 
@@ -803,6 +843,139 @@ mod tests {
         ] {
             assert_eq!(descendant_from_closure_key(&key(pk, sk)), None, "{pk} {sk}");
         }
+    }
+
+    /// Vertex ids built to break a key: the escape character and escapes, NUL, `|`, ids that
+    /// are prefixes of one another or look like other keys, and a long one.
+    fn hostile_ids() -> Vec<VertexId> {
+        let mut ids: Vec<String> = [
+            "%", "%%", "%25", "%23", "a%", "a", "ab", "a%b", "\0", "a\0b", "\u{1}", "|", "a|b",
+            "V", "O", "P", "R", "T", "V%23a", "é",
+        ]
+        .map(String::from)
+        .into();
+        ids.push("x%".repeat(700));
+        ids.iter().map(|id| VertexId::parse(id).unwrap()).collect()
+    }
+
+    /// Given ids with and without `%` and `#`, then escaping maps `%` to `%25` and `#` to `%23`,
+    /// leaves other ids as they are, and unescaping gives each id back.
+    #[test]
+    fn escaping_an_id_changes_only_the_escape_and_separator_characters() {
+        for (id, escaped) in [
+            ("alice", "alice"),
+            ("a|b\0", "a|b\0"),
+            ("a%b", "a%25b"),
+            ("a#b", "a%23b"),
+            ("%23", "%2523"),
+            ("#%#", "%23%25%23"),
+        ] {
+            assert_eq!(escape(id), escaped);
+            assert_eq!(unescape(escaped).as_deref(), Some(id));
+        }
+    }
+
+    /// Given hostile ids, then their escapes are pairwise different, hold no separator, and
+    /// unescape to the id; text no id escapes to does not unescape.
+    #[test]
+    fn escaping_is_injective_and_reversible() {
+        let ids = hostile_ids();
+        let escaped: std::collections::BTreeSet<String> =
+            ids.iter().map(|id| escape(id.as_str())).collect();
+        assert_eq!(escaped.len(), ids.len());
+        for id in &ids {
+            let text = escape(id.as_str());
+            assert!(!text.contains(SEP), "{id:?}");
+            assert_eq!(unescape(&text).as_deref(), Some(id.as_str()));
+        }
+        for text in ["%", "%2", "%24", "a%2", "%%25", "a#b", "#"] {
+            assert_eq!(unescape(text), None, "{text}");
+        }
+    }
+
+    /// Given every pair of hostile ids, when each key kind is built from them, then its decoder
+    /// gives back exactly the ids, and the ancestor list of all of them splits back into them.
+    #[test]
+    fn every_key_kind_decodes_hostile_ids_exactly() {
+        let ids = hostile_ids();
+        let knows = Label::parse("knows").unwrap();
+        for a in &ids {
+            for b in &ids {
+                let e = Edge {
+                    source: a.clone(),
+                    label: knows.clone(),
+                    target: b.clone(),
+                };
+                for direction in [Direction::Out, Direction::In] {
+                    let item = edge_key(direction, &e);
+                    assert_eq!(edge_from_key(direction, &item), Some(e.clone()));
+                }
+                let closure = closure_key(&tree(), a, &knows, 7, b);
+                assert_eq!(descendant_from_closure_key(&closure), Some(b.clone()));
+            }
+            for value in [Value::Int(-1), Value::Str("a#b".into())] {
+                let index = index_key(&age(), &value, a);
+                assert_eq!(vertex_from_index_key(&index).as_ref(), Some(a));
+                let range = range_key(&age(), &value, a).unwrap();
+                assert_eq!(vertex_from_range_key(&range).as_ref(), Some(a));
+            }
+        }
+        let list: Vec<String> = ids.iter().map(|id| id.as_str().to_owned()).collect();
+        assert_eq!(
+            ancestors_from_list(&ancestor_list(&list)),
+            Some(list.clone())
+        );
+        assert_eq!(ancestor_list(&["a".into(), "b".into()]), "a#b");
+        assert_eq!(
+            ancestors_from_list("a%23#b"),
+            Some(vec!["a#".into(), "b".into()])
+        );
+    }
+
+    /// Given hostile ids, then no two share a vertex or closure partition, and no vertex item,
+    /// whatever its id looks like, decodes as an edge or matches an edge prefix.
+    #[test]
+    fn hostile_ids_keep_their_partitions_apart() {
+        let ids = hostile_ids();
+        let vertices: std::collections::BTreeSet<String> =
+            ids.iter().map(|id| vertex_key(id).pk).collect();
+        assert_eq!(vertices.len(), ids.len());
+        let closures: std::collections::BTreeSet<String> = (ids.iter())
+            .map(|id| closure_prefix(&tree(), id, None).pk)
+            .collect();
+        assert_eq!(closures.len(), ids.len());
+        for id in &ids {
+            for direction in [Direction::Out, Direction::In] {
+                assert_eq!(edge_from_key(direction, &vertex_key(id)), None);
+                let prefix = edge_prefix(direction, id, None);
+                assert!(!vertex_key(id).sk.starts_with(&prefix.sk));
+            }
+        }
+    }
+
+    /// Given ids holding NUL and \u{1}, the characters of the range bounds, then the range of a
+    /// predicate still holds exactly the items whose value satisfies it.
+    #[test]
+    fn range_bounds_hold_for_hostile_ids() {
+        let int = Value::Int;
+        for id in hostile_ids() {
+            let items = [29, 30, 31].map(|i| (int(i), range_key(&age(), &int(i), &id).unwrap()));
+            for predicate in predicates(&[int(29), int(30), int(31)]) {
+                let range = range_of(&age(), &predicate).unwrap();
+                for (value, item) in &items {
+                    let expected = predicate.test(value);
+                    assert_eq!(in_range(&range, item), expected, "{predicate:?} {id:?}");
+                }
+            }
+        }
+    }
+
+    /// Given an id of 700 times `x%`, then its key holds 2,800 bytes for 1,400: escaping
+    /// lengthens a key by two bytes per `%` or `#`.
+    #[test]
+    fn escaping_lengthens_a_key_by_two_bytes_per_escaped_character() {
+        let id = VertexId::parse(&"x%".repeat(700)).unwrap();
+        assert_eq!(vertex_key(&id).pk.len(), 2 + 2800);
     }
 
     #[test]
