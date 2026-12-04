@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `graph_ddb` is a Rust library experimenting with a graph database built on top of DynamoDB.
 The model is Datomic on DynamoDB: Datomic stores its indices in DynamoDB tables and answers Datalog over them.
-Here, the indices are DynamoDB tables too, but the query language is graph-oriented, Gremlin-like (traversals such as `g.V().has(..).out(..)`), not Datalog.
+Here, the indices are DynamoDB items too, but the query language is graph-oriented, Gremlin-like (traversals such as `V(ids).out(..).has(..)`), not Datalog.
 
 Research and open questions: `reports/Graph index design on DynamoDB.md` (notes in `research_notes/`).
 
@@ -27,6 +27,12 @@ Record decisions here as they are made. The query language surface, value indexe
 - **Vertices:** a vertex has an id, a label and properties. `add_edge` requires both vertices to exist, checked in the same transaction as the edge pair.
 - **Table management:** creating the table is not part of the library API; tests create their own.
 - **Open:** `VertexId` and `Label` have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key at 2,048.
+- **Traversal language:** an embedded Rust builder (`Traversal::v(ids).out(label).has(key, value)`) producing a list of steps; no text syntax yet.
+  - A traversal starts from vertex ids only. `V()` without ids and `V().has(..)` need a scan or a value index; never scan.
+  - Steps: `out`, `in_`, `both` (one label or `None`), `has_label`, `has` (equality), `dedup`, `limit`. Terminals: `ids`, `vertices`.
+  - Bag semantics as in Gremlin: two paths to a vertex yield it twice; `both` yields a self-loop vertex twice. Unknown start ids are dropped.
+  - Provisional (Claude's choice): result order is a contract. Traversers keep their order; each expansion lists neighbours by label, then neighbour id; `both` lists out before in.
+  - Not built: `repeat`, `path`, edge steps, range predicates, `order`.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
 ## Architecture
@@ -34,6 +40,7 @@ Record decisions here as they are made. The query language surface, value indexe
 - `domain`: `VertexId`, `Label`, `PropertyKey`, `Value` (string, integer or bool; no floats yet), `Vertex`, `Edge`, `Direction`. Ids, labels and keys are built only through `parse`.
 - `keys`: the item key layout above, as pure functions (encode, prefix, decode).
 - `logic`: graph operations (`add_vertex`, `get_vertex`, `add_edge`, `edges`). Storage comes in as closures over `Key`s; unit tests pass an in-memory map.
+- `traversal`: the step list, its builder and the interpreter. It runs one frontier at a time on top of `logic::edges` and `logic::get_vertex`: one query per distinct vertex and direction per hop, at most 16 storage calls in flight, and each vertex read once per run. Its unit tests count storage calls.
 - `dynamodb`: the adapter (`put_vertex`, `get_vertex`, `put_edge`, `query_prefix`), the only module that names the AWS SDK. `put_edge` is one transaction: two puts plus an existence check per vertex (one for a self-loop). Callers wrap its functions in closures for `logic`; see `tests/emulator.rs`.
 
 ## Commands
