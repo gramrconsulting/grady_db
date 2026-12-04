@@ -32,9 +32,9 @@ type Item = HashMap<String, AttributeValue>;
 
 const SNAPSHOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/hierarchy/table.json");
 
-/// The company under test, `HN2#<HIERARCHY_COMPANY>` (default 2).
+/// The company under test, `HN2#<HIERARCHY_COMPANY>` (default 3, the one with the most formulas).
 static COMPANY: LazyLock<String> = LazyLock::new(|| {
-    let number = std::env::var("HIERARCHY_COMPANY").unwrap_or_else(|_| "2".into());
+    let number = std::env::var("HIERARCHY_COMPANY").unwrap_or_else(|_| "3".into());
     format!("HN2#{number}")
 });
 
