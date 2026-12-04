@@ -1,0 +1,134 @@
+# Traversal language
+
+A traversal is a Rust value built with `Traversal`: a start, then steps, then a terminal function that runs it against storage closures. It follows Gremlin's meaning where it has an equivalent step: results are a bag, paths are kept per traverser, and `order` sorts. The interpreter runs one frontier at a time, so each step costs a known number of DynamoDB requests: one query per distinct vertex and direction for a hop, one batch read per 100 distinct vertices for a filter, each vertex read at most once per run. There is no text syntax and no full scan: every traversal starts from ids or from a declared index.
+
+## Semantics
+
+- **Bag.** A vertex reached along two paths comes back twice. `both` yields a self-loop's vertex twice; `both_e` yields a self-loop edge twice, once per direction. `dedup` removes duplicates.
+- **Element kind in the type.** `Traversal<OnVertex>` (the default) and `Traversal<OnEdge>`, and the same for `Body`. A step on the wrong kind does not compile: hops, tree steps, `repeat`, `ids` and `vertices` need vertices; `in_v`, `out_v`, `other_v`, `both_v` and `edges` need edges. Filters, `dedup`, `limit`, `where_`, `not`, `union` and the result terminals work on both.
+- **Edge direction.** An edge traverser remembers the direction it was reached in, so `other_v` is the end it did not come from (for a self-loop, the same vertex).
+- **Order rule.** Result order is unspecified, with one exception: after `order`, steps that move no traverser keep the relative order. Filters keep it, `dedup` keeps the first traverser per element, `limit(n)` the first n (so `order(..).limit(n)` is a top n), and the terminals return that order. A step that moves traversers (`out`, `in_v`, `repeat`, tree steps, `union`) makes it unspecified again. Without `order`, `limit` keeps any n and `dedup` any one.
+- **Paths.** `paths` returns, per traverser, the `Element`s (`Vertex(id)` or `Edge(edge)`) it visited from its start, as Gremlin's `path()`. A move appends what it reaches: `out_e` the edge, `*_v` the vertex, `out`/`in_`/`both` only the vertex (as Gremlin's `out().path()`), tree steps only the vertex reached. Filters, `dedup`, `limit` and `order` append nothing. Two traversers on one vertex with different paths are two results.
+- **Missing vertices.** `Traversal::v` drops ids of vertices that do not exist. `Traversal::v_unchecked` reads nothing: an unknown id flows on until a step reads it. A hop finds no edges for it, a vertex filter or `vertices` drops it, `ids` and `paths` return it. A vertex that does not exist passes no vertex filter.
+- **Predicates** (`domain::Predicate`): `Eq`, `Neq`, `Gt`, `Gte`, `Lt`, `Lte`, `Between` (lower inclusive, upper exclusive, as Gremlin's `P.between`). Only one type compares: int with int, float with float, string with string; bool, list and map only with `Eq`/`Neq`. Any other pairing, int with float included, and a missing property never match, `Neq` included.
+- **Value order** for `order` (the derived `Ord` of `Value`): type first, bool < integer < float < string < list < map; then false before true, numbers numerically, strings byte-wise, lists and maps element by element.
+
+## Cost model
+
+- Ports, in the order every terminal takes them:
+  - `query_edges_fn` (`Fn(Key)`): every hop. Adapter: `dynamodb::query_edges`.
+  - `get_vertices_fn` (`Fn(Vec<Key>)`): batch vertex reads, at most 100 keys. Adapter: `dynamodb::get_vertices`.
+  - `query_prefix_fn` (`Fn(Key)`): the equality-index start and each `descendants` query. Adapter: `dynamodb::query_prefix`.
+  - `query_range_fn` (`FnOnce(KeyRange)`): the range-index start only. Adapter: `dynamodb::query_range`.
+- A hop queries each distinct vertex once per direction (and per label for `Labels::any_of`), however many traversers sit there. A query follows all pages.
+- Vertices are read through a per-run cache: each vertex at most once per run, in batches of up to 100 distinct ids, never an empty batch.
+- At most 16 storage calls are in flight at once.
+- Edges carry their properties, so edge filters, `*_v` steps and the `edges` terminal make no call. A vertex reached through an edge is read only if a later vertex filter, `order` or terminal needs it.
+- `limit` cuts the frontier after it is built; it does not save the calls of the steps before it.
+- `repeat` costs one normal run of its body per round; the cache spans all rounds.
+
+## Starts
+
+| Start | Meaning | Cost |
+|---|---|---|
+| `Traversal::v(ids)` | the vertices with these ids; unknown ids dropped | one batch read per 100 ids |
+| `Traversal::v_unchecked(ids)` | these ids, not read | none |
+| `Traversal::v_has(&indexes, key, value)` | every vertex whose `key` equals `value`, from the equality index | one paged query, no vertex read |
+| `Traversal::v_has_where(&indexes, key, predicate)` | every vertex whose `key` satisfies `predicate`, from the range index | one paged query, no vertex read; none for an empty range |
+
+- `v_has` returns `Err(GraphError::NotIndexed)` unless `indexes` declares an equality index on the key, and `NotIndexable` for a list or map value.
+- `v_has_where` returns `NotIndexed` unless `indexes` declares a range index, and `NotRangeIndexable` for a predicate the index cannot answer: `Neq`, a bool, list or map, `Between` with mixed types, text containing NUL.
+- Index starts find only vertices written with the key declared. Range results are not in value order.
+
+## Steps
+
+| Step | On | Meaning | Cost |
+|---|---|---|---|
+| `out(l)`, `in_(l)`, `both(l)` | vertex | to the vertices at the other end of the edges of labels `l` | one query per distinct vertex, direction (and label for `any_of`) |
+| `out_e(l)`, `in_e(l)`, `both_e(l)` | vertex -> edge | onto the edges | as above |
+| `in_v()`, `out_v()`, `other_v()`, `both_v()` | edge -> vertex | target, source, the end not come from, both (source then target) | none |
+| `has_label(label)` | both | label equals | vertex: batch read; edge: none |
+| `has(key, value)` | both | property equals | vertex: batch read; edge: none |
+| `has_where(key, predicate)` | both | property satisfies the predicate | vertex: batch read; edge: none |
+| `has_key(key)`, `has_not(key)` | both | property present / absent | vertex: batch read; edge: none |
+| `where_(sub)`, `not(sub)` | both | keep if the sub-traversal yields something / nothing from the element | the sub-traversal, run once per distinct element, all elements together |
+| `union(\|u\| u.branch(..).branch(..))` | both | concatenation of the branches' results | each branch on a copy of the frontier, one after another |
+| `simple_path()` | both | keep traversers whose path has no element twice | none (paths are tracked) |
+| `dedup()` | both | one traverser per element (edges by identity) | none |
+| `limit(n)` | both | the first n traversers | none |
+| `order(key, Order::Asc \| Order::Desc)` | both, not in a `Body` | stable sort by the property; traversers lacking it dropped | vertex: batch read; edge: none |
+| `ancestors(tree)` | vertex | each ancestor in a declared tree | the start vertices' batch read only |
+| `descendants(tree, label)` | vertex | each descendant, of one vertex label or any | one closure query per distinct vertex, however deep; no vertex read |
+| `nearest(tree, sub)` | vertex | the vertex itself if `sub` yields something from it, else its nearest ancestor that does; dropped if none | the starts' batch read, then `sub` once over all distinct candidates |
+| `repeat(body, n)`, `repeat_emit(body, n)`, `repeat_with(body, Repeat)` | vertex | bounded repeats, below | one run of the body per round |
+
+### Labels of a hop
+
+Hops take `impl Into<Labels>`: a `Label` (that one), `None` (every label) or a `Labels` value.
+
+- `Labels::all()`: one query per vertex and direction.
+- `Labels::any_of(labels)`: one query per distinct label, vertex and direction, run concurrently. An empty set makes no query.
+- `Labels::prefix(label)`: every label starting with it, the prefix itself included; one query, exact because labels hold no `#`.
+- `.except(labels)` on any of them: the same queries, the excepted edges dropped in memory (for `any_of`, the excepted labels are not queried).
+
+### Sub-traversals: `where_`, `not`, `union`
+
+- `where_` and `not` take a `Body` closure that starts on the current kind and may end on either. `not(|b| b.has_label(l))` is the negative label filter.
+- The sub-traversal runs once per distinct element (an edge together with its direction), all elements together step by step, so hops share queries and the run's cache.
+- Sub-traversal paths start at the element; `dedup`, `limit` and `simple_path` inside act per element.
+- `union`: each branch is a `Body` closure; `|b| b` is the identity branch. All branches end on one kind. Duplicates are kept. A union without branches yields nothing.
+- `where_`, `not` and `union` work in repeat bodies too; `order` and repeats do not.
+
+### Repeats
+
+Every repeat has a bound, so there is no unbounded walk. The body is a `Body` closure holding plain steps: repeats do not nest, also not inside `where_`, `not` or `union` branches. A repeat stops early on an empty frontier.
+
+| Form | Gremlin | Result |
+|---|---|---|
+| `repeat(body, n)` = `Repeat::times(n)` | `repeat().times(n)` | the traversers after exactly n rounds; 0 changes nothing |
+| `repeat_emit(body, n)` = `Repeat::emit(n)` | `repeat().emit().times(n)` | rounds 1..=n together, without the start |
+| `Repeat::emit_first(n)` | `emit().repeat().times(n)` | the start plus every round |
+| `Repeat::until(\|c\| c.has(..), max)` | `repeat().until()` | after each round, traversers passing every filter leave as results; the start is not tested; traversers still looping at the bound are dropped |
+| `.visit_once()` on any form | | each vertex taken at most once in the whole run: a breadth-first search, one query per reachable vertex and direction |
+
+- `Until` holds vertex filters only: `has_label`, `has`, `has_where`, `has_key`, `has_not`. Its reads go through the cache, one batch per round.
+- With `visit_once`, the kept traverser's path is a shortest one. With `times(n)`, a walk that runs out of new vertices returns nothing.
+- `dedup` in the body forgets between rounds; `simple_path` in the body stops a walk on a cycle.
+
+### Tree steps
+
+`ancestors`, `descendants` and `nearest` need a tree declared when the edges were written (see the README). They take a `TreeName`; an undeclared or misspelled name finds nothing. They jump, so paths record only the vertex reached (`nearest` adds nothing when it stays on the traverser's own vertex). Each traverser gets its own nearest.
+
+## Terminals
+
+All terminals are `async` functions in `traversal` taking `&Traversal<..>` and the four ports. None reads more than the steps need, except where noted.
+
+| Terminal | On | Returns | Extra cost |
+|---|---|---|---|
+| `ids` | vertex | `Vec<VertexId>` | none |
+| `vertices` | vertex | `Vec<Vertex>` | batch read of vertices not yet cached; missing ones dropped |
+| `edges` | edge | `Vec<EdgeWithProperties>` | none |
+| `paths` | both | `Vec<Vec<Element>>` | none |
+| `count` | both | `usize` | none |
+| `values(&t, &key, ..)` | both | `Vec<Value>` of elements that have the key | vertices: batch read |
+| `value_rows(&t, &keys, ..)` | both | `Vec<Vec<Option<Value>>>`, one row per existing element | vertices: batch read |
+| `group_count` | both | `BTreeMap<Element, usize>` | none |
+| `group_count_by_label` | both | `BTreeMap<Label, usize>` | vertices: batch read |
+| `group_count_by(&t, &key, ..)` | both | `BTreeMap<Value, usize>`, elements lacking the key not counted | vertices: batch read |
+
+`traversal::edges` shares its name with `logic::edges`; import it by module path when both are needed.
+
+## Recipes
+
+- Top n by arrivals: `group_count`, then sort on the client. There is no server-side top n.
+- Effective permission with a declared tree (a block on the node or any ancestor wins, else the nearest grant): `not(union(self, ancestors(tree)).in_e(blocked).where_(user))`, then `nearest(tree, in_e(grants).where_(user))`, `in_e(grants)`, `where_(user)`, `edges`. Without a tree: a `not` over a union of walks up, `repeat_with(up, Repeat::emit_first(depth))`, and the client picking the shortest path.
+
+## Not expressible
+
+- `order` by more than one key, or by id or label.
+- Nested `repeat`, also inside `where_`, `not` and `union` in a body; `until` with a sub-traversal condition.
+- An id filter (`hasId`), edge starts (`E()`), a full scan (`V()`).
+- Server-side top n; aggregation over values (sum, mean, max).
+- `choose`, `coalesce`, side effects, `select`/`as`.
+- Depth bounds on `descendants`; `parent`/`children` tree steps (children is a hop over the tree's labels).
+- An index on edge properties.
