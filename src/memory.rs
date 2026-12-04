@@ -1,0 +1,424 @@
+//! An in-memory storage for a graph handle: for unit tests and examples, not for production.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::ready;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::domain::Value;
+use crate::graph::{Storage, Stored};
+use crate::keys::{
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record, VertexDelete,
+    VertexUpdate, VertexWrite,
+};
+use crate::logic::StoreError;
+
+/// Items by key, shared by every clone. Applies each write whole under one lock with the
+/// conditions the DynamoDB adapter checks, and refuses batch reads DynamoDB refuses.
+// shortcut: one lock for all items and no paging, so it scales to test graphs only; use the
+// emulator for anything bigger.
+#[derive(Debug, Clone, Default)]
+pub struct Memory(Arc<Mutex<BTreeMap<Key, Item>>>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Item {
+    Vertex(Record),
+    Edge(BTreeMap<String, Value>),
+    Index,
+    Closure,
+}
+
+impl Memory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The storage operations over these items, for `Graph::builder().storage(..)`.
+    pub fn storage(&self) -> Storage {
+        Storage::builder()
+            .query_edges(self.port(Self::query_edges))
+            .get_vertices(self.port(Self::get_vertices))
+            .get_edges(self.port(Self::get_edges))
+            .query_prefix(self.port(Self::query_prefix))
+            .query_range(self.port(Self::query_range))
+            .get_vertex(self.port(Self::get_vertex))
+            .put_vertex(self.port(Self::put_vertex))
+            .update_vertex(self.port(Self::update_vertex))
+            .delete_vertex(self.port(Self::delete_vertex))
+            .put_edge(self.port(Self::put_edge))
+            .update_edge(self.port(Self::update_edge))
+            .delete_edge(self.port(Self::delete_edge))
+            .build()
+    }
+
+    fn port<In: 'static, Out: Send + 'static>(
+        &self,
+        op: fn(&Self, In) -> Result<Out, StoreError>,
+    ) -> impl Fn(In) -> Stored<Out> + Send + Sync + 'static {
+        let memory = self.clone();
+        move |input| Box::pin(ready(op(&memory, input)))
+    }
+
+    fn items(&self) -> MutexGuard<'_, BTreeMap<Key, Item>> {
+        self.0
+            .lock()
+            .expect("a writer panicked while holding the items")
+    }
+
+    fn query_edges(&self, prefix: Key) -> Result<Vec<EdgeItem>, StoreError> {
+        let items = self.items();
+        let edge = |(key, item): (&Key, &Item)| match item {
+            Item::Edge(properties) => Some(EdgeItem {
+                key: key.clone(),
+                properties: properties.clone(),
+            }),
+            _ => None,
+        };
+        Ok(under(&items, &prefix).filter_map(edge).collect())
+    }
+
+    fn get_vertices(&self, keys: Vec<Key>) -> Result<Vec<(Key, Record)>, StoreError> {
+        batch(&keys)?;
+        let items = self.items();
+        let vertex = |key: Key| match items.get(&key) {
+            Some(Item::Vertex(record)) => Some((key, record.clone())),
+            _ => None,
+        };
+        Ok(keys.into_iter().filter_map(vertex).collect())
+    }
+
+    fn get_edges(&self, keys: Vec<Key>) -> Result<Vec<EdgeItem>, StoreError> {
+        batch(&keys)?;
+        let items = self.items();
+        let edge = |key: Key| match items.get(&key) {
+            Some(Item::Edge(properties)) => Some(EdgeItem {
+                key,
+                properties: properties.clone(),
+            }),
+            _ => None,
+        };
+        Ok(keys.into_iter().filter_map(edge).collect())
+    }
+
+    fn query_prefix(&self, prefix: Key) -> Result<Vec<Key>, StoreError> {
+        let items = self.items();
+        Ok(under(&items, &prefix).map(|(k, _)| k.clone()).collect())
+    }
+
+    fn query_range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
+        let items = self.items();
+        Ok((items.keys())
+            .filter(|k| k.pk == range.pk)
+            .filter(|k| range.from.as_ref().is_none_or(|from| k.sk >= *from))
+            .filter(|k| range.to.as_ref().is_none_or(|to| k.sk <= *to))
+            .cloned()
+            .collect())
+    }
+
+    fn get_vertex(&self, key: Key) -> Result<Option<Record>, StoreError> {
+        Ok(match self.items().get(&key) {
+            Some(Item::Vertex(record)) => Some(record.clone()),
+            _ => None,
+        })
+    }
+
+    fn put_vertex(&self, write: VertexWrite) -> Result<(), StoreError> {
+        let mut items = self.items();
+        if items.contains_key(&write.key) {
+            return Err(StoreError::AlreadyExists);
+        }
+        items.insert(write.key, Item::Vertex(write.record));
+        items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
+        Ok(())
+    }
+
+    fn update_vertex(&self, write: VertexUpdate) -> Result<(), StoreError> {
+        let mut items = self.items();
+        let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
+            return Err(StoreError::Missing(write.key));
+        };
+        if record.revision != write.revision {
+            return Err(StoreError::Conflict);
+        }
+        record.properties = write.properties;
+        record.revision += 1;
+        for k in write.delete {
+            items.remove(&k);
+        }
+        items.extend(write.put.into_iter().map(|k| (k, Item::Index)));
+        Ok(())
+    }
+
+    fn delete_vertex(&self, write: VertexDelete) -> Result<(), StoreError> {
+        let mut items = self.items();
+        let Some(Item::Vertex(record)) = items.get(&write.key) else {
+            return Err(StoreError::Missing(write.key));
+        };
+        if record.revision != write.revision {
+            return Err(StoreError::Conflict);
+        }
+        if record.degree != 0 {
+            return Err(StoreError::HasEdges);
+        }
+        items.remove(&write.key);
+        for k in write.index {
+            items.remove(&k);
+        }
+        Ok(())
+    }
+
+    fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
+        let mut items = self.items();
+        let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
+        if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
+            return Err(StoreError::Missing(missing.clone()));
+        }
+        for a in &write.attach {
+            let (child, parent) = (
+                place(&items, &a.child, &a.tree),
+                place(&items, &a.parent, &a.tree),
+            );
+            let above = &a.ancestors[..a.ancestors.len() - 1];
+            if !child.ancestors.is_empty() || child.children > 0 || parent.ancestors != above {
+                return Err(StoreError::Conflict);
+            }
+        }
+        if write.put.iter().any(|k| items.contains_key(k)) {
+            return Err(StoreError::AlreadyExists);
+        }
+        for (k, n) in write.degree {
+            record(&mut items, &k).degree += n;
+        }
+        items.extend(write.put.map(|k| (k, Item::Edge(write.properties.clone()))));
+        for a in write.attach {
+            let child = &mut record(&mut items, &a.child).trees;
+            child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
+            let parent = &mut record(&mut items, &a.parent).trees;
+            parent.entry(a.tree).or_default().children += 1;
+            items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
+        }
+        Ok(())
+    }
+
+    fn update_edge(&self, write: EdgeUpdate) -> Result<(), StoreError> {
+        let mut items = self.items();
+        let edge = |k| matches!(items.get(k), Some(Item::Edge(_)));
+        if let Some(missing) = write.keys.iter().find(|k| !edge(k)) {
+            return Err(StoreError::Missing(missing.clone()));
+        }
+        for k in &write.keys {
+            if let Some(Item::Edge(properties)) = items.get_mut(k) {
+                for (name, value) in &write.changes {
+                    match value {
+                        Some(value) => properties.insert(name.clone(), value.clone()),
+                        None => properties.remove(name),
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_edge(&self, write: EdgeDelete) -> Result<(), StoreError> {
+        let mut items = self.items();
+        if let Some(missing) = write.delete.iter().find(|k| !items.contains_key(k)) {
+            return Err(StoreError::Missing(missing.clone()));
+        }
+        let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
+        if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
+            return Err(StoreError::Missing(missing.clone()));
+        }
+        for d in &write.detach {
+            let child = place(&items, &d.child, &d.tree);
+            if child.ancestors != d.ancestors || child.children > 0 {
+                return Err(StoreError::Conflict);
+            }
+        }
+        for (k, n) in write.degree {
+            record(&mut items, &k).degree -= n;
+        }
+        for k in write.delete {
+            items.remove(&k);
+        }
+        for d in write.detach {
+            let child = &mut record(&mut items, &d.child).trees;
+            child.entry(d.tree.clone()).or_default().ancestors.clear();
+            let parent = &mut record(&mut items, &d.parent).trees;
+            parent.entry(d.tree).or_default().children -= 1;
+            for k in d.closure {
+                items.remove(&k);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn under<'a>(
+    items: &'a BTreeMap<Key, Item>,
+    prefix: &'a Key,
+) -> impl Iterator<Item = (&'a Key, &'a Item)> {
+    (items.iter()).filter(|(k, _)| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
+}
+
+/// Refuses what BatchGetItem refuses: no key, more than 100, or a key twice.
+fn batch(keys: &[Key]) -> Result<(), StoreError> {
+    let distinct: BTreeSet<&Key> = keys.iter().collect();
+    if keys.is_empty() || keys.len() > 100 || distinct.len() != keys.len() {
+        return Err(StoreError::Other(format!(
+            "a batch read takes 1 to 100 distinct keys, not {keys:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// A vertex's place in a tree; a vertex not in the tree has the empty place.
+fn place(items: &BTreeMap<Key, Item>, key: &Key, tree: &str) -> Place {
+    match items.get(key) {
+        Some(Item::Vertex(record)) => record.trees.get(tree).cloned().unwrap_or_default(),
+        _ => Place::default(),
+    }
+}
+
+/// The record of a vertex item checked to exist under the same lock.
+fn record<'a>(items: &'a mut BTreeMap<Key, Item>, key: &Key) -> &'a mut Record {
+    match items.get_mut(key) {
+        Some(Item::Vertex(record)) => record,
+        _ => unreachable!("checked to be a vertex under the same lock"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{
+        Edge, IndexKind, Indexes, Label, Labels, Parent, Properties, PropertyKey, Tree, TreeName,
+        Trees, Vertex, VertexId,
+    };
+    use crate::logic::{GraphError, add_edge, add_vertex, delete_vertex, remove_edge};
+    use crate::traversal::{Traversal, ids};
+
+    fn v(id: &str) -> VertexId {
+        VertexId::parse(id).unwrap()
+    }
+
+    fn vertex(id: &str, properties: Properties) -> Vertex {
+        Vertex {
+            id: v(id),
+            label: Label::parse("node").unwrap(),
+            properties,
+        }
+    }
+
+    async fn found(s: &Storage, traversal: Traversal) -> Vec<VertexId> {
+        let mut found = ids(
+            &traversal,
+            |k| (s.query_edges)(k),
+            |keys| (s.get_vertices)(keys),
+            |keys| (s.get_edges)(keys),
+            |k| (s.query_prefix)(k),
+            |r| (s.query_range)(r),
+        )
+        .await
+        .unwrap();
+        found.sort();
+        found
+    }
+
+    /// Given a vertex added with "name" declared for equality, when it is added again, then it is
+    /// refused as existing; an index start finds it, and a second vertex once added as well.
+    #[tokio::test]
+    async fn a_vertex_is_written_once_with_its_index_items() {
+        let s = Memory::new().storage();
+        let name = PropertyKey::parse("name").unwrap();
+        let indexes = Indexes::from([(name.clone(), IndexKind::Equality)]);
+        let named = |text: &str| Properties::from([(name.clone(), Value::Str(text.into()))]);
+        let put = |w| (s.put_vertex)(w);
+        add_vertex(&vertex("a", named("x")), &indexes, put)
+            .await
+            .unwrap();
+        add_vertex(&vertex("b", named("x")), &indexes, put)
+            .await
+            .unwrap();
+        let again = add_vertex(&vertex("a", named("y")), &indexes, put).await;
+
+        assert_eq!(again, Err(GraphError::VertexExists(v("a"))));
+        let by_name = Traversal::v_has(&indexes, name.clone(), Value::Str("x".into()));
+        assert_eq!(found(&s, by_name.unwrap()).await, [v("a"), v("b")]);
+    }
+
+    /// Given root, mid and leaf joined by tree edges, then the root's descendants are mid and
+    /// leaf; mid cannot be deleted while it has edges, nor detached while it has a child, and
+    /// once the leaf's edge is removed the leaf can be deleted.
+    #[tokio::test]
+    async fn tree_edges_keep_the_closure_and_the_degrees() {
+        let s = Memory::new().storage();
+        let tree = TreeName::parse("t").unwrap();
+        let down = Labels::from(Label::parse("down").unwrap());
+        let trees = Trees::from([(
+            tree.clone(),
+            Tree {
+                edges: down,
+                parent: Parent::Source,
+            },
+        )]);
+        for id in ["root", "mid", "leaf"] {
+            let put = |w| (s.put_vertex)(w);
+            add_vertex(&vertex(id, Properties::new()), &Indexes::new(), put)
+                .await
+                .unwrap();
+        }
+        let edge = |source: &str, target: &str| Edge {
+            source: v(source),
+            label: Label::parse("down").unwrap(),
+            target: v(target),
+        };
+        for (source, target) in [("root", "mid"), ("mid", "leaf")] {
+            let (get, put) = (|k| (s.get_vertices)(k), |w| (s.put_edge)(w));
+            add_edge(&edge(source, target), &Properties::new(), &trees, get, put)
+                .await
+                .unwrap();
+        }
+
+        let below = Traversal::v([v("root")]).descendants(tree, None);
+        assert_eq!(found(&s, below).await, [v("leaf"), v("mid")]);
+        let (get, delete) = (|k| (s.get_vertex)(k), |w| (s.delete_vertex)(w));
+        let busy = delete_vertex(&v("mid"), &Indexes::new(), get, delete).await;
+        assert_eq!(busy, Err(GraphError::VertexHasEdges(v("mid"))));
+        let (get, delete) = (|k| (s.get_vertices)(k), |w| (s.delete_edge)(w));
+        let parent = remove_edge(&edge("root", "mid"), &trees, get, delete).await;
+        assert_eq!(
+            parent,
+            Err(GraphError::TreeHasChildren(
+                TreeName::parse("t").unwrap(),
+                v("mid")
+            ))
+        );
+        remove_edge(&edge("mid", "leaf"), &trees, get, delete)
+            .await
+            .unwrap();
+        let (get, delete) = (|k| (s.get_vertex)(k), |w| (s.delete_vertex)(w));
+        delete_vertex(&v("leaf"), &Indexes::new(), get, delete)
+            .await
+            .unwrap();
+    }
+
+    /// Given keys for a batch read, then none, more than 100, or one key twice are refused, as
+    /// BatchGetItem refuses them.
+    #[tokio::test]
+    async fn batch_reads_take_one_to_a_hundred_distinct_keys() {
+        let s = Memory::new().storage();
+        let key = |i: usize| crate::keys::vertex_key(&v(&i.to_string()));
+        let refused = [
+            Vec::new(),
+            (0..101).map(key).collect(),
+            vec![key(1), key(1)],
+        ];
+        for keys in refused {
+            assert!((s.get_vertices)(keys.clone()).await.is_err());
+            assert!((s.get_edges)(keys).await.is_err());
+        }
+        assert_eq!(
+            (s.get_vertices)((0..100).map(key).collect()).await,
+            Ok(Vec::new())
+        );
+    }
+}
