@@ -1,14 +1,16 @@
 //! DynamoDB adapter: the only module that names the AWS SDK. Wrap these in closures for `logic`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::config::AsyncSleep;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::{
-    AttributeValue, CancellationReason, Delete, Put, ReturnValuesOnConditionCheckFailure,
-    TransactWriteItem, Update,
+    AttributeValue, CancellationReason, Delete, KeysAndAttributes, Put,
+    ReturnValuesOnConditionCheckFailure, TransactWriteItem, Update,
 };
 
 use crate::domain::Value;
@@ -473,9 +475,11 @@ pub async fn get_vertex(
         .send()
         .await
         .map_err(other)?;
-    let Some(item) = out.item() else {
-        return Ok(None);
-    };
+    out.item().map(record_of).transpose()
+}
+
+/// The attributes of a stored vertex item.
+fn record_of(item: &Item) -> Result<Record, StoreError> {
     let record = || {
         let label = item.get("label")?.as_s().ok()?.clone();
         let properties = props_of(item.get("props")?)?;
@@ -488,14 +492,134 @@ pub async fn get_vertex(
             revision,
         })
     };
-    record()
-        .map(Some)
-        .ok_or_else(|| StoreError::Other(format!("malformed vertex item: {item:?}")))
+    record().ok_or_else(|| StoreError::Other(format!("malformed vertex item: {item:?}")))
+}
+
+/// Requests of one batch read before keys still unprocessed are an error.
+const BATCH_ATTEMPTS: u32 = 5;
+/// The wait before the first retry of unprocessed keys; it doubles with each retry.
+const BATCH_BACKOFF: Duration = Duration::from_millis(50);
+
+/// The vertex items at `keys` that exist, each with its key: one BatchGetItem (at most 100
+/// distinct keys), eventually consistent, with keys DynamoDB leaves unprocessed requested again.
+pub async fn get_vertices(
+    client: &Client,
+    table: &str,
+    keys: Vec<Key>,
+) -> Result<Vec<(Key, Record)>, StoreError> {
+    let sleep = (client.config().sleep_impl())
+        .ok_or_else(|| StoreError::Other("the client has no sleep implementation".into()))?;
+    let request = |keys: Vec<Item>| async move {
+        let wanted = KeysAndAttributes::builder()
+            .set_keys(Some(keys))
+            .build()
+            .map_err(other)?;
+        let request = client.batch_get_item().request_items(table, wanted);
+        let out = request.send().await.map_err(other)?;
+        let found = out.responses.and_then(|mut r| r.remove(table));
+        let unprocessed = out.unprocessed_keys.and_then(|mut u| u.remove(table));
+        Ok((
+            found.unwrap_or_default(),
+            unprocessed.map(|u| u.keys).unwrap_or_default(),
+        ))
+    };
+    let keys = keys.into_iter().map(key_item).collect();
+    let items = until_processed(keys, request, |wait| sleep.sleep(wait)).await?;
+    items
+        .iter()
+        .map(|item| Ok((key_of(item)?, record_of(item)?)))
+        .collect()
+}
+
+/// The items `request` finds for `keys`, requesting the keys it leaves unprocessed again
+/// after a doubling wait, at most `BATCH_ATTEMPTS` times in all.
+async fn until_processed<R, RF, S, SF>(
+    mut keys: Vec<Item>,
+    request: R,
+    sleep: S,
+) -> Result<Vec<Item>, StoreError>
+where
+    R: Fn(Vec<Item>) -> RF,
+    RF: Future<Output = Result<(Vec<Item>, Vec<Item>), StoreError>>,
+    S: Fn(Duration) -> SF,
+    SF: Future<Output = ()>,
+{
+    let mut found = Vec::new();
+    let mut wait = BATCH_BACKOFF;
+    for attempt in 1..=BATCH_ATTEMPTS {
+        let (items, unprocessed) = request(keys).await?;
+        found.extend(items);
+        if unprocessed.is_empty() {
+            return Ok(found);
+        }
+        keys = unprocessed;
+        if attempt < BATCH_ATTEMPTS {
+            sleep(wait).await;
+            wait *= 2;
+        }
+    }
+    Err(StoreError::Other(format!(
+        "{} keys still unprocessed after {BATCH_ATTEMPTS} batch reads",
+        keys.len()
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    fn item(pk: &str) -> Item {
+        key_item(Key {
+            pk: pk.into(),
+            sk: "V".into(),
+        })
+    }
+
+    /// Given a first batch read that finds a and leaves b unprocessed, then b is requested
+    /// again after one wait of 50 ms, and both are returned.
+    #[tokio::test]
+    async fn unprocessed_keys_are_requested_again() {
+        let requests = RefCell::new(Vec::new());
+        let waits = RefCell::new(Vec::new());
+        let request = |keys: Vec<Item>| {
+            requests.borrow_mut().push(keys.clone());
+            let (found, unprocessed) = (keys[..1].to_vec(), keys[1..].to_vec());
+            async move { Ok((found, unprocessed)) }
+        };
+        let sleep = |wait| {
+            waits.borrow_mut().push(wait);
+            async {}
+        };
+        let found = until_processed(vec![item("a"), item("b")], request, sleep).await;
+        assert_eq!(found, Ok(vec![item("a"), item("b")]));
+        assert_eq!(
+            requests.into_inner(),
+            vec![vec![item("a"), item("b")], vec![item("b")]]
+        );
+        assert_eq!(waits.into_inner(), vec![Duration::from_millis(50)]);
+    }
+
+    /// Given batch reads that never process a key, then after 5 requests and waits of
+    /// 50, 100, 200 and 400 ms the read fails.
+    #[tokio::test]
+    async fn keys_still_unprocessed_after_the_last_attempt_are_an_error() {
+        let requests = RefCell::new(0);
+        let waits = RefCell::new(Vec::new());
+        let request = |keys: Vec<Item>| {
+            *requests.borrow_mut() += 1;
+            async move { Ok((Vec::new(), keys)) }
+        };
+        let sleep = |wait| {
+            waits.borrow_mut().push(wait);
+            async {}
+        };
+        let found = until_processed(vec![item("a")], request, sleep).await;
+        assert!(matches!(found, Err(StoreError::Other(_))), "{found:?}");
+        assert_eq!(requests.into_inner(), 5);
+        let ms = [50, 100, 200, 400].map(Duration::from_millis);
+        assert_eq!(waits.into_inner(), ms.to_vec());
+    }
 
     fn reasons(codes: &[&str]) -> Vec<CancellationReason> {
         codes

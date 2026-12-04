@@ -16,8 +16,8 @@ use graph_ddb::domain::{
     PropertyKey, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
-    delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, put_edge,
-    put_vertex, query_edges, query_prefix, query_range, update_edge as db_update_edge,
+    delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, get_vertices,
+    put_edge, put_vertex, query_edges, query_prefix, query_range, update_edge as db_update_edge,
     update_vertex as db_update_vertex,
 };
 use graph_ddb::keys::{
@@ -1199,4 +1199,31 @@ async fn a_range_beyond_one_query_page_is_all_read() {
 
     let got: Vec<&str> = got.iter().map(|id| id.as_str()).collect();
     assert_eq!(got, ids[100..1400]);
+}
+
+/// Given 50 vertices of 390 KB each, 19.5 MB in all, when they are read in one batch, then
+/// every one comes back whole, although DynamoDB answers at most 16 MB per request and leaves
+/// the rest unprocessed.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_batch_read_over_16_mb_returns_every_vertex() {
+    let (client, table) = fresh_table("batch-16mb").await;
+    let blob = Value::Str("x".repeat(390_000));
+    let ids: Vec<String> = (0..50).map(|i| format!("big{i:02}")).collect();
+    for id in &ids {
+        let big = vertex(id, "blob", &[("blob", blob.clone())]);
+        add_v(&client, &table, &big).await.unwrap();
+    }
+
+    let keys = ids.iter().map(|id| vertex_key(&v(id))).collect();
+    let mut found = get_vertices(&client, &table, keys).await.unwrap();
+    found.sort_by(|(a, _), (b, _)| a.cmp(b));
+    let expected: Vec<Key> = ids.iter().map(|id| vertex_key(&v(id))).collect();
+    assert_eq!(
+        found.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+        expected
+    );
+    for (_, record) in &found {
+        assert_eq!(record.properties.get("blob"), Some(&blob));
+    }
 }
