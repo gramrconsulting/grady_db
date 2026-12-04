@@ -760,7 +760,7 @@ async fn children_match_the_edge_prefix_query() {
 
 /// Given the company, when the subtree of the company and of the inner node with the most
 /// descendants are walked down the tree edges, then they hold the nodes the current design's
-/// per-level GSI queries on the path prefix find.
+/// per-level GSI queries on the path prefix find; with emit-first, the inner node comes too.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn subtrees_match_the_level_partition_queries() {
@@ -771,7 +771,7 @@ async fn subtrees_match_the_level_partition_queries() {
     let inner = most(&inner, |n| subtree(n).len());
     for (what, node) in [
         ("subtree of the company", company),
-        ("subtree of an inner node", inner),
+        ("subtree of an inner node", inner.clone()),
     ] {
         let calls = Calls::default();
         let walk = Traversal::v_unchecked([vid(&node)]).repeat_emit(|b| b.out(tree()), 9);
@@ -780,6 +780,21 @@ async fn subtrees_match_the_level_partition_queries() {
         let current = format!("{} GSI Queries, one per level below", 9 - level(&node));
         cost(what, &calls, found.len(), &current);
     }
+
+    // Emit-first returns the start too: the node and its subtree in one traversal.
+    let calls = Calls::default();
+    let walk =
+        Traversal::v_unchecked([vid(&inner)]).repeat_with(|b| b.out(tree()), Repeat::emit_first(9));
+    let found = sorted(run!(traversal::ids, &walk, client, &calls));
+    let with_itself = [inner.clone()].into_iter().chain(subtree(&inner));
+    assert_eq!(found, vids(with_itself));
+    let current = format!("1 GetItem + {} GSI Queries", 9 - level(&inner));
+    cost(
+        "an inner node with its subtree",
+        &calls,
+        found.len(),
+        &current,
+    );
 }
 
 /// Given the company and its ancestor chain, when the deepest node is walked up the tree edges
