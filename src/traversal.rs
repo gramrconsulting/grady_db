@@ -132,6 +132,8 @@ enum Step {
     HasLabel(Label),
     Has(PropertyKey, Value),
     HasWhere(PropertyKey, Predicate),
+    HasKey(PropertyKey),
+    HasNot(PropertyKey),
     SimplePath,
     Order(PropertyKey, Order),
 }
@@ -198,6 +200,16 @@ impl Until {
     /// Holds for a vertex whose property `key` satisfies `predicate`.
     pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
         self.then(Step::HasWhere(key, predicate))
+    }
+
+    /// Holds for a vertex that has the property `key`, whatever its value.
+    pub fn has_key(self, key: PropertyKey) -> Self {
+        self.then(Step::HasKey(key))
+    }
+
+    /// Holds for a vertex that lacks the property `key`.
+    pub fn has_not(self, key: PropertyKey) -> Self {
+        self.then(Step::HasNot(key))
     }
 
     fn then(mut self, step: Step) -> Self {
@@ -291,6 +303,16 @@ impl<At> Body<At> {
     /// the key is dropped.
     pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
         self.then(Step::HasWhere(key, predicate))
+    }
+
+    /// Keeps the vertices, or edges, that have the property `key`, whatever its value.
+    pub fn has_key(self, key: PropertyKey) -> Self {
+        self.then(Step::HasKey(key))
+    }
+
+    /// Keeps the vertices, or edges, that lack the property `key`.
+    pub fn has_not(self, key: PropertyKey) -> Self {
+        self.then(Step::HasNot(key))
     }
 
     /// Keeps the traversers whose path visits no element twice: stops a repeat going round
@@ -406,6 +428,19 @@ impl<At> Traversal<At> {
     /// key is dropped, also for `Neq`. On edges it reads nothing: their properties came with them.
     pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
         self.then(Step::HasWhere(key, predicate))
+    }
+
+    /// Keeps the vertices, or edges, that have the property `key`, whatever its value, as
+    /// Gremlin's `has(key)`. On edges it reads nothing.
+    pub fn has_key(self, key: PropertyKey) -> Self {
+        self.then(Step::HasKey(key))
+    }
+
+    /// Keeps the vertices, or edges, that lack the property `key`, as Gremlin's `hasNot(key)`.
+    /// A vertex that does not exist is dropped, as by every vertex filter. On edges it reads
+    /// nothing.
+    pub fn has_not(self, key: PropertyKey) -> Self {
+        self.then(Step::HasNot(key))
     }
 
     /// Keeps the traversers whose path visits no element twice, as Gremlin's `simplePath()`.
@@ -781,6 +816,8 @@ fn holds(step: &Step, vertex: &Vertex) -> bool {
         Step::HasWhere(key, predicate) => {
             (vertex.properties.get(key)).is_some_and(|x| predicate.test(x))
         }
+        Step::HasKey(key) => vertex.properties.contains_key(key),
+        Step::HasNot(key) => !vertex.properties.contains_key(key),
         step => unreachable!("{step:?} is no vertex filter"),
     }
 }
@@ -900,9 +937,16 @@ where
         (Step::HasWhere(key, predicate), Edges(edges)) => keep(edges, &|e| {
             e.properties.get(key).is_some_and(|x| predicate.test(x))
         }),
-        (Step::HasLabel(_) | Step::Has(..) | Step::HasWhere(..), Vertices(ids)) => {
-            Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?)
-        }
+        (Step::HasKey(key), Edges(edges)) => keep(edges, &|e| e.properties.contains_key(key)),
+        (Step::HasNot(key), Edges(edges)) => keep(edges, &|e| !e.properties.contains_key(key)),
+        (
+            Step::HasLabel(_)
+            | Step::Has(..)
+            | Step::HasWhere(..)
+            | Step::HasKey(_)
+            | Step::HasNot(_),
+            Vertices(ids),
+        ) => Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?),
         (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
     })
 }
@@ -1781,6 +1825,89 @@ mod tests {
             store.ids(neighbours.has(age(), Value::Int(7))).await,
             Vec::<String>::new()
         );
+    }
+
+    /// Given bob is 30, carol is 42, dave has no age and ghost does not exist, when has_key and
+    /// has_not look at age, and at colour, which nobody has, then has_key keeps those with the
+    /// key and has_not those without it; ghost passes neither, and each vertex is read once.
+    #[tokio::test]
+    async fn presence_filters_keep_vertices_with_and_without_a_key() {
+        let store = Store::new();
+        let neighbours = || start(&["alice"]).out(None);
+        assert_eq!(
+            store.ids(neighbours().has_key(age())).await,
+            vec!["bob", "carol"]
+        );
+        assert_eq!(store.gets.get(), 4);
+        assert_eq!(store.ids(neighbours().has_not(age())).await, vec!["dave"]);
+        let colour = PropertyKey::parse("colour").unwrap();
+        assert_eq!(
+            store.ids(neighbours().has_key(colour.clone())).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store.ids(neighbours().has_not(colour)).await,
+            vec!["bob", "carol", "dave"]
+        );
+
+        let store = Store::new();
+        let unchecked = || Traversal::v_unchecked([v("dave"), v("ghost")]);
+        assert_eq!(store.ids(unchecked().has_not(age())).await, vec!["dave"]);
+        assert_eq!(
+            store.ids(unchecked().has_key(age())).await,
+            Vec::<String>::new()
+        );
+    }
+
+    /// Given alice knows bob since 2019 and carol since 2021 (close) and likes dave without
+    /// properties, when her edges are filtered by the presence of since and close, then only
+    /// the edges' own properties count and no vertex is read beyond alice.
+    #[tokio::test]
+    async fn presence_filters_keep_edges_with_and_without_a_key() {
+        let store = Store::new();
+        let edges = || start(&["alice"]).out_e(None);
+        assert_eq!(
+            store.edge_names(edges().has_key(since())).await,
+            vec!["alice knows bob", "alice knows carol"]
+        );
+        assert_eq!(
+            store.edge_names(edges().has_not(since())).await,
+            vec!["alice likes dave"]
+        );
+        let close = PropertyKey::parse("close").unwrap();
+        assert_eq!(
+            store.edge_names(edges().has_key(close.clone())).await,
+            vec!["alice knows carol"]
+        );
+        assert_eq!(
+            store.edge_names(edges().has_not(close)).await,
+            vec!["alice knows bob", "alice likes dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (4, 4));
+    }
+
+    /// Given alice's neighbours bob and carol (aged) and dave (no age), and the knows edges
+    /// alice-bob, alice-carol, bob-dave and carol-dave all carrying since, when presence
+    /// filters run in a repeat body and as an until condition, then they filter each round.
+    #[tokio::test]
+    async fn presence_filters_run_in_repeat_bodies_and_until_conditions() {
+        let store = Store::new();
+        let dated = |b: Body| b.out_e(knows()).has_key(since()).in_v();
+        assert_eq!(
+            store.ids(start(&["alice"]).repeat(dated, 2)).await,
+            vec!["dave", "dave"]
+        );
+        let ageless = |b: Body| b.out(None).has_not(age());
+        assert_eq!(
+            store.ids(start(&["alice"]).repeat_emit(ageless, 2)).await,
+            vec!["dave"]
+        );
+        let no_age = Repeat::until(|c| c.has_not(age()), 3);
+        let walk = start(&["alice"]).repeat_with(|b| b.out(None), no_age);
+        assert_eq!(store.ids(walk).await, vec!["dave", "dave", "dave"]);
+        let aged = Repeat::until(|c| c.has_key(age()), 3);
+        let walk = start(&["alice"]).repeat_with(|b| b.out(None), aged);
+        assert_eq!(store.ids(walk).await, vec!["bob", "carol"]);
     }
 
     /// Two filters over alice's three neighbours: alice and each neighbour are read once.
