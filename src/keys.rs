@@ -5,10 +5,13 @@
 //! - Range:    pk = `R#<property key>#<S|I>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, attribute `props`
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, attribute `props` (a copy)
+//! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
 
 use std::collections::BTreeMap;
 
-use crate::domain::{Direction, Edge, Label, Predicate, PropertyKey, SEP, Value, VertexId};
+use crate::domain::{
+    Direction, Edge, Label, Predicate, PropertyKey, SEP, TreeName, Value, VertexId,
+};
 
 /// A full item key, or a partition key plus sort-key prefix for a query.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -291,6 +294,53 @@ pub fn edge_from_key(direction: Direction, key: &Key) -> Option<Edge> {
         label,
         target,
     })
+}
+
+fn closure_partition(tree: &TreeName, ancestor: &VertexId) -> String {
+    format!("T{SEP}{}{SEP}{}", tree.as_str(), ancestor.as_str())
+}
+
+/// The item recording that `descendant`, labelled `label`, lies `depth` levels below
+/// `ancestor` in `tree`. The depth is fixed-width, so a label's descendants sort by depth;
+/// a tree is far less than 1,000 levels deep (a transaction holds at most 100 operations).
+pub fn closure_key(
+    tree: &TreeName,
+    ancestor: &VertexId,
+    label: &Label,
+    depth: usize,
+    descendant: &VertexId,
+) -> Key {
+    Key {
+        pk: closure_partition(tree, ancestor),
+        sk: format!(
+            "{}{SEP}{depth:03}{SEP}{}",
+            label.as_str(),
+            descendant.as_str()
+        ),
+    }
+}
+
+/// Partition and sort-key prefix matching `ancestor`'s descendants in `tree`, of one vertex
+/// label or all (an empty prefix: the whole partition).
+pub fn closure_prefix(tree: &TreeName, ancestor: &VertexId, label: Option<&Label>) -> Key {
+    Key {
+        pk: closure_partition(tree, ancestor),
+        // The trailing separator stops label `site` from matching `sitex`.
+        sk: label.map_or_else(String::new, |l| format!("{}{SEP}", l.as_str())),
+    }
+}
+
+/// The descendant a closure item records; `None` if the key is not a closure key.
+pub fn descendant_from_closure_key(key: &Key) -> Option<VertexId> {
+    key.pk.strip_prefix("T#")?;
+    let mut parts = key.sk.split(SEP);
+    Label::parse(parts.next()?).ok()?;
+    let depth = parts.next()?;
+    if depth.len() != 3 || !depth.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let descendant = VertexId::parse(parts.next()?).ok()?;
+    parts.next().is_none().then_some(descendant)
 }
 
 #[cfg(test)]
@@ -625,6 +675,95 @@ mod tests {
         assert!(between(31, 30).unwrap().is_empty());
         assert!(!between(30, 30).unwrap().is_empty());
         assert!(!between(30, 31).unwrap().is_empty());
+    }
+
+    fn tree() -> TreeName {
+        TreeName::parse("org").unwrap()
+    }
+
+    #[test]
+    fn a_closure_item_is_keyed_by_tree_and_ancestor_then_label_depth_and_descendant() {
+        let (acme, kim) = (
+            VertexId::parse("acme").unwrap(),
+            VertexId::parse("kim").unwrap(),
+        );
+        let site = Label::parse("site").unwrap();
+        let item = closure_key(&tree(), &acme, &site, 2, &kim);
+        assert_eq!(item, key("T#org#acme", "site#002#kim"));
+        assert_eq!(descendant_from_closure_key(&item), Some(kim));
+    }
+
+    /// Given descendants of acme labelled site, sitex and sit, and a descendant of acmex, when
+    /// the closure prefixes of acme are built, then the label prefix matches exactly the site
+    /// items, and the unlabelled one every item of acme's partition but none of acmex's.
+    #[test]
+    fn a_closure_prefix_matches_exactly_its_ancestor_and_label() {
+        let id = |s: &str| VertexId::parse(s).unwrap();
+        let l = |s: &str| Label::parse(s).unwrap();
+        let items = [
+            closure_key(&tree(), &id("acme"), &l("site"), 1, &id("a")),
+            closure_key(&tree(), &id("acme"), &l("site"), 12, &id("b")),
+            closure_key(&tree(), &id("acme"), &l("sitex"), 1, &id("c")),
+            closure_key(&tree(), &id("acme"), &l("sit"), 1, &id("d")),
+            closure_key(&tree(), &id("acmex"), &l("site"), 1, &id("e")),
+            closure_key(
+                &TreeName::parse("meters").unwrap(),
+                &id("acme"),
+                &l("site"),
+                1,
+                &id("f"),
+            ),
+        ];
+        let under = |prefix: Key| {
+            let found = items
+                .iter()
+                .filter(|k| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk));
+            found
+                .filter_map(descendant_from_closure_key)
+                .collect::<Vec<_>>()
+        };
+        let sites = closure_prefix(&tree(), &id("acme"), Some(&l("site")));
+        assert_eq!(sites, key("T#org#acme", "site#"));
+        assert_eq!(under(sites), [id("a"), id("b")]);
+        let all = closure_prefix(&tree(), &id("acme"), None);
+        assert_eq!(all, key("T#org#acme", ""));
+        assert_eq!(under(all), [id("a"), id("b"), id("c"), id("d")]);
+    }
+
+    /// Given descendants of one label at depths 96, 10, 2 and 1, with ids running against
+    /// depth, when their closure items are sorted by sort key, then they come nearest first.
+    #[test]
+    fn closure_items_of_a_label_sort_by_depth() {
+        let acme = VertexId::parse("acme").unwrap();
+        let site = Label::parse("site").unwrap();
+        let mut keys: Vec<Key> = [(96, "a"), (10, "b"), (2, "c"), (1, "d")]
+            .map(|(depth, id)| {
+                closure_key(&tree(), &acme, &site, depth, &VertexId::parse(id).unwrap())
+            })
+            .into();
+        keys.sort();
+        let ids: Vec<VertexId> = keys
+            .iter()
+            .filter_map(descendant_from_closure_key)
+            .collect();
+        assert_eq!(
+            ids,
+            ["d", "c", "b", "a"].map(|s| VertexId::parse(s).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_key_that_is_not_a_closure_key_records_no_descendant() {
+        for (pk, sk) in [
+            ("V#acme", "site#001#kim"),
+            ("T#org#acme", "site#01#kim"),
+            ("T#org#acme", "site#0x1#kim"),
+            ("T#org#acme", "site#001"),
+            ("T#org#acme", "site#001#kim#x"),
+            ("T#org#acme", "#001#kim"),
+        ] {
+            assert_eq!(descendant_from_closure_key(&key(pk, sk)), None, "{pk} {sk}");
+        }
     }
 
     #[test]

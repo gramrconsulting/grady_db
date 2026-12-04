@@ -49,6 +49,20 @@ impl Label {
     }
 }
 
+/// The name of a declared tree (see [`Trees`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TreeName(String);
+
+impl TreeName {
+    pub fn parse(s: &str) -> Result<Self, ParseError> {
+        segment("tree name", s).map(Self)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PropertyKey(String);
 
