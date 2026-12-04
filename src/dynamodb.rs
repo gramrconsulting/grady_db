@@ -153,9 +153,12 @@ fn vertex_update(
                 AttributeValue::S(ancestor_list(&a.ancestors)),
             );
             conditions.push(format!(
-                "attribute_not_exists({up}) AND (attribute_not_exists({kids}) OR {kids} = :zero)"
+                "attribute_not_exists({up}) AND (attribute_not_exists({kids}) OR {kids} = :zero) \
+                 AND #label = :l{i}"
             ));
             values.insert(":zero".into(), number(0));
+            values.insert(format!(":l{i}"), AttributeValue::S(a.label.clone()));
+            names.insert("#label".into(), "label".into());
         }
         if a.parent == *key {
             add.push(format!("{kids} :one"));
@@ -182,9 +185,12 @@ fn vertex_update(
                 AttributeValue::S(ancestor_list(&d.ancestors)),
             );
             conditions.push(format!(
-                "{up} = :d{i} AND (attribute_not_exists({kids}) OR {kids} = :zero)"
+                "{up} = :d{i} AND (attribute_not_exists({kids}) OR {kids} = :zero) \
+                 AND #label = :dl{i}"
             ));
             values.insert(":zero".into(), number(0));
+            values.insert(format!(":dl{i}"), AttributeValue::S(d.label.clone()));
+            names.insert("#label".into(), "label".into());
         }
         if d.parent == *key {
             add.push(format!("{kids} :less"));

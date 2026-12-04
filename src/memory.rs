@@ -182,6 +182,9 @@ impl Memory {
             if !child.ancestors.is_empty() || child.children > 0 || parent.ancestors != above {
                 return Err(StoreError::Conflict);
             }
+            if record(&mut items, &a.child).label != a.label {
+                return Err(StoreError::Conflict);
+            }
         }
         if write.put.iter().any(|k| items.contains_key(k)) {
             return Err(StoreError::AlreadyExists);
@@ -231,6 +234,9 @@ impl Memory {
         for d in &write.detach {
             let child = place(&items, &d.child, &d.tree);
             if child.ancestors != d.ancestors || child.children > 0 {
+                return Err(StoreError::Conflict);
+            }
+            if record(&mut items, &d.child).label != d.label {
                 return Err(StoreError::Conflict);
             }
         }

@@ -77,14 +77,16 @@ pub struct EdgeWrite {
 }
 
 /// Part of an edge write: `child` goes under `parent` in `tree`. The child still has no
-/// parent and no children there, and the parent's ancestors are still `ancestors` less its
-/// last, the parent itself; then the child's ancestors become `ancestors`, the parent counts
-/// one child more, and the `closure` items are written. Both vertices are `degree` keys.
+/// parent and no children there and is still labelled `label` (its closure items carry it),
+/// and the parent's ancestors are still `ancestors` less its last, the parent itself; then the
+/// child's ancestors become `ancestors`, the parent counts one child more, and the `closure`
+/// items are written. Both vertices are `degree` keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attach {
     pub tree: String,
     pub parent: Key,
     pub child: Key,
+    pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
 }
@@ -108,13 +110,15 @@ pub struct EdgeDelete {
 }
 
 /// Part of an edge delete: `child` leaves `parent` in `tree`. The child's ancestors are still
-/// `ancestors` (the parent last) and it has no children there; then its ancestors go, the
-/// parent counts one child less, and the `closure` items go. Both vertices are `degree` keys.
+/// `ancestors` (the parent last), it has no children there and is still labelled `label`; then
+/// its ancestors go, the parent counts one child less, and the `closure` items go. Both
+/// vertices are `degree` keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detach {
     pub tree: String,
     pub parent: Key,
     pub child: Key,
+    pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
 }

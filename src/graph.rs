@@ -1257,19 +1257,32 @@ mod tests {
         assert_eq!(now.get_vertex("b").await, Ok(None));
     }
 
-    /// Storage over `memory` whose edge deletes first let `other` write: another writer
-    /// acting between a removal's read and its write.
+    /// `port` letting `other` write through a handle over `memory` first: another writer
+    /// acting between a write's read and its write.
+    fn after_other<In: Send + 'static>(
+        port: Port<In, ()>,
+        memory: &Memory,
+        other: fn(Graph) -> BoxFuture<'static, ()>,
+    ) -> Port<In, ()> {
+        let (port, memory) = (Arc::new(port), memory.clone());
+        Box::new(move |w| {
+            let (port, memory) = (port.clone(), memory.clone());
+            Box::pin(async move {
+                other(org_over(memory.storage())).await;
+                port(w).await
+            })
+        })
+    }
+
+    /// Storage over `memory` whose vertex updates and deletes and edge writes and deletes
+    /// first let `other` write.
     fn interleaved(memory: &Memory, other: fn(Graph) -> BoxFuture<'static, ()>) -> Storage {
         let s = memory.storage();
-        let (delete, memory) = (Arc::new(s.delete_edge), memory.clone());
         Storage {
-            delete_edge: Box::new(move |w| {
-                let (delete, memory) = (delete.clone(), memory.clone());
-                Box::pin(async move {
-                    other(org_over(memory.storage())).await;
-                    delete(w).await
-                })
-            }),
+            update_vertex: after_other(s.update_vertex, memory, other),
+            delete_vertex: after_other(s.delete_vertex, memory, other),
+            put_edge: after_other(s.put_edge, memory, other),
+            delete_edge: after_other(s.delete_edge, memory, other),
             ..s
         }
     }
@@ -1306,6 +1319,68 @@ mod tests {
         let up = now.v(["s1"]).ancestors("org").ids().await;
         assert_eq!(up, Ok(vec![v("hub")]));
         assert_eq!(now.v(["hub"]).out("has").ids().await, Ok(vec![v("s1")]));
+    }
+
+    /// Given hub and s1, a node, when hub has s1 is added through a handle declaring "org"
+    /// while another writer deletes s1 and adds it again as a sensor between the read and the
+    /// write, then the edge is refused as a conflict and hub has no descendant.
+    #[tokio::test]
+    async fn an_attach_whose_child_was_added_again_with_another_label_conflicts() {
+        let memory = Memory::new();
+        let none: [(&str, Value); 0] = [];
+        let plain = org_over(memory.storage());
+        for id in ["hub", "s1"] {
+            plain.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+        let g = org_over(interleaved(&memory, |other| {
+            Box::pin(async move {
+                let none: [(&str, Value); 0] = [];
+                other.delete_vertex("s1").await.unwrap();
+                other.add_vertex("s1", "sensor", none).await.unwrap();
+            })
+        }));
+
+        let found = g.add_edge("hub", "has", "s1", none.clone()).await;
+        assert_eq!(found, Err(GraphError::Conflict));
+        let below = plain.v(["hub"]).descendants("org", None).ids().await;
+        assert_eq!(below, Ok(vec![]));
+    }
+
+    /// Given hub has s1, a node, in "org", when the edge is removed through the handle while
+    /// another writer detaches s1, deletes it, adds it again as a sensor and attaches it under
+    /// hub again between the read and the write, then the removal is refused as a conflict and
+    /// s1 stays below hub as a sensor.
+    #[tokio::test]
+    async fn a_detach_whose_child_was_added_again_with_another_label_conflicts() {
+        let memory = Memory::new();
+        let none: [(&str, Value); 0] = [];
+        let plain = org_over(memory.storage());
+        for id in ["hub", "s1"] {
+            plain.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+        plain
+            .add_edge("hub", "has", "s1", none.clone())
+            .await
+            .unwrap();
+        let g = org_over(interleaved(&memory, |other| {
+            Box::pin(async move {
+                let none: [(&str, Value); 0] = [];
+                other.remove_edge("hub", "has", "s1").await.unwrap();
+                other.delete_vertex("s1").await.unwrap();
+                other
+                    .add_vertex("s1", "sensor", none.clone())
+                    .await
+                    .unwrap();
+                other.add_edge("hub", "has", "s1", none).await.unwrap();
+            })
+        }));
+
+        assert_eq!(
+            g.remove_edge("hub", "has", "s1").await,
+            Err(GraphError::Conflict)
+        );
+        let sensors = plain.v(["hub"]).descendants("org", "sensor").ids().await;
+        assert_eq!(sensors, Ok(vec![v("s1")]));
     }
 
     /// Given a handle over counted storage, when writes get an empty id, a label or property

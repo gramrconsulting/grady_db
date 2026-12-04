@@ -1784,6 +1784,56 @@ async fn a_removal_of_an_edge_attached_since_the_read_is_refused() {
     );
 }
 
+/// Given north, a site, in DynamoDB, read for acme has_site north with org declared, when
+/// north is deleted and added again as a building before the write reaches the adapter, then
+/// it is refused as a conflict and writes nothing. Given hall has_sensor m1 in org, read for
+/// its removal, when m1 is detached, deleted, added again as a meter and attached under hall
+/// again before the write, then that is refused as a conflict too and m1 stays a meter below.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_tree_write_whose_child_was_added_again_with_another_label_is_refused() {
+    let (client, table) = plant("relabelled").await;
+    let none = Indexes::new();
+    let again = async |id: &str, label: &str| {
+        let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+        let delete = |w| db_delete_vertex(&client, &table, w);
+        unthrottled(async || delete_vertex(&v(id), &none, get, delete).await)
+            .await
+            .unwrap();
+        add_v(&client, &table, &vertex(id, label, &[]))
+            .await
+            .unwrap();
+    };
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
+    let site = edge("acme", "has_site", "north");
+    let write = |w| async {
+        again("north", "building").await;
+        put_edge(&client, &table, w).await
+    };
+    let found = add_edge(&site, &Properties::new(), &org_tree(), get, write).await;
+    assert_eq!(found, Err(GraphError::Conflict));
+    assert_eq!(place(&client, &table, "north").await, Place::default());
+    assert_eq!(
+        closure(&client, &table, "acme", None).await,
+        Vec::<String>::new()
+    );
+
+    let sensor = edge("hall", "has_sensor", "m1");
+    attach(&client, &table, &sensor).await.unwrap();
+    let write = |w| async {
+        detach(&client, &table, &sensor).await.unwrap();
+        again("m1", "meter").await;
+        attach(&client, &table, &sensor).await.unwrap();
+        delete_edge(&client, &table, w).await
+    };
+    let found = remove_edge(&sensor, &org_tree(), get, write).await;
+    assert_eq!(found, Err(GraphError::Conflict));
+    assert_eq!(
+        closure(&client, &table, "hall", None).await,
+        [format!("meter#001#{}", ns("m1"))]
+    );
+}
+
 /// Given a chain c0 has_ c1 has_ ... c95 in DynamoDB, when c96 is attached under c95, then
 /// its transaction of exactly 100 operations is written; c97 under c96 is refused.
 #[tokio::test]

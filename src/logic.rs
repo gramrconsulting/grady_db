@@ -542,6 +542,7 @@ where
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
             child: vertex_key(child),
+            label: label.as_str().to_owned(),
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             closure,
         });
@@ -613,6 +614,7 @@ where
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
             child: vertex_key(child),
+            label: label.as_str().to_owned(),
             closure: closure_items(tree, &ancestors, &label, child),
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
         });
@@ -803,6 +805,9 @@ mod tests {
                 if !child.ancestors.is_empty() || child.children > 0 || parent.ancestors != above {
                     return Err(StoreError::Conflict);
                 }
+                if label(&items, &a.child) != a.label {
+                    return Err(StoreError::Conflict);
+                }
             }
             if write.put.iter().any(|k| items.contains_key(k)) {
                 return Err(StoreError::AlreadyExists);
@@ -853,6 +858,9 @@ mod tests {
             for d in &write.detach {
                 let child = place(&items, &d.child, &d.tree);
                 if child.ancestors != d.ancestors || child.children > 0 {
+                    return Err(StoreError::Conflict);
+                }
+                if label(&items, &d.child) != d.label {
                     return Err(StoreError::Conflict);
                 }
             }
@@ -1093,6 +1101,14 @@ mod tests {
     fn place(items: &BTreeMap<Key, Item>, key: &Key, tree: &str) -> crate::keys::Place {
         match items.get(key) {
             Some(Item::Vertex(record)) => record.trees.get(tree).cloned().unwrap_or_default(),
+            other => panic!("not a vertex item: {other:?}"),
+        }
+    }
+
+    /// The label of a vertex item the test knows exists.
+    fn label<'a>(items: &'a BTreeMap<Key, Item>, key: &Key) -> &'a str {
+        match items.get(key) {
+            Some(Item::Vertex(record)) => &record.label,
             other => panic!("not a vertex item: {other:?}"),
         }
     }
@@ -2552,6 +2568,60 @@ mod tests {
         assert_eq!(
             store.attach("acme", "has_site", "north").await,
             Err(GraphError::TreeParentExists(org(), v("north")))
+        );
+    }
+
+    /// Given north (a site) read for acme has_site north with org declared, when north is
+    /// deleted and added again as a building before the write, then the write is refused as a
+    /// conflict and writes nothing: no closure item keeps the old label.
+    #[tokio::test]
+    async fn an_attach_whose_child_was_added_again_with_another_label_conflicts() {
+        let store = plant();
+        let before = RefCell::new(BTreeMap::new());
+        let read = |keys| store.get_vertices(keys);
+        let write = |w| async {
+            store.delete("north", &Indexes::new()).await.unwrap();
+            store
+                .add_vertex(&vertex("north", "building", &[]))
+                .await
+                .unwrap();
+            *before.borrow_mut() = store.0.borrow().clone();
+            store.put_edge(w).await
+        };
+        let e = edge("acme", "has_site", "north");
+        let found = add_edge(&e, &Properties::new(), &trees(), read, write).await;
+
+        assert_eq!(found, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.into_inner());
+        assert_eq!(store.closure(), Vec::<String>::new());
+    }
+
+    /// Given hall has_sensor m1 in org, read for its removal, when m1 is detached, deleted,
+    /// added again as a meter and attached under hall again before the write (same ancestors),
+    /// then the write is refused as a conflict and writes nothing: m1's closure items under
+    /// its new label stay.
+    #[tokio::test]
+    async fn a_detach_whose_child_was_added_again_with_another_label_conflicts() {
+        let store = planted().await;
+        let before = RefCell::new(BTreeMap::new());
+        let read = |keys| store.get_vertices(keys);
+        let write = |w| async {
+            store.detach("hall", "has_sensor", "m1").await.unwrap();
+            store.delete("m1", &Indexes::new()).await.unwrap();
+            store.add_vertex(&vertex("m1", "meter", &[])).await.unwrap();
+            store.attach("hall", "has_sensor", "m1").await.unwrap();
+            *before.borrow_mut() = store.0.borrow().clone();
+            store.delete_edge(w).await
+        };
+        let e = edge("hall", "has_sensor", "m1");
+        let found = remove_edge(&e, &trees(), read, write).await;
+
+        assert_eq!(found, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.into_inner());
+        assert!(
+            store
+                .closure()
+                .contains(&"org#hall: meter#001#m1".to_owned())
         );
     }
 
