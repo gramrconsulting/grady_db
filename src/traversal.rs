@@ -91,6 +91,9 @@ enum Step {
     Ancestors(TreeName),
     /// From each vertex to each of its descendants in the tree, of one vertex label or all.
     Descendants(TreeName, Option<Label>),
+    /// From each vertex to the nearest of itself and its ancestors in the tree from which the
+    /// sub-traversal yields something.
+    Nearest(TreeName, Vec<Step>),
 }
 
 /// Whether an edge step adds the edge to the path: `out_e` does, `out` adds only the vertex
@@ -366,6 +369,12 @@ impl Body {
     pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
         self.then(Step::Descendants(tree, label))
     }
+
+    /// Moves to the nearest vertex in `tree` from which `sub` yields something (see
+    /// [`Traversal::nearest`]).
+    pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
+        self.then(Step::Nearest(tree, sub(Body(Vec::new(), PhantomData)).0))
+    }
 }
 
 impl Body<OnEdge> {
@@ -634,6 +643,16 @@ impl Traversal {
     /// descendant reached.
     pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
         self.then(Step::Descendants(tree, label))
+    }
+
+    /// Moves each traverser to the nearest vertex from which `sub` yields something, as
+    /// [`where_`](Self::where_) decides: its own vertex first, then its ancestors in the
+    /// declared tree `tree`, nearest first (Gremlin's `until(sub).repeat(<to the parent>)`).
+    /// A traverser with no such vertex is dropped. Costs the start vertices' read (through the
+    /// per-run cache) and `sub` once per distinct candidate, all together; no walk up. The
+    /// path records the vertex reached, unless it is the traverser's own.
+    pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
+        self.then(Step::Nearest(tree, sub(Body(Vec::new(), PhantomData)).0))
     }
 }
 
@@ -1141,6 +1160,39 @@ where
                 above.extend((ancestors.into_iter().flatten()).map(|a| reach(a.clone(), path)));
             }
             Vertices(above)
+        }
+        (Step::Nearest(tree, sub), Vertices(ids)) => {
+            load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+            // Each traverser's candidates: its vertex, then its ancestors nearest first.
+            let chains: Vec<Vec<VertexId>> = (ids.iter())
+                .map(|(id, _)| {
+                    let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
+                    let above = above.into_iter().flatten().rev();
+                    std::iter::once(id).chain(above).cloned().collect()
+                })
+                .collect();
+            let candidates = distinct(chains.iter().flatten()).into_iter();
+            let candidates = Vertices(candidates.map(|id| (id.clone(), None)).collect());
+            let passed = sifted(
+                sub,
+                true,
+                candidates,
+                query_edges_fn,
+                get_vertices_fn,
+                query_prefix_fn,
+                cache,
+            );
+            let passed: HashSet<VertexId> = (Box::pin(passed).await?.vertices().into_iter())
+                .map(|(id, _)| id)
+                .collect();
+            let nearest = |((id, path), chain): ((VertexId, Path), Vec<VertexId>)| {
+                let found = chain.into_iter().find(|c| passed.contains(c))?;
+                Some(match found == id {
+                    true => (id, path),
+                    false => reach(found, &path),
+                })
+            };
+            Vertices(ids.into_iter().zip(chains).filter_map(nearest).collect())
         }
         (Step::Descendants(tree, label), Vertices(ids)) => {
             Vertices(descend(&ids, tree, label.as_ref(), query_prefix_fn).await?)
@@ -4735,7 +4787,7 @@ mod tests {
 
     impl Store {
         /// The fixture plus a made-up hierarchy for effective permissions: root contains a,
-        /// a contains b, b contains c (label node); users ann, ben, cat and dan, each with
+        /// a contains b, b contains c (label node), also as the tree nodes; users ann, ben, cat and dan, each with
         /// their id as name. ann administrates root and reads b; ben writes a and is blocked
         /// on root; cat administrates root and is blocked on b; dan has no access edge.
         fn with_grants() -> Self {
@@ -4750,10 +4802,18 @@ mod tests {
                     trees: BTreeMap::new(),
                 })
             };
-            for node in ["root", "a", "b", "c"] {
-                store
-                    .items
-                    .insert(vertex_key(&v(node)), vertex("node", None));
+            // The nodes tree holds what attaching the contains edges writes on the vertices.
+            let chain = ["root", "a", "b", "c"];
+            for (depth, node) in chain.into_iter().enumerate() {
+                let mut item = vertex("node", None);
+                if let Item::Vertex(record) = &mut item {
+                    let place = Place {
+                        ancestors: chain[..depth].iter().map(|a| a.to_string()).collect(),
+                        children: u64::from(depth < 3),
+                    };
+                    record.trees.insert("nodes".into(), place);
+                }
+                store.items.insert(vertex_key(&v(node)), item);
             }
             for user in ["ann", "ben", "cat", "dan"] {
                 store
@@ -5068,5 +5128,97 @@ mod tests {
             .descendants(org(), sensor())
             .has(active(), Value::Bool(true));
         assert_eq!(store.ids(on).await, vec!["m1", "m3"]);
+    }
+
+    /// Given the plant, when m1, m2, m3 and ghost move to the nearest vertex that is a site, a
+    /// sensor or a robot, then the sensors reach their own site, stay on themselves (their path
+    /// unchanged), or are dropped; ghost has no vertex and is dropped. One batch reads the starts
+    /// and one the ancestors the filter looks at; no query.
+    #[tokio::test]
+    async fn nearest_moves_to_itself_or_its_nearest_ancestor_that_passes() {
+        let sensors = || unchecked(&["m1", "m2", "m3", "ghost"]);
+        let store = Store::with_tree();
+        let site = sensors().nearest(org(), |b| b.has_label(label("site")));
+        assert_eq!(store.ids(site).await, vec!["north", "north", "south"]);
+        assert_eq!(store.queries.get(), 0);
+        assert_eq!(*store.batches.borrow(), vec![4, 4]);
+
+        let store = Store::with_tree();
+        let own = sensors().nearest(org(), |b| b.has_label(label("sensor")));
+        assert_eq!(store.ids(own).await, vec!["m1", "m2", "m3"]);
+        let robot = sensors().nearest(org(), |b| b.has_label(label("robot")));
+        assert_eq!(store.ids(robot).await, Vec::<String>::new());
+        let paths = unchecked(&["m1", "m3"]).nearest(org(), |b| b.has_label(label("site")));
+        assert_eq!(store.paths(paths).await, vec!["m1 > north", "m3 > south"]);
+        let own = unchecked(&["m1"]).nearest(org(), |b| b.has_label(label("sensor")));
+        assert_eq!(store.paths(own).await, vec!["m1"]);
+    }
+
+    /// Given the plant, when nearest runs in a repeat body, a where_ and a union branch, then:
+    /// one round from m2 to its nearest building gives hall; of hall, m1 and m3, those whose
+    /// nearest site has a building are hall and m1; m3 with its nearest site is m3 and south.
+    #[tokio::test]
+    async fn nearest_works_in_sub_traversals_unions_and_repeats() {
+        let store = Store::with_tree();
+        let site = |b: Body| b.nearest(org(), |b| b.has_label(label("site")));
+        let building = |b: Body| b.nearest(org(), |b| b.has_label(label("building")));
+        assert_eq!(
+            store.ids(unchecked(&["m2"]).repeat(building, 1)).await,
+            vec!["hall"]
+        );
+        let with_building = |b: Body| site(b).where_(|b| b.out(label("has_building")));
+        assert_eq!(
+            store
+                .ids(unchecked(&["hall", "m1", "m3"]).where_(with_building))
+                .await,
+            vec!["hall", "m1"]
+        );
+        let with_site = unchecked(&["m3"]).union(|u| u.branch(|b| b).branch(site));
+        assert_eq!(store.ids(with_site).await, vec!["m3", "south"]);
+    }
+
+    /// The effective access of `user` on `node` in one traversal, no client-side choice: no
+    /// block from the user on the node or an ancestor (the node and its ancestors, one union),
+    /// then the user's grants on the nearest of the node and its ancestors holding any.
+    async fn effective_nearest(store: &Store, user: &str, node: &str) -> Vec<String> {
+        let nodes = || TreeName::parse("nodes").unwrap();
+        let theirs = |e: Body<OnEdge>| e.out_v().has(name_key(), Value::Str(user.into()));
+        let grants = || Labels::any_of(["administrates", "writes", "reads"].map(label));
+        let chain = |u: Union<OnVertex, OnVertex>| u.branch(|b| b).branch(|b| b.ancestors(nodes()));
+        let access = start(&[node])
+            .not(|b| b.union(chain).in_e(label("blocked")).where_(theirs))
+            .nearest(nodes(), |b| b.in_e(grants()).where_(theirs))
+            .in_e(grants())
+            .where_(theirs);
+        let found = store.edges(access).await;
+        found
+            .iter()
+            .map(|e| e.edge.label.as_str().to_owned())
+            .collect()
+    }
+
+    /// Given the grants of [`Store::with_grants`], when the effective access is asked with the
+    /// tree steps, then it is what the nearest-grant rule gives (the cases of
+    /// `the_nearest_grant_applies_unless_a_block_lies_on_the_path`).
+    #[tokio::test]
+    async fn the_nearest_grant_is_one_traversal_with_the_tree_steps() {
+        let cases = [
+            ("ann", "c", Some("reads")),
+            ("ann", "b", Some("reads")),
+            ("ann", "a", Some("administrates")),
+            ("ann", "root", Some("administrates")),
+            ("ben", "c", None),
+            ("ben", "a", None),
+            ("cat", "c", None),
+            ("cat", "b", None),
+            ("cat", "a", Some("administrates")),
+            ("dan", "c", None),
+        ];
+        for (user, node, expected) in cases {
+            let store = Store::with_grants();
+            let found = effective_nearest(&store, user, node).await;
+            let expected: Vec<String> = expected.map(str::to_owned).into_iter().collect();
+            assert_eq!(found, expected, "{user} on {node}");
+        }
     }
 }

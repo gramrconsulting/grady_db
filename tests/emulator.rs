@@ -1655,7 +1655,8 @@ async fn detaching_a_leaf_removes_its_tree_state() {
 
 /// Given acme has_site north, north has_building hall and hall has_sensor m1 in DynamoDB, when
 /// ancestors and descendants are taken, then m1's ancestors are hall, north and acme, acme's
-/// descendants hall, m1 and north (m1 alone among sensors); with m1 detached, neither has m1.
+/// descendants hall, m1 and north (m1 alone among sensors), and m1's nearest site is north;
+/// with m1 detached, neither has m1.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn tree_steps_read_the_tree_state() {
@@ -1678,6 +1679,8 @@ async fn tree_steps_read_the_tree_state() {
     assert_eq!(run(down.clone()).await, ["hall", "m1", "north"].map(v));
     let below = from("acme").descendants(org(), sensors());
     assert_eq!(run(below.clone()).await, [v("m1")]);
+    let site = |b: traversal::Body| b.has_label(Label::parse("site").unwrap());
+    assert_eq!(run(from("m1").nearest(org(), site)).await, [v("north")]);
 
     detach(&client, &table, &sensor).await.unwrap();
     assert_eq!(run(up).await, []);
