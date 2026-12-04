@@ -504,7 +504,7 @@ impl Traversal {
         self.repeat_with(body, Repeat::emit(times))
     }
 
-    /// Applies the body round after round, as `repeat` describes; stops early once no
+    /// Applies the body round after round, as [`Repeat`] describes; stops early once no
     /// traverser is left. Condition reads go through the per-run cache, as filters do.
     pub fn repeat_with(mut self, body: impl FnOnce(Body) -> Body, repeat: Repeat) -> Self {
         let body = body(Body(Vec::new(), PhantomData)).0;
