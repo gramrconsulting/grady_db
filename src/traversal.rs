@@ -1,13 +1,18 @@
 //! Gremlin-like traversals: a start set and a list of steps, run one frontier at a time.
 //! Pure, like `logic`: storage comes in as closures.
 //!
-//! Results are a bag: a vertex reached twice comes back twice. Their order is unspecified.
+//! Traversers sit on vertices or on edges; the type says which ([`OnVertex`], [`OnEdge`]), so a
+//! step that makes no sense there does not compile. Results are a bag: a vertex reached twice
+//! comes back twice. Their order is unspecified.
 
 use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 
-use crate::domain::{Direction, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId};
+use crate::domain::{
+    Direction, EdgeWithProperties, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId,
+};
 use crate::keys::{
     EdgeItem, Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key,
     vertex_from_range_key,
@@ -17,11 +22,26 @@ use crate::logic::{self, GraphError, StoreError, get_vertex, storage};
 /// Storage calls in flight at once while a frontier is expanded or loaded.
 const CONCURRENCY: usize = 16;
 
+const OUT: &[Direction] = &[Direction::Out];
+const IN: &[Direction] = &[Direction::In];
+const BOTH: &[Direction] = &[Direction::Out, Direction::In];
+
+/// The traversers of a [`Traversal`] or [`Body`] sit on vertices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnVertex;
+
+/// The traversers of a [`Traversal`] or [`Body`] sit on edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnEdge;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
-    Out(Option<Label>),
-    In(Option<Label>),
-    Both(Option<Label>),
+    /// From each vertex to its edges in these directions, of one label or all.
+    Edges(&'static [Direction], Option<Label>),
+    InV,
+    OutV,
+    OtherV,
+    BothV,
     Dedup,
     Limit(usize),
     HasLabel(Label),
@@ -48,11 +68,13 @@ enum Stage {
     },
 }
 
-/// A traversal, built step by step and run with [`ids`] or [`vertices`].
+/// A traversal, built step by step and run with [`ids`] or [`vertices`] while its traversers
+/// are on vertices, and with [`edges`] while they are on edges.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Traversal {
+pub struct Traversal<At = OnVertex> {
     start: Start,
     stages: Vec<Stage>,
+    at: PhantomData<At>,
 }
 
 /// The steps a [`Traversal::repeat`] applies each round. It has no `repeat` of its own,
@@ -63,17 +85,18 @@ pub struct Body(Vec<Step>);
 impl Body {
     /// Moves along outgoing edges of `label`, or of every label for `None`.
     pub fn out(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::Out(label.into()))
+        self.then(Step::Edges(OUT, label.into())).then(Step::OtherV)
     }
 
     /// Moves along incoming edges of `label`, or of every label for `None`.
     pub fn in_(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::In(label.into()))
+        self.then(Step::Edges(IN, label.into())).then(Step::OtherV)
     }
 
     /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
     pub fn both(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::Both(label.into()))
+        self.then(Step::Edges(BOTH, label.into()))
+            .then(Step::OtherV)
     }
 
     /// Keeps one traverser at each vertex.
@@ -107,13 +130,36 @@ impl Body {
     }
 }
 
+impl<At> Traversal<At> {
+    fn then(mut self, step: Step) -> Self {
+        self.stages.push(Stage::Step(step));
+        self
+    }
+
+    /// Adds a step that moves the traversers to the other kind of element.
+    fn to<Next>(self, step: Step) -> Traversal<Next> {
+        let mut stages = self.stages;
+        stages.push(Stage::Step(step));
+        Traversal {
+            start: self.start,
+            stages,
+            at: PhantomData,
+        }
+    }
+}
+
 impl Traversal {
+    fn starting(start: Start) -> Self {
+        Self {
+            start,
+            stages: Vec::new(),
+            at: PhantomData,
+        }
+    }
+
     /// Starts at the vertices with these ids; ids of vertices that do not exist are dropped.
     pub fn v(ids: impl IntoIterator<Item = VertexId>) -> Self {
-        Self {
-            start: Start::Ids(ids.into_iter().collect()),
-            stages: Vec::new(),
-        }
+        Self::starting(Start::Ids(ids.into_iter().collect()))
     }
 
     /// Starts at every vertex whose property `key` equals `value`, read from the value index.
@@ -124,10 +170,7 @@ impl Traversal {
         if !indexes.get(&key).is_some_and(|k| k.equality()) {
             return Err(GraphError::NotIndexed(key));
         }
-        Ok(Self {
-            start: Start::Has(key, value),
-            stages: Vec::new(),
-        })
+        Ok(Self::starting(Start::Has(key, value)))
     }
 
     /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
@@ -145,15 +188,7 @@ impl Traversal {
             return Err(GraphError::NotIndexed(key));
         }
         let range = range_of(&key, &predicate).ok_or(GraphError::NotRangeIndexable(predicate))?;
-        Ok(Self {
-            start: Start::Range(range),
-            stages: Vec::new(),
-        })
-    }
-
-    fn then(mut self, step: Step) -> Self {
-        self.stages.push(Stage::Step(step));
-        self
+        Ok(Self::starting(Start::Range(range)))
     }
 
     /// Applies the body `times` times, each to the traversers the last round left; the result
@@ -175,19 +210,37 @@ impl Traversal {
         self
     }
 
-    /// Moves along outgoing edges of `label`, or of every label for `None`.
+    /// Moves along outgoing edges of `label`, or of every label for `None`:
+    /// `out_e(label).in_v()`.
     pub fn out(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::Out(label.into()))
+        self.out_e(label).other_v()
     }
 
-    /// Moves along incoming edges of `label`, or of every label for `None`.
+    /// Moves along incoming edges of `label`, or of every label for `None`:
+    /// `in_e(label).out_v()`.
     pub fn in_(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::In(label.into()))
+        self.in_e(label).other_v()
     }
 
-    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
+    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice:
+    /// `both_e(label).other_v()`.
     pub fn both(self, label: impl Into<Option<Label>>) -> Self {
-        self.then(Step::Both(label.into()))
+        self.both_e(label).other_v()
+    }
+
+    /// Moves onto the outgoing edges of `label`, or of every label for `None`.
+    pub fn out_e(self, label: impl Into<Option<Label>>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(OUT, label.into()))
+    }
+
+    /// Moves onto the incoming edges of `label`, or of every label for `None`.
+    pub fn in_e(self, label: impl Into<Option<Label>>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(IN, label.into()))
+    }
+
+    /// Moves onto the outgoing and incoming edges; a self-loop is reached twice, once per direction.
+    pub fn both_e(self, label: impl Into<Option<Label>>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(BOTH, label.into()))
     }
 
     /// Keeps one traverser at each vertex.
@@ -214,6 +267,61 @@ impl Traversal {
     /// dropped, also for `Neq`.
     pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
         self.then(Step::HasWhere(key, predicate))
+    }
+}
+
+impl Traversal<OnEdge> {
+    /// Moves to each edge's target.
+    pub fn in_v(self) -> Traversal {
+        self.to(Step::InV)
+    }
+
+    /// Moves to each edge's source.
+    pub fn out_v(self) -> Traversal {
+        self.to(Step::OutV)
+    }
+
+    /// Moves to the end the traverser did not come from; for a self-loop, the same vertex.
+    pub fn other_v(self) -> Traversal {
+        self.to(Step::OtherV)
+    }
+
+    /// Moves to both ends, source then target: two traversers per edge.
+    pub fn both_v(self) -> Traversal {
+        self.to(Step::BothV)
+    }
+}
+
+/// An edge traverser: the edge, and the direction it was reached in (`Out`: from its source).
+type EdgeAt = (EdgeWithProperties, Direction);
+
+/// The traversers between two steps: all on vertices or all on edges, as the types ensure.
+#[derive(Debug)]
+enum Frontier {
+    Vertices(Vec<VertexId>),
+    Edges(Vec<EdgeAt>),
+}
+
+impl Frontier {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Vertices(ids) => ids.is_empty(),
+            Self::Edges(edges) => edges.is_empty(),
+        }
+    }
+
+    fn vertices(self) -> Vec<VertexId> {
+        match self {
+            Self::Vertices(ids) => ids,
+            Self::Edges(_) => unreachable!("a Traversal<OnVertex> ends on vertices"),
+        }
+    }
+
+    fn edges(self) -> Vec<EdgeAt> {
+        match self {
+            Self::Edges(edges) => edges,
+            Self::Vertices(_) => unreachable!("a Traversal<OnEdge> ends on edges"),
+        }
     }
 }
 
@@ -253,41 +361,36 @@ where
     Ok(())
 }
 
-/// One hop: every traverser is replaced by its neighbours. Each distinct vertex is queried
-/// once per direction, however many traversers sit on it.
+/// One hop onto edges: every traverser is replaced by its vertex's edges. Each distinct vertex
+/// is queried once per direction, however many traversers sit on it.
 async fn expand<E, EF>(
-    frontier: Vec<VertexId>,
+    frontier: &[VertexId],
     directions: &[Direction],
     label: Option<&Label>,
     query_edges_fn: &E,
-) -> Result<Vec<VertexId>, GraphError>
+) -> Result<Vec<EdgeAt>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
-    let lookups = distinct(&frontier)
+    let lookups = distinct(frontier)
         .into_iter()
         .flat_map(|vertex| directions.iter().map(move |direction| (vertex, *direction)));
-    let neighbours: HashMap<(&VertexId, usize), Vec<VertexId>> = stream::iter(lookups)
+    let found: HashMap<(&VertexId, usize), Vec<EdgeWithProperties>> = stream::iter(lookups)
         .map(|(vertex, direction)| async move {
-            let found = logic::edges(direction, vertex, label, query_edges_fn).await?;
-            let ids = found.into_iter().map(|found| match direction {
-                Direction::Out => found.edge.target,
-                Direction::In => found.edge.source,
-            });
-            Ok::<_, GraphError>(((vertex, direction as usize), ids.collect()))
+            let edges = logic::edges(direction, vertex, label, query_edges_fn).await?;
+            Ok::<_, GraphError>(((vertex, direction as usize), edges))
         })
         .buffer_unordered(CONCURRENCY)
         .try_collect()
         .await?;
     Ok(frontier
         .iter()
-        .flat_map(|vertex| {
-            directions
-                .iter()
-                .map(move |direction| (vertex, *direction as usize))
+        .flat_map(|vertex| directions.iter().map(move |direction| (vertex, *direction)))
+        .flat_map(|(vertex, direction)| {
+            let edges = found[&(vertex, direction as usize)].iter();
+            edges.map(move |edge| (edge.clone(), direction))
         })
-        .flat_map(|at| neighbours[&at].iter().cloned())
         .collect())
 }
 
@@ -312,61 +415,72 @@ where
 /// One step applied to a frontier.
 async fn apply<E, EF, G, GF>(
     step: &Step,
-    mut frontier: Vec<VertexId>,
+    frontier: Frontier,
     query_edges_fn: &E,
     get_vertex_fn: &G,
     cache: &mut Cache,
-) -> Result<Vec<VertexId>, GraphError>
+) -> Result<Frontier, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
 {
-    Ok(match step {
-        Step::Out(label) => {
-            expand(frontier, &[Direction::Out], label.as_ref(), query_edges_fn).await?
+    use Frontier::{Edges, Vertices};
+    let ends = |edges: Vec<EdgeAt>, end: fn(EdgeAt) -> VertexId| {
+        Vertices(edges.into_iter().map(end).collect())
+    };
+    Ok(match (step, frontier) {
+        (Step::Edges(directions, label), Vertices(ids)) => {
+            Edges(expand(&ids, directions, label.as_ref(), query_edges_fn).await?)
         }
-        Step::In(label) => {
-            expand(frontier, &[Direction::In], label.as_ref(), query_edges_fn).await?
-        }
-        Step::Both(label) => {
-            let directions = [Direction::Out, Direction::In];
-            expand(frontier, &directions, label.as_ref(), query_edges_fn).await?
-        }
-        Step::Dedup => {
-            let mut seen = HashSet::new();
-            frontier
+        (Step::InV, Edges(edges)) => ends(edges, |(e, _)| e.edge.target),
+        (Step::OutV, Edges(edges)) => ends(edges, |(e, _)| e.edge.source),
+        (Step::OtherV, Edges(edges)) => ends(edges, |(e, from)| match from {
+            Direction::Out => e.edge.target,
+            Direction::In => e.edge.source,
+        }),
+        (Step::BothV, Edges(edges)) => Vertices(
+            edges
                 .into_iter()
-                .filter(|id| seen.insert(id.clone()))
-                .collect()
+                .flat_map(|(e, _)| [e.edge.source, e.edge.target])
+                .collect(),
+        ),
+        (Step::Dedup, Vertices(ids)) => {
+            let mut seen = HashSet::new();
+            Vertices(
+                ids.into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .collect(),
+            )
         }
-        Step::Limit(n) => {
-            frontier.truncate(*n);
-            frontier
+        (Step::Limit(n), Vertices(mut ids)) => {
+            ids.truncate(*n);
+            Vertices(ids)
         }
-        Step::HasLabel(label) => {
-            filter(frontier, cache, get_vertex_fn, |v| v.label == *label).await?
+        (Step::HasLabel(label), Vertices(ids)) => {
+            Vertices(filter(ids, cache, get_vertex_fn, |v| v.label == *label).await?)
         }
-        Step::Has(key, value) => {
+        (Step::Has(key, value), Vertices(ids)) => {
             let keep = |v: &Vertex| v.properties.get(key) == Some(value);
-            filter(frontier, cache, get_vertex_fn, keep).await?
+            Vertices(filter(ids, cache, get_vertex_fn, keep).await?)
         }
-        Step::HasWhere(key, predicate) => {
+        (Step::HasWhere(key, predicate), Vertices(ids)) => {
             let keep = |v: &Vertex| v.properties.get(key).is_some_and(|x| predicate.test(x));
-            filter(frontier, cache, get_vertex_fn, keep).await?
+            Vertices(filter(ids, cache, get_vertex_fn, keep).await?)
         }
+        (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
     })
 }
 
-async fn run<E, EF, G, GF, Q, QF, R, RF>(
-    traversal: &Traversal,
+async fn run<At, E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<At>,
     query_edges_fn: &E,
     get_vertex_fn: &G,
     query_prefix_fn: Q,
     query_range_fn: R,
     cache: &mut Cache,
-) -> Result<Vec<VertexId>, GraphError>
+) -> Result<Frontier, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
@@ -377,7 +491,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut frontier: Vec<VertexId> = match &traversal.start {
+    let start: Vec<VertexId> = match &traversal.start {
         Start::Ids(ids) => {
             load(cache, ids, get_vertex_fn).await?;
             ids.iter()
@@ -400,6 +514,7 @@ where
             .map(|k| vertex_from_range_key(&k).ok_or(GraphError::CorruptKey(k)))
             .collect::<Result<_, _>>()?,
     };
+    let mut frontier = Frontier::Vertices(start);
     for stage in &traversal.stages {
         match stage {
             Stage::Step(step) => {
@@ -416,11 +531,14 @@ where
                             apply(step, frontier, query_edges_fn, get_vertex_fn, cache).await?;
                     }
                     if *emit {
-                        emitted.extend(frontier.iter().cloned());
+                        let Frontier::Vertices(ids) = &frontier else {
+                            unreachable!("a Body ends on vertices");
+                        };
+                        emitted.extend(ids.iter().cloned());
                     }
                 }
                 if *emit {
-                    frontier = emitted;
+                    frontier = Frontier::Vertices(emitted);
                 }
             }
         }
@@ -451,7 +569,7 @@ where
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let mut cache = Cache::new();
-    run(
+    let found = run(
         traversal,
         &query_edges_fn,
         &get_vertex_fn,
@@ -459,7 +577,8 @@ where
         query_range_fn,
         &mut cache,
     )
-    .await
+    .await?;
+    Ok(found.vertices())
 }
 
 /// Like [`ids`], but returns the vertices with their labels and properties.
@@ -489,9 +608,42 @@ where
         query_range_fn,
         &mut cache,
     )
-    .await?;
+    .await?
+    .vertices();
     load(&mut cache, &found, &get_vertex_fn).await?;
     Ok(found.iter().filter_map(|id| cache[id].clone()).collect())
+}
+
+/// Like [`ids`], for a traversal ending on edges: returns the edges with their properties,
+/// which arrived with them, so no storage call is added.
+pub async fn edges<E, EF, G, GF, Q, QF, R, RF>(
+    traversal: &Traversal<OnEdge>,
+    query_edges_fn: E,
+    get_vertex_fn: G,
+    query_prefix_fn: Q,
+    query_range_fn: R,
+) -> Result<Vec<EdgeWithProperties>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    Q: FnOnce(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
+    let mut cache = Cache::new();
+    let found = run(
+        traversal,
+        &query_edges_fn,
+        &get_vertex_fn,
+        query_prefix_fn,
+        query_range_fn,
+        &mut cache,
+    )
+    .await?;
+    Ok(found.edges().into_iter().map(|(edge, _)| edge).collect())
 }
 
 #[cfg(test)]
@@ -506,7 +658,9 @@ mod tests {
     /// The fixture graph, counting storage calls.
     ///
     /// People alice (age 42), bob (age 30), carol (age 42) and eve; robot dave (no properties).
-    /// alice knows bob and carol; bob and carol know dave; alice likes dave; eve knows eve.
+    /// alice knows bob (since 2019) and carol (since 2021, close); bob knows dave (since 2022);
+    /// carol knows dave (since the text "2020"); alice likes dave (no properties);
+    /// eve knows eve (since 2020).
     struct Store {
         items: BTreeMap<Key, Item>,
         /// Prefix queries, for edges and for the value index alike.
@@ -551,22 +705,37 @@ mod tests {
                 };
                 items.insert(vertex_key(&v(id)), Item::Vertex(record));
             }
+            let since = |year| ("since".to_owned(), Value::Int(year));
             let edges = [
-                ("alice", "knows", "bob"),
-                ("alice", "knows", "carol"),
-                ("bob", "knows", "dave"),
-                ("carol", "knows", "dave"),
-                ("alice", "likes", "dave"),
-                ("eve", "knows", "eve"),
+                ("alice", "knows", "bob", vec![since(2019)]),
+                (
+                    "alice",
+                    "knows",
+                    "carol",
+                    vec![since(2021), ("close".to_owned(), Value::Bool(true))],
+                ),
+                ("bob", "knows", "dave", vec![since(2022)]),
+                (
+                    "carol",
+                    "knows",
+                    "dave",
+                    vec![("since".to_owned(), Value::Str("2020".into()))],
+                ),
+                ("alice", "likes", "dave", vec![]),
+                ("eve", "knows", "eve", vec![since(2020)]),
             ];
-            for (source, name, target) in edges {
+            for (source, name, target, properties) in edges {
                 let edge = Edge {
                     source: v(source),
                     label: label(name),
                     target: v(target),
                 };
-                items.insert(edge_key(Direction::Out, &edge), Item::Edge(BTreeMap::new()));
-                items.insert(edge_key(Direction::In, &edge), Item::Edge(BTreeMap::new()));
+                let properties: BTreeMap<String, Value> = properties.into_iter().collect();
+                items.insert(
+                    edge_key(Direction::Out, &edge),
+                    Item::Edge(properties.clone()),
+                );
+                items.insert(edge_key(Direction::In, &edge), Item::Edge(properties));
             }
             Self {
                 items,
@@ -629,6 +798,37 @@ mod tests {
             .await
             .unwrap();
             let mut found: Vec<String> = found.iter().map(|id| id.as_str().to_owned()).collect();
+            found.sort();
+            found
+        }
+
+        /// The edges the traversal ends on, with their properties, sorted by edge.
+        async fn edges(&self, traversal: Traversal<OnEdge>) -> Vec<EdgeWithProperties> {
+            let found = edges(
+                &traversal,
+                |k| self.query_edges(k),
+                |k| self.get(k),
+                |k| self.query(k),
+                |r| self.range(r),
+            )
+            .await;
+            let mut found = found.unwrap();
+            found.sort_by(|a, b| a.edge.cmp(&b.edge));
+            found
+        }
+
+        /// The edges the traversal ends on, as "source label target", sorted.
+        async fn edge_names(&self, traversal: Traversal<OnEdge>) -> Vec<String> {
+            let found = self.edges(traversal).await;
+            let name = |e: &EdgeWithProperties| {
+                let Edge {
+                    source,
+                    label,
+                    target,
+                } = &e.edge;
+                format!("{} {} {}", source.as_str(), label.as_str(), target.as_str())
+            };
+            let mut found: Vec<String> = found.iter().map(name).collect();
             found.sort();
             found
         }
@@ -1337,5 +1537,274 @@ mod tests {
                 .out(knows())
                 .has_where(age(), Predicate::Lt(Value::Int(35)));
         assert_eq!(store.ids(traversal).await, vec!["bob"]);
+    }
+
+    /// Given alice knows bob and carol and likes dave, when out_e is taken with and without
+    /// a label, then her outgoing edges come back; dave has none.
+    #[tokio::test]
+    async fn out_e_moves_onto_outgoing_edges() {
+        let store = Store::new();
+        assert_eq!(
+            store.edge_names(start(&["alice"]).out_e(knows())).await,
+            vec!["alice knows bob", "alice knows carol"]
+        );
+        assert_eq!(
+            store.edge_names(start(&["alice"]).out_e(None)).await,
+            vec!["alice knows bob", "alice knows carol", "alice likes dave"]
+        );
+        assert_eq!(
+            store.edge_names(start(&["dave"]).out_e(None)).await,
+            Vec::<String>::new()
+        );
+    }
+
+    /// Given bob and carol know dave and alice likes him, when in_e is taken from dave,
+    /// then those three edges come back, or only the likes edge for likes.
+    #[tokio::test]
+    async fn in_e_moves_onto_incoming_edges() {
+        let store = Store::new();
+        assert_eq!(
+            store.edge_names(start(&["dave"]).in_e(None)).await,
+            vec!["alice likes dave", "bob knows dave", "carol knows dave"]
+        );
+        assert_eq!(
+            store
+                .edge_names(start(&["dave"]).in_e(label("likes")))
+                .await,
+            vec!["alice likes dave"]
+        );
+    }
+
+    /// Given alice knows bob and bob knows dave, when both_e(knows) is taken from bob,
+    /// then both edges come back.
+    #[tokio::test]
+    async fn both_e_moves_onto_outgoing_and_incoming_edges() {
+        let store = Store::new();
+        assert_eq!(
+            store.edge_names(start(&["bob"]).both_e(knows())).await,
+            vec!["alice knows bob", "bob knows dave"]
+        );
+    }
+
+    /// Given alice knows bob and carol, and bob and carol know dave, when in_v, out_v and
+    /// both_v follow, then they reach each edge's target, its source, or both ends.
+    #[tokio::test]
+    async fn in_v_out_v_and_both_v_move_to_the_ends_of_each_edge() {
+        let store = Store::new();
+        let from_alice = || start(&["alice"]).out_e(knows());
+        assert_eq!(store.ids(from_alice().in_v()).await, vec!["bob", "carol"]);
+        assert_eq!(
+            store.ids(from_alice().out_v()).await,
+            vec!["alice", "alice"]
+        );
+        assert_eq!(
+            store.ids(from_alice().both_v()).await,
+            vec!["alice", "alice", "bob", "carol"]
+        );
+        let into_dave = || start(&["dave"]).in_e(knows());
+        assert_eq!(store.ids(into_dave().out_v()).await, vec!["bob", "carol"]);
+        assert_eq!(store.ids(into_dave().in_v()).await, vec!["dave", "dave"]);
+    }
+
+    /// Given dave's incoming edges, alice's outgoing ones and bob's knows edges both ways,
+    /// when other_v follows, then it reaches the end the traverser did not come from.
+    #[tokio::test]
+    async fn other_v_moves_to_the_end_the_traverser_did_not_come_from() {
+        let store = Store::new();
+        assert_eq!(
+            store.ids(start(&["dave"]).in_e(None).other_v()).await,
+            vec!["alice", "bob", "carol"]
+        );
+        assert_eq!(
+            store.ids(start(&["alice"]).out_e(None).other_v()).await,
+            vec!["bob", "carol", "dave"]
+        );
+        assert_eq!(
+            store.ids(start(&["bob"]).both_e(knows()).other_v()).await,
+            vec!["alice", "dave"]
+        );
+    }
+
+    /// Given eve knows herself, when both_e is taken, then the self-loop comes back twice,
+    /// once per direction, and other_v leads back to eve from each; out_e and in_e reach it
+    /// once, and both_v yields eve once per end.
+    #[tokio::test]
+    async fn both_e_reaches_a_self_loop_once_per_direction() {
+        let store = Store::new();
+        let eve = || start(&["eve"]);
+        assert_eq!(
+            store.edge_names(eve().both_e(None)).await,
+            vec!["eve knows eve", "eve knows eve"]
+        );
+        assert_eq!(
+            store.ids(eve().both_e(None).other_v()).await,
+            vec!["eve", "eve"]
+        );
+        assert_eq!(store.ids(eve().out_e(None).other_v()).await, vec!["eve"]);
+        assert_eq!(store.ids(eve().in_e(None).other_v()).await, vec!["eve"]);
+        assert_eq!(
+            store.ids(eve().out_e(None).both_v()).await,
+            vec!["eve", "eve"]
+        );
+    }
+
+    /// Given every fixture vertex as a start, alone and all together, when out, in_ and both
+    /// are taken with each label and without, then they give the same bags as
+    /// out_e().in_v(), in_e().out_v() and both_e().other_v().
+    #[tokio::test]
+    async fn vertex_steps_equal_their_edge_step_forms() {
+        let store = Store::new();
+        let everyone = ["alice", "bob", "carol", "dave", "eve"];
+        let starts = everyone
+            .iter()
+            .map(|id| vec![*id])
+            .chain([everyone.to_vec()]);
+        for ids in starts {
+            for l in [Some(knows()), Some(label("likes")), None] {
+                let t = || start(&ids);
+                let case = format!("{ids:?} {l:?}");
+                assert_eq!(
+                    store.ids(t().out(l.clone())).await,
+                    store.ids(t().out_e(l.clone()).in_v()).await,
+                    "out {case}"
+                );
+                assert_eq!(
+                    store.ids(t().in_(l.clone())).await,
+                    store.ids(t().in_e(l.clone()).out_v()).await,
+                    "in {case}"
+                );
+                assert_eq!(
+                    store.ids(t().both(l.clone())).await,
+                    store.ids(t().both_e(l.clone()).other_v()).await,
+                    "both {case}"
+                );
+            }
+        }
+    }
+
+    fn since() -> PropertyKey {
+        PropertyKey::parse("since").unwrap()
+    }
+
+    /// Given alice knows bob since 2019, knows carol since 2021 and close, and likes dave,
+    /// when her outgoing edges are run for edges, then each comes with its properties,
+    /// from the one query for alice and no vertex read beyond her.
+    #[tokio::test]
+    async fn edges_returns_the_edges_with_their_properties() {
+        let store = Store::new();
+        let edge =
+            |target: &str, name: &str, properties: Vec<(PropertyKey, Value)>| EdgeWithProperties {
+                edge: Edge {
+                    source: v("alice"),
+                    label: label(name),
+                    target: v(target),
+                },
+                properties: properties.into_iter().collect(),
+            };
+        let close = PropertyKey::parse("close").unwrap();
+        assert_eq!(
+            store.edges(start(&["alice"]).out_e(None)).await,
+            vec![
+                edge("bob", "knows", vec![(since(), Value::Int(2019))]),
+                edge(
+                    "carol",
+                    "knows",
+                    vec![(since(), Value::Int(2021)), (close, Value::Bool(true))]
+                ),
+                edge("dave", "likes", vec![]),
+            ]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+    }
+
+    /// Given alice is started from twice, when out_e(knows) is taken, then each of her edges
+    /// comes back twice but she is queried once; both_e queries bob once per direction; a
+    /// second hop queries bob and carol once each.
+    #[tokio::test]
+    async fn an_edge_hop_costs_one_query_per_distinct_vertex_and_direction() {
+        let store = Store::new();
+        assert_eq!(
+            store
+                .edge_names(start(&["alice", "alice"]).out_e(knows()))
+                .await,
+            vec![
+                "alice knows bob",
+                "alice knows bob",
+                "alice knows carol",
+                "alice knows carol"
+            ]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+
+        let store = Store::new();
+        store.edge_names(start(&["bob"]).both_e(knows())).await;
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 2));
+
+        let store = Store::new();
+        let two_hops = start(&["alice"]).out_e(knows()).in_v().out_e(knows());
+        assert_eq!(
+            store.edge_names(two_hops).await,
+            vec!["bob knows dave", "carol knows dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+    }
+
+    /// Given alice's three outgoing edges, when in_v, out_v, other_v or both_v follow, then
+    /// nothing is read beyond the start and nothing queried beyond the hop.
+    #[tokio::test]
+    async fn moving_from_an_edge_to_its_vertices_makes_no_storage_call() {
+        let ends: [fn(Traversal<OnEdge>) -> Traversal; 4] = [
+            Traversal::in_v,
+            Traversal::out_v,
+            Traversal::other_v,
+            Traversal::both_v,
+        ];
+        for end in ends {
+            let store = Store::new();
+            store.ids(end(start(&["alice"]).out_e(None))).await;
+            assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+        }
+    }
+
+    /// Given alice, started from twice, knows bob and carol, when a filter or the vertices
+    /// terminal follows in_v, then bob and carol are each read once, however many traversers
+    /// and filters reach them.
+    #[tokio::test]
+    async fn a_vertex_reached_through_an_edge_is_read_once_when_needed() {
+        let store = Store::new();
+        let reached = || start(&["alice", "alice"]).out_e(knows()).in_v();
+        let filtered = reached()
+            .has_label(label("person"))
+            .has(age(), Value::Int(42));
+        assert_eq!(store.ids(filtered).await, vec!["carol", "carol"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (3, 1));
+
+        let store = Store::new();
+        let found = vertices(
+            &reached(),
+            |k| store.query_edges(k),
+            |k| store.get(k),
+            |k| store.query(k),
+            |r| store.range(r),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found.len(), 4);
+        assert_eq!((store.gets.get(), store.queries.get()), (3, 1));
+    }
+
+    /// Given ghost does not exist and dave has no outgoing edges, then no step after the empty
+    /// frontier makes a storage call.
+    #[tokio::test]
+    async fn an_empty_edge_frontier_makes_no_storage_calls() {
+        let store = Store::new();
+        let from_ghost = start(&["ghost"]).out_e(None).in_v().both_e(None);
+        assert_eq!(store.edge_names(from_ghost).await, Vec::<String>::new());
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 0));
+
+        let store = Store::new();
+        let past_dave = start(&["dave"]).out_e(None).other_v().in_e(None).out_v();
+        assert_eq!(store.ids(past_dave).await, Vec::<String>::new());
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
     }
 }
