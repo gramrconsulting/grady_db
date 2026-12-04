@@ -78,6 +78,12 @@ impl Labels {
         Self::selecting(Select::Prefix(prefix))
     }
 
+    /// These labels left out: the query is the same, the edges are dropped in memory.
+    pub fn except(mut self, labels: impl IntoIterator<Item = Label>) -> Self {
+        self.except.extend(labels);
+        self
+    }
+
     fn selecting(select: Select) -> Self {
         Self {
             select,
@@ -89,11 +95,15 @@ impl Labels {
     fn prefixes(&self, direction: Direction, vertex: &VertexId) -> Vec<Key> {
         match &self.select {
             Select::All => vec![edge_prefix(direction, vertex, None)],
-            Select::AnyOf(labels) => (labels.iter())
+            Select::AnyOf(labels) => (labels.difference(&self.except))
                 .map(|label| edge_prefix(direction, vertex, Some(label)))
                 .collect(),
             Select::Prefix(prefix) => vec![edge_label_prefix(direction, vertex, prefix)],
         }
+    }
+
+    fn admits(&self, label: &Label) -> bool {
+        !self.except.contains(label)
     }
 }
 
@@ -636,7 +646,8 @@ where
     // Distinct labels have disjoint prefixes, so no edge is found twice.
     let mut found: HashMap<(&VertexId, usize), Vec<EdgeWithProperties>> = HashMap::new();
     for (lookup, edges) in queried {
-        found.entry(lookup).or_default().extend(edges);
+        let admitted = edges.into_iter().filter(|e| labels.admits(&e.edge.label));
+        found.entry(lookup).or_default().extend(admitted);
     }
     let traversers = frontier.iter().flat_map(|(vertex, path)| {
         let found = &found;
@@ -1373,6 +1384,42 @@ mod tests {
         assert_eq!(
             store.paths(start(&["ivy"]).out(has())).await,
             vec!["ivy > jon", "ivy > kim"]
+        );
+    }
+
+    /// Given alice knows bob and carol and likes dave, and ivy has_site jon and has_ kim, when
+    /// likes or has_site is excepted from every label, a set or a prefix, then the rest come back
+    /// from the same one query per vertex, or one fewer for a set.
+    #[tokio::test]
+    async fn a_hop_leaves_out_the_excepted_labels() {
+        let likes = || [label("likes")];
+        let store = Store::new();
+        assert_eq!(
+            store
+                .ids(start(&["alice"]).out(Labels::all().except(likes())))
+                .await,
+            vec!["bob", "carol"]
+        );
+        assert_eq!(store.queries.get(), 1);
+
+        let store = Store::new();
+        let set = Labels::any_of([knows(), label("likes")]).except(likes());
+        assert_eq!(
+            store.ids(start(&["alice"]).out(set)).await,
+            vec!["bob", "carol"]
+        );
+        assert_eq!(store.queries.get(), 1);
+
+        let store = Store::new();
+        let has = Labels::prefix(label("has_")).except([label("has_site")]);
+        assert_eq!(
+            store.ids(start(&["ivy"]).out(has.clone())).await,
+            vec!["kim"]
+        );
+        assert_eq!(store.queries.get(), 1);
+        assert_eq!(
+            store.paths(start(&["ivy"]).out(has)).await,
+            vec!["ivy > kim"]
         );
     }
 
