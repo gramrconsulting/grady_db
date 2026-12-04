@@ -1,5 +1,6 @@
 //! Adapter tests against the AWS Emulator. Run with `emulator/test.sh`.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,6 +52,7 @@ async fn fresh_table(test: &str) -> (Client, String) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    NAMESPACE.set(format!("{test}-{nanos}"));
     // test-aws.sh deletes tables by this prefix.
     let table = format!("graph-ddb-test-{test}-{nanos}");
     create_table(&client, &table).await;
@@ -134,9 +136,33 @@ async fn create_table(client: &Client, table: &str) {
         .unwrap();
 }
 
-fn v(id: &str) -> VertexId {
-    VertexId::parse(id).unwrap()
+thread_local! {
+    // Each test runs on its own thread, so the namespace set at its start stays its own.
+    static NAMESPACE: RefCell<String> = const { RefCell::new(String::new()) };
 }
+
+/// `name` in the current test's namespace, so tests sharing a table never touch each other's
+/// vertex partitions or index partitions.
+fn ns(name: &str) -> String {
+    NAMESPACE.with_borrow(|namespace| {
+        assert!(
+            !namespace.is_empty(),
+            "no namespace: call fresh_table first"
+        );
+        format!("{namespace}-{name}")
+    })
+}
+
+fn v(id: &str) -> VertexId {
+    VertexId::parse(&ns(id)).unwrap()
+}
+
+fn key(k: &str) -> PropertyKey {
+    PropertyKey::parse(&ns(k)).unwrap()
+}
+
+// Labels need no namespace: they are only in edge sort keys (`O#<label>#<id>`, `I#<label>#<id>`)
+// under a namespaced `V#<id>` partition, and in the vertex item's `label` attribute.
 
 fn edge(source: &str, label: &str, target: &str) -> Edge {
     Edge {
@@ -192,7 +218,7 @@ async fn read_props(
 fn props(properties: &[(&str, Value)]) -> Properties {
     properties
         .iter()
-        .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+        .map(|(k, value)| (key(k), value.clone()))
         .collect()
 }
 
@@ -213,7 +239,7 @@ fn vertex(id: &str, label: &str, properties: &[(&str, Value)]) -> Vertex {
         label: Label::parse(label).unwrap(),
         properties: properties
             .iter()
-            .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+            .map(|(k, value)| (key(k), value.clone()))
             .collect(),
     }
 }
@@ -230,7 +256,7 @@ async fn add_indexed(
 ) -> Result<(), GraphError> {
     let indexed = indexed
         .iter()
-        .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Equality))
+        .map(|k| (key(k), IndexKind::Equality))
         .collect();
     add_vertex(vertex, &indexed, |write| put_vertex(client, table, write)).await
 }
@@ -360,7 +386,7 @@ async fn an_edge_update_sets_overwrites_and_removes_on_both_ends() {
     let update = async |e: &Edge, changes: &[(&str, Option<Value>)]| {
         let changes: BTreeMap<_, _> = changes
             .iter()
-            .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+            .map(|(k, value)| (key(k), value.clone()))
             .collect();
         update_edge(e, &changes, |w| db_update_edge(&client, &table, w)).await
     };
@@ -434,7 +460,7 @@ async fn a_refused_pair_writes_neither_item() {
     let e = edge("alice", "knows", "bob");
     let in_key = edge_key(Direction::In, &e);
     let other = Key {
-        pk: "V#unrelated".into(),
+        pk: format!("V#{}", v("unrelated").as_str()),
         sk: "O#x#y".into(),
     };
     let write = |put| EdgeWrite {
@@ -574,7 +600,7 @@ async fn update(
 ) -> Result<(), GraphError> {
     let changes: BTreeMap<_, _> = changes
         .iter()
-        .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+        .map(|(k, value)| (key(k), value.clone()))
         .collect();
     let get = |k| db_get_vertex(client, table, k);
     let write = |w| db_update_vertex(client, table, w);
@@ -591,7 +617,6 @@ async fn an_update_moves_index_entries() {
     add_v(&client, &table, &vertex("bob", "person", &[]))
         .await
         .unwrap();
-    let key = |k: &str| PropertyKey::parse(k).unwrap();
     let indexes: Indexes = [
         (key("age"), IndexKind::Range),
         (key("name"), IndexKind::Both),
@@ -668,11 +693,11 @@ async fn a_stale_update_is_refused_by_the_adapter() {
     let stale = |id: &str| VertexUpdate {
         key: vertex_key(&v(id)),
         revision: 0,
-        properties: [("age".to_owned(), Value::Int(50))].into(),
+        properties: [(key("age").as_str().to_owned(), Value::Int(50))].into(),
         delete: vec![],
         put: vec![Key {
-            pk: "P#age#I#50".into(),
-            sk: format!("V#{id}"),
+            pk: format!("P#{}#I#50", key("age").as_str()),
+            sk: format!("V#{}", v(id).as_str()),
         }],
     };
 
@@ -683,7 +708,7 @@ async fn a_stale_update_is_refused_by_the_adapter() {
     let expected = vertex("alice", "person", &[("age", Value::Int(43))]);
     assert_eq!(read_v(&client, &table, "alice").await, Some(expected));
     let index = Key {
-        pk: "P#age#I#50".into(),
+        pk: format!("P#{}#I#50", key("age").as_str()),
         sk: "V#".into(),
     };
     assert_eq!(
@@ -704,7 +729,6 @@ async fn a_stale_update_is_refused_by_the_adapter() {
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_vertex_is_deleted_once_its_edges_are_removed() {
     let (client, table) = fresh_table("delete-vertex").await;
-    let key = |k: &str| PropertyKey::parse(k).unwrap();
     let indexes: Indexes = [
         (key("age"), IndexKind::Both),
         (key("name"), IndexKind::Both),
@@ -779,22 +803,23 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn edges_beyond_one_query_page_are_all_read() {
     let (client, table) = fresh_table("paging").await;
-    // About 1 KB per item, so 1,500 items need more than one page.
+    // About 1 KB per item, so 1,500 items need more than one page; the namespace needs room
+    // in the 1,024-byte sort key.
     let targets: Vec<String> = (0..1500)
-        .map(|i| format!("{i:04}{}", "t".repeat(990)))
+        .map(|i| format!("{i:04}{}", "t".repeat(950)))
         .collect();
     // The rank is the target's first four digits.
     let rank = |target: &str| target[..4].parse::<i64>().unwrap();
     for chunk in targets.chunks(25) {
         let writes = chunk.iter().map(|target| {
-            let key = edge_key(Direction::Out, &edge("hub", "links", target));
+            let item = edge_key(Direction::Out, &edge("hub", "links", target));
             let props = [(
-                "rank".to_owned(),
+                key("rank").as_str().to_owned(),
                 AttributeValue::N(rank(target).to_string()),
             )];
             let put = PutRequest::builder()
-                .item("pk", AttributeValue::S(key.pk))
-                .item("sk", AttributeValue::S(key.sk))
+                .item("pk", AttributeValue::S(item.pk))
+                .item("sk", AttributeValue::S(item.sk))
                 .item("props", AttributeValue::M(props.into()))
                 .build()
                 .unwrap();
@@ -806,7 +831,7 @@ async fn edges_beyond_one_query_page_are_all_read() {
         .query()
         .table_name(&table)
         .key_condition_expression("pk = :pk")
-        .expression_attribute_values(":pk", AttributeValue::S("V#hub".into()))
+        .expression_attribute_values(":pk", AttributeValue::S(format!("V#{}", v("hub").as_str())))
         .send()
         .await
         .unwrap();
@@ -817,10 +842,11 @@ async fn edges_beyond_one_query_page_are_all_read() {
 
     let got = read_props(&client, &table, Direction::Out, "hub", Some("links")).await;
 
-    let ids: Vec<&str> = got.iter().map(|e| e.edge.target.as_str()).collect();
-    assert_eq!(ids, targets);
-    for e in &got {
-        let expected = props(&[("rank", Value::Int(rank(e.edge.target.as_str())))]);
+    let ids: Vec<VertexId> = got.iter().map(|e| e.edge.target.clone()).collect();
+    let expected: Vec<VertexId> = targets.iter().map(|t| v(t)).collect();
+    assert_eq!(ids, expected);
+    for (e, target) in got.iter().zip(&targets) {
+        let expected = props(&[("rank", Value::Int(rank(target)))]);
         assert_eq!(e.properties, expected);
     }
 }
@@ -860,10 +886,7 @@ async fn a_traversal_runs_against_dynamodb() {
     let robots = two_hops
         .dedup()
         .has_label(Label::parse("robot").unwrap())
-        .has(
-            PropertyKey::parse("model").unwrap(),
-            Value::Str("D-1".into()),
-        );
+        .has(key("model"), Value::Str("D-1".into()));
     assert_eq!(
         vertices(&robots, edges, get, query, range).await.unwrap(),
         vec![dave]
@@ -902,7 +925,6 @@ async fn an_edge_traversal_runs_against_dynamodb() {
     add(&client, &table, &edge("bob", "knows", "carol"))
         .await
         .unwrap();
-    let key = |k: &str| PropertyKey::parse(k).unwrap();
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
     let get = |keys| get_vertices(&client, &table, keys);
@@ -941,7 +963,7 @@ async fn a_traversal_starts_from_the_value_index() {
     let (client, table) = fresh_table("value-index").await;
     let indexed: Indexes = ["age", "name"]
         .iter()
-        .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Equality))
+        .map(|k| (key(k), IndexKind::Equality))
         .collect();
     let person = |id: &str, age, name: &str| {
         vertex(
@@ -973,7 +995,6 @@ async fn a_traversal_starts_from_the_value_index() {
         .await
         .unwrap();
 
-    let key = |k: &str| PropertyKey::parse(k).unwrap();
     let aged = |age| Traversal::v_has(&indexed, key("age"), Value::Int(age)).unwrap();
     assert_eq!(
         run_ids(&client, &table, &aged(42)).await,
@@ -1055,7 +1076,6 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
             .await
             .unwrap();
     }
-    let key = |k: &str| PropertyKey::parse(k).unwrap();
     let knows = || Label::parse("knows").unwrap();
     let edges = |k| query_edges(&client, &table, k);
     let get = |keys| get_vertices(&client, &table, keys);
@@ -1128,7 +1148,6 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_traversal_starts_from_the_range_index() {
     let (client, table) = fresh_table("range-index").await;
-    let key = |k: &str| PropertyKey::parse(k).unwrap();
     let indexes: Indexes = [
         (key("age"), IndexKind::Range),
         (key("name"), IndexKind::Both),
@@ -1190,7 +1209,7 @@ async fn a_traversal_starts_from_the_range_index() {
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_range_beyond_one_query_page_is_all_read() {
     let (client, table) = fresh_table("range-paging").await;
-    let bulk = PropertyKey::parse("bulk").unwrap();
+    let bulk = key("bulk");
     // About 1 KB per item, so 1,500 items need more than one page.
     let ids: Vec<String> = (0..1500).map(|i| format!("p{i:04}")).collect();
     for chunk in ids.chunks(25) {
@@ -1210,7 +1229,7 @@ async fn a_range_beyond_one_query_page_is_all_read() {
         .query()
         .table_name(&table)
         .key_condition_expression("pk = :pk")
-        .expression_attribute_values(":pk", AttributeValue::S("R#bulk#S".into()))
+        .expression_attribute_values(":pk", AttributeValue::S(format!("R#{}#S", bulk.as_str())))
         .send()
         .await
         .unwrap();
@@ -1224,8 +1243,8 @@ async fn a_range_beyond_one_query_page_is_all_read() {
     let traversal = Traversal::v_has_where(&indexes, bulk, between).unwrap();
     let got = run_ids(&client, &table, &traversal).await;
 
-    let got: Vec<&str> = got.iter().map(|id| id.as_str()).collect();
-    assert_eq!(got, ids[100..1400]);
+    let expected: Vec<VertexId> = ids[100..1400].iter().map(|id| v(id)).collect();
+    assert_eq!(got, expected);
 }
 
 /// Given 50 vertices of 390 KB each, 19.5 MB in all, when they are read in one batch, then
@@ -1251,7 +1270,7 @@ async fn a_batch_read_over_16_mb_returns_every_vertex() {
         expected
     );
     for (_, record) in &found {
-        assert_eq!(record.properties.get("blob"), Some(&blob));
+        assert_eq!(record.properties.get(key("blob").as_str()), Some(&blob));
     }
 }
 
