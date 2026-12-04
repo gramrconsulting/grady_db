@@ -181,10 +181,27 @@ fn edge(source: &str, verb: &str, target: &str) -> Edge {
     }
 }
 
+/// A node row as a vertex labelled with its `label`, its id's level added.
+fn node_vertex(node: &str, item: &Item) -> Vertex {
+    let mut props = properties(item, &["label"]);
+    props.insert(key("level"), Value::Int(level(node)));
+    Vertex {
+        id: vid(node),
+        label: label(text(item, "label").unwrap_or("node")),
+        properties: props,
+    }
+}
+
+/// A tree edge row's `name`, if any, as the edge's properties.
+fn named(item: &Item) -> Properties {
+    let name = item.get("name").and_then(scalar);
+    name.map(|n| (key("name"), n)).into_iter().collect()
+}
+
 const ACCESS: [&str; 4] = ["administrates", "reads", "writes", "blocked"];
 
-/// Maps the company: walks the source's own edge rows down from the company node, so it shares
-/// no logic with the path-based answers the tests compare against.
+/// Maps the company and its ancestor chain: walks the source's own edge rows up and down from the
+/// company node, so it shares no logic with the path-based answers the tests compare against.
 fn mapped(items: &[Item], company: &str) -> Graph {
     let mut partitions: HashMap<&str, Vec<&Item>> = HashMap::new();
     for item in items {
@@ -203,6 +220,28 @@ fn mapped(items: &[Item], company: &str) -> Graph {
         skipped: BTreeMap::new(),
     };
 
+    // Up the parents' tree edge rows to the root: grants on an ancestor apply to the company.
+    let mut ancestors = Vec::new();
+    let mut child = company.to_owned();
+    let parent_edge = |child: &str| {
+        items.iter().find(|i| {
+            let s = sk(i);
+            s.starts_with("has_") && !s.starts_with("has_sensor#") && target(&s) == child
+        })
+    };
+    while let Some(row) = parent_edge(&child) {
+        let parent = text(row, "pk").unwrap().to_owned();
+        let verb = sk(row).split('#').next().unwrap().to_owned();
+        graph.edges.push((edge(&parent, &verb, &child), named(row)));
+        use_item(row);
+        let node_row = partition(&parent).into_iter().find(|i| sk(i) == parent);
+        let node_row = node_row.unwrap();
+        graph.vertices.push(node_vertex(&parent, node_row));
+        use_item(node_row);
+        ancestors.push(parent.clone());
+        child = parent;
+    }
+
     let mut nodes = vec![company.to_owned()];
     let mut sensors = Vec::new();
     let mut next = 0;
@@ -214,22 +253,14 @@ fn mapped(items: &[Item], company: &str) -> Graph {
             let (verb, _) = item_sk.split_once('#').unwrap_or((&item_sk, ""));
             let child = target(&item_sk).to_owned();
             if item_sk == node {
-                let mut props = properties(item, &["label"]);
-                props.insert(key("level"), Value::Int(level(&node)));
-                graph.vertices.push(Vertex {
-                    id: vid(&node),
-                    label: label(text(item, "label").unwrap_or("node")),
-                    properties: props,
-                });
+                graph.vertices.push(node_vertex(&node, item));
             } else if verb == "has_sensor" {
                 let slot = item.get("slot").and_then(scalar);
                 let props = slot.map(|s| (key("slot"), s)).into_iter().collect();
                 graph.edges.push((edge(&node, verb, &child), props));
                 sensors.push(child);
             } else if verb.starts_with("has_") {
-                let name = item.get("name").and_then(scalar);
-                let props = name.map(|n| (key("name"), n)).into_iter().collect();
-                graph.edges.push((edge(&node, verb, &child), props));
+                graph.edges.push((edge(&node, verb, &child), named(item)));
                 nodes.push(child);
             } else if verb == "formula" {
                 let formula = format!("{node}#{item_sk}");
@@ -279,7 +310,7 @@ fn mapped(items: &[Item], company: &str) -> Graph {
         }
     }
 
-    let nodes: HashSet<&str> = nodes.iter().map(String::as_str).collect();
+    let nodes: HashSet<&str> = nodes.iter().chain(&ancestors).map(String::as_str).collect();
     let mut users = BTreeSet::new();
     for item in items
         .iter()
@@ -553,6 +584,13 @@ fn with_access(node: &str, reverse: &str) -> Vec<String> {
         .collect()
 }
 
+/// The nodes above `node`, root first, off its materialized path.
+fn ancestors(node: &str) -> Vec<String> {
+    let segments: Vec<&str> = path(get_item(node)).split('|').collect();
+    let above = &segments[..segments.len() - 1];
+    above.iter().map(|s| s.to_string()).collect()
+}
+
 /// The company node and every node below it.
 fn company_nodes() -> Vec<String> {
     let company = COMPANY.as_str();
@@ -579,8 +617,9 @@ fn most<T: Ord>(candidates: &[String], measure: impl Fn(&str) -> T) -> String {
 
 // ---- Comparison with the current design ----
 
-/// Given the company imported, when everything connected to it is walked, then every vertex label
-/// and edge label occurs as often as the current design's queries find that kind in the source.
+/// Given the company and its ancestor chain imported, when everything connected to it is walked,
+/// then every vertex label and edge label occurs as often as the current design's queries find
+/// that kind in the source.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn imported_counts_match_the_source_per_kind() {
@@ -591,16 +630,28 @@ async fn imported_counts_match_the_source_per_kind() {
         .into_iter()
         .chain(subtree(company))
         .collect();
+    let above = ancestors(company);
     let node_label = |n: &String| text(get_item(n), "label").unwrap_or("node").to_owned();
-    let mut expected_vertices = tally(nodes.iter().map(node_label));
+    let mut expected_vertices = tally(nodes.iter().chain(&above).map(node_label));
     let mut expected_edges = BTreeMap::new();
     let mut users = BTreeSet::new();
+    let verb = |row: &Item| sk(row).split('#').next().unwrap().to_owned();
     for node in &nodes {
         for row in query(node, "has_") {
-            *expected_edges
-                .entry(sk(row).split('#').next().unwrap().to_owned())
-                .or_default() += 1;
+            *expected_edges.entry(verb(row)).or_default() += 1;
         }
+    }
+    // Of an ancestor's tree edges, only the one down the company's path.
+    let chain: Vec<&String> = above.iter().chain([&nodes[0]]).collect();
+    for pair in chain.windows(2) {
+        let down = query(pair[0], "has_")
+            .into_iter()
+            .filter(|r| target(sk(r)) == pair[1]);
+        for row in down {
+            *expected_edges.entry(verb(row)).or_default() += 1;
+        }
+    }
+    for node in nodes.iter().chain(&above) {
         for (verb, reverse) in REVERSE {
             for user in with_access(node, reverse) {
                 *expected_edges.entry(verb.to_owned()).or_default() += 1;
@@ -724,20 +775,16 @@ async fn subtrees_match_the_level_partition_queries() {
     }
 }
 
-/// Given the company, when the deepest node is walked up the tree edges, then it reaches the
-/// ancestors the current design reads off the node's materialized path, up to the company.
+/// Given the company and its ancestor chain, when the deepest node is walked up the tree edges,
+/// then it reaches the ancestors the current design reads off the node's materialized path, up to
+/// the root.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn ancestors_match_the_materialized_path() {
     imported();
     let client = &emulator_client().await;
     let deepest = most(&company_nodes(), level);
-    let segments: Vec<&str> = path(get_item(&deepest)).split('|').collect();
-    let from = segments
-        .iter()
-        .position(|s| *s == COMPANY.as_str())
-        .unwrap();
-    let expected = vids(&segments[from..segments.len() - 1]);
+    let expected = vids(ancestors(&deepest));
 
     let calls = Calls::default();
     let up = |b: traversal::Body| b.in_(None).has_where(key("level"), is_node());
@@ -831,7 +878,11 @@ async fn index_lookups_match_the_level_partitions() {
     let client = &emulator_client().await;
     let company = COMPANY.as_str();
     let name = text(get_item(&most(&company_nodes(), level)), "name").unwrap();
-    let rows = company_nodes().into_iter().map(|n| get_item(&n));
+    let nodes = ancestors(company).into_iter().chain(company_nodes());
+    let users = nodes
+        .clone()
+        .flat_map(|n| REVERSE.map(|(_, r)| with_access(&n, r)).concat());
+    let rows = nodes.chain(users).map(|n| get_item(&n));
     let rows = rows.chain(sensors_under(company));
     let named = vids(rows.filter(|r| text(r, "name") == Some(name)).map(pk));
     let top = path(get_item(company));
@@ -923,9 +974,10 @@ async fn formulas_referencing_a_sensor_are_found() {
 
 const GRANTS: [&str; 3] = ["administrates", "reads", "writes"];
 
-/// Given the company's access edges, when the sensor reachable by the most users is walked up to
-/// its node and every ancestor, then the incoming grants there come from exactly the users whose
-/// administrates, reads or writes edge targets a node on the sensor's path within the company.
+/// Given the access edges onto the company and its ancestors, when the sensor reachable by the
+/// most users is walked up to its node and every ancestor, then the incoming grants there come
+/// from exactly the users whose administrates, reads or writes edge targets a node on the
+/// sensor's path up to the root, as a grant on an ancestor applies to everything below it.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn users_who_reach_a_sensor_are_found() {
@@ -939,11 +991,7 @@ async fn users_who_reach_a_sensor_are_found() {
     let reaching = |sensor: &str| {
         let row = sensors.iter().find(|s| pk(s) == sensor).unwrap();
         let segments: Vec<&str> = path(row).split('|').collect();
-        let from = segments
-            .iter()
-            .position(|s| *s == COMPANY.as_str())
-            .unwrap();
-        let on_path = &segments[from..segments.len() - 1];
+        let on_path = &segments[..segments.len() - 1];
         let grants = items().iter().filter(|i| {
             let (verb, node) = sk(i).split_once('#').unwrap_or_default();
             pk(i).starts_with("U#") && GRANTS.contains(&verb) && on_path.contains(&node)
@@ -971,7 +1019,7 @@ async fn users_who_reach_a_sensor_are_found() {
     assert_eq!(found, expected);
     if found.is_empty() {
         println!(
-            "note: no user has a grant inside {} on a sensor's path",
+            "note: no user has a grant on a path from a sensor of {}",
             *COMPANY
         );
     }
