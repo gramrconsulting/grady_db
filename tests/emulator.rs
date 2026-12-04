@@ -14,6 +14,7 @@ use graph_ddb::domain::{Direction, Edge, Label, PropertyKey, Value, Vertex, Vert
 use graph_ddb::dynamodb::{get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix};
 use graph_ddb::keys::{EdgeWrite, Key, edge_key};
 use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
+use graph_ddb::traversal::{Traversal, ids, vertices};
 
 /// A client that can only reach a local emulator, and a fresh table for one test.
 async fn fresh_table(test: &str) -> (Client, String) {
@@ -343,4 +344,50 @@ async fn edges_beyond_one_query_page_are_all_read() {
 
     let got: Vec<&str> = got.iter().map(|e| e.target.as_str()).collect();
     assert_eq!(got, targets);
+}
+
+/// Given alice knows bob and carol, who both know dave the robot, in DynamoDB,
+/// when traversals are run, then hops, filters and both terminals work end to end.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_traversal_runs_against_dynamodb() {
+    let (client, table) = people("traversal").await;
+    let dave = vertex("dave", "robot", &[("model", Value::Str("D-1".into()))]);
+    add_v(&client, &table, &dave).await.unwrap();
+    for (source, target) in [
+        ("alice", "bob"),
+        ("alice", "carol"),
+        ("bob", "dave"),
+        ("carol", "dave"),
+    ] {
+        add(&client, &table, &edge(source, "knows", target))
+            .await
+            .unwrap();
+    }
+    let knows = || Label::parse("knows").unwrap();
+    let query = |k| query_prefix(&client, &table, k);
+    let get = |k| db_get_vertex(&client, &table, k);
+
+    let two_hops = Traversal::v([v("alice"), v("ghost")])
+        .out(knows())
+        .out(knows());
+    assert_eq!(
+        ids(&two_hops, query, get).await.unwrap(),
+        vec![v("dave"), v("dave")]
+    );
+
+    let robots = two_hops
+        .dedup()
+        .has_label(Label::parse("robot").unwrap())
+        .has(
+            PropertyKey::parse("model").unwrap(),
+            Value::Str("D-1".into()),
+        );
+    assert_eq!(vertices(&robots, query, get).await.unwrap(), vec![dave]);
+
+    let back = Traversal::v([v("dave")]).in_(None).both(knows()).dedup();
+    assert_eq!(
+        ids(&back, query, get).await.unwrap(),
+        vec![v("dave"), v("alice")]
+    );
 }
