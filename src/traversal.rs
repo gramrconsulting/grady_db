@@ -11,15 +11,16 @@
 //! that order. A step that moves traversers (`out`, `in_v`, `repeat`, ...) makes it
 //! unspecified again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 
+pub use crate::domain::Labels;
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, Properties, PropertyKey,
-    Value, Vertex, VertexId,
+    Select, Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeItem, Key, KeyRange, Record, edge_label_prefix, edge_prefix, index_prefix, range_of,
@@ -45,52 +46,7 @@ pub struct OnVertex;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OnEdge;
 
-/// The edge labels a hop follows: every label, a set of labels, or the labels starting with a
-/// prefix, less any excluded. Built from a [`Label`] (that one) or `None` (every label) too.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Labels {
-    select: Select,
-    except: BTreeSet<Label>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Select {
-    All,
-    AnyOf(BTreeSet<Label>),
-    Prefix(Label),
-}
-
 impl Labels {
-    /// Every label: one query per vertex and direction.
-    pub fn all() -> Self {
-        Self::selecting(Select::All)
-    }
-
-    /// Any of these labels, each counted once: one query per distinct label, vertex and
-    /// direction, run concurrently. No label follows no edge and makes no query.
-    pub fn any_of(labels: impl IntoIterator<Item = Label>) -> Self {
-        Self::selecting(Select::AnyOf(labels.into_iter().collect()))
-    }
-
-    /// Every label starting with `prefix`, `prefix` itself included: one query per vertex and
-    /// direction, as the labels share a sort-key prefix. A prefix is a valid label: no `#`.
-    pub fn prefix(prefix: Label) -> Self {
-        Self::selecting(Select::Prefix(prefix))
-    }
-
-    /// These labels left out: the query is the same, the edges are dropped in memory.
-    pub fn except(mut self, labels: impl IntoIterator<Item = Label>) -> Self {
-        self.except.extend(labels);
-        self
-    }
-
-    fn selecting(select: Select) -> Self {
-        Self {
-            select,
-            except: BTreeSet::new(),
-        }
-    }
-
     /// The sort-key prefixes of `vertex`'s edges in `direction` to query, one per call.
     fn prefixes(&self, direction: Direction, vertex: &VertexId) -> Vec<Key> {
         match &self.select {
@@ -104,18 +60,6 @@ impl Labels {
 
     fn admits(&self, label: &Label) -> bool {
         !self.except.contains(label)
-    }
-}
-
-impl From<Label> for Labels {
-    fn from(label: Label) -> Self {
-        Self::any_of([label])
-    }
-}
-
-impl From<Option<Label>> for Labels {
-    fn from(label: Option<Label>) -> Self {
-        label.map_or_else(Self::all, Self::from)
     }
 }
 

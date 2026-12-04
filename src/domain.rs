@@ -1,6 +1,6 @@
 //! Domain types. Values are parsed once at the boundary; holding one proves it is valid.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Separates key segments; ids and labels may not contain it, so prefix queries cannot over-match.
 pub const SEP: char = '#';
@@ -149,6 +149,76 @@ pub enum Order {
     Desc,
 }
 
+/// A set of edge labels: every label, some labels, or the labels starting with a prefix, less
+/// any excluded. Built from a [`Label`] (that one) or `None` (every label) too. A hop follows
+/// these labels; a tree declares its edges with them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Labels {
+    pub(crate) select: Select,
+    pub(crate) except: BTreeSet<Label>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Select {
+    All,
+    AnyOf(BTreeSet<Label>),
+    Prefix(Label),
+}
+
+impl Labels {
+    /// Every label: one query per vertex and direction.
+    pub fn all() -> Self {
+        Self::selecting(Select::All)
+    }
+
+    /// Any of these labels, each counted once: one query per distinct label, vertex and
+    /// direction, run concurrently. No label follows no edge and makes no query.
+    pub fn any_of(labels: impl IntoIterator<Item = Label>) -> Self {
+        Self::selecting(Select::AnyOf(labels.into_iter().collect()))
+    }
+
+    /// Every label starting with `prefix`, `prefix` itself included: one query per vertex and
+    /// direction, as the labels share a sort-key prefix. A prefix is a valid label: no `#`.
+    pub fn prefix(prefix: Label) -> Self {
+        Self::selecting(Select::Prefix(prefix))
+    }
+
+    /// These labels left out: the query is the same, the edges are dropped in memory.
+    pub fn except(mut self, labels: impl IntoIterator<Item = Label>) -> Self {
+        self.except.extend(labels);
+        self
+    }
+
+    /// Whether `label` is one of the set.
+    pub fn contains(&self, label: &Label) -> bool {
+        let selected = match &self.select {
+            Select::All => true,
+            Select::AnyOf(labels) => labels.contains(label),
+            Select::Prefix(prefix) => label.as_str().starts_with(prefix.as_str()),
+        };
+        selected && !self.except.contains(label)
+    }
+
+    fn selecting(select: Select) -> Self {
+        Self {
+            select,
+            except: BTreeSet::new(),
+        }
+    }
+}
+
+impl From<Label> for Labels {
+    fn from(label: Label) -> Self {
+        Self::any_of([label])
+    }
+}
+
+impl From<Option<Label>> for Labels {
+    fn from(label: Option<Label>) -> Self {
+        label.map_or_else(Self::all, Self::from)
+    }
+}
+
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Edge {
@@ -280,6 +350,41 @@ mod tests {
             s("a"),
         ];
         assert_eq!(values, expected);
+    }
+
+    /// Given has_site, has_, has, hasx and knows, then every label is in `all`, a set holds its
+    /// members, a prefix the labels starting with it (itself included), and `except` takes
+    /// labels out of each.
+    #[test]
+    fn a_label_set_contains_its_labels_less_the_excepted() {
+        let l = |s: &str| Label::parse(s).unwrap();
+        let labels = ["has_site", "has_", "has", "hasx", "knows"].map(l);
+        let has = || Labels::prefix(l("has_"));
+        let cases = [
+            (Labels::all(), [true, true, true, true, true]),
+            (
+                Labels::all().except([l("knows")]),
+                [true, true, true, true, false],
+            ),
+            (
+                Labels::any_of([l("has"), l("knows")]),
+                [false, false, true, false, true],
+            ),
+            (has(), [true, true, false, false, false]),
+            (
+                has().except([l("has_site")]),
+                [false, true, false, false, false],
+            ),
+            (Labels::from(None), [true, true, true, true, true]),
+            (Labels::from(l("hasx")), [false, false, false, true, false]),
+        ];
+        for (set, expected) in cases {
+            assert_eq!(
+                labels.clone().map(|label| set.contains(&label)),
+                expected,
+                "{set:?}"
+            );
+        }
     }
 
     #[test]
