@@ -157,11 +157,38 @@ enum Start {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Stage {
     Step(Step),
-    Repeat {
-        body: Vec<Step>,
-        times: usize,
-        emit: bool,
-    },
+    Repeat { body: Vec<Step>, repeat: Repeat },
+}
+
+/// How a repeat ends and what it returns. Every form has a bound on its rounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repeat {
+    rounds: usize,
+    ends: Ends,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Ends {
+    /// The traversers the last round leaves.
+    Last,
+    /// The traversers after each round.
+    Emit,
+}
+
+impl Repeat {
+    /// `rounds` applications of the body; the result is what the last one leaves.
+    pub fn times(rounds: usize) -> Self {
+        Self::ending(Ends::Last, rounds)
+    }
+
+    /// Up to `rounds` applications; the result is the traversers after each, as a bag.
+    pub fn emit(rounds: usize) -> Self {
+        Self::ending(Ends::Emit, rounds)
+    }
+
+    fn ending(ends: Ends, rounds: usize) -> Self {
+        Self { rounds, ends }
+    }
 }
 
 /// A traversal, built step by step and run with [`ids`] or [`vertices`] while its traversers
@@ -409,18 +436,20 @@ impl Traversal {
     /// is what the last round leaves. `times` is mandatory: 0 changes nothing, and the repeat
     /// stops early once no traverser is left.
     pub fn repeat(self, body: impl FnOnce(Body) -> Body, times: usize) -> Self {
-        self.repeat_stage(body, times, false)
+        self.repeat_with(body, Repeat::times(times))
     }
 
     /// Like [`repeat`](Self::repeat), but the result is every round's traversers together: after
     /// 1, 2, ..., `times` applications, as a bag. The start traversers are not part of it.
     pub fn repeat_emit(self, body: impl FnOnce(Body) -> Body, times: usize) -> Self {
-        self.repeat_stage(body, times, true)
+        self.repeat_with(body, Repeat::emit(times))
     }
 
-    fn repeat_stage(mut self, body: impl FnOnce(Body) -> Body, times: usize, emit: bool) -> Self {
+    /// Applies the body round after round, as `repeat` describes; stops early once no
+    /// traverser is left.
+    fn repeat_with(mut self, body: impl FnOnce(Body) -> Body, repeat: Repeat) -> Self {
         let body = body(Body(Vec::new(), PhantomData)).0;
-        self.stages.push(Stage::Repeat { body, times, emit });
+        self.stages.push(Stage::Repeat { body, repeat });
         self
     }
 
@@ -560,13 +589,6 @@ enum Frontier {
 }
 
 impl Frontier {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Vertices(ids) => ids.is_empty(),
-            Self::Edges(edges) => edges.is_empty(),
-        }
-    }
-
     fn vertices(self) -> Vec<(VertexId, Path)> {
         match self {
             Self::Vertices(ids) => ids,
@@ -822,6 +844,42 @@ where
     })
 }
 
+/// A repeat stage: the body applied round after round to `start`, as `repeat` says.
+async fn looped<E, EF, G, GF>(
+    body: &[Step],
+    repeat: &Repeat,
+    start: Vec<(VertexId, Path)>,
+    query_edges_fn: &E,
+    get_vertices_fn: &G,
+    cache: &mut Cache,
+) -> Result<Vec<(VertexId, Path)>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
+    let mut current = start;
+    let mut found = Vec::new();
+    for _ in 0..repeat.rounds {
+        if current.is_empty() {
+            break;
+        }
+        let mut frontier = Frontier::Vertices(current);
+        for step in body {
+            frontier = apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
+        }
+        current = frontier.vertices();
+        if repeat.ends == Ends::Emit {
+            found.extend(current.iter().cloned());
+        }
+    }
+    Ok(match repeat.ends {
+        Ends::Last => current,
+        Ends::Emit => found,
+    })
+}
+
 async fn run<At, E, EF, G, GF, Q, QF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: &E,
@@ -876,26 +934,10 @@ where
             Stage::Step(step) => {
                 frontier = apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
             }
-            Stage::Repeat { body, times, emit } => {
-                let mut emitted = Vec::new();
-                for _ in 0..*times {
-                    if frontier.is_empty() {
-                        break;
-                    }
-                    for step in body {
-                        frontier =
-                            apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
-                    }
-                    if *emit {
-                        let Frontier::Vertices(ids) = &frontier else {
-                            unreachable!("a Body ends on vertices");
-                        };
-                        emitted.extend(ids.iter().cloned());
-                    }
-                }
-                if *emit {
-                    frontier = Frontier::Vertices(emitted);
-                }
+            Stage::Repeat { body, repeat } => {
+                let start = frontier.vertices();
+                let found = looped(body, repeat, start, query_edges_fn, get_vertices_fn, cache);
+                frontier = Frontier::Vertices(found.await?);
             }
         }
     }
