@@ -1,6 +1,7 @@
 //! Key layout of every item. Pure: no DynamoDB types.
 //!
-//! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label` and `props`
+//! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label`, `props`, `degree`, `revision`,
+//!   and per tree `up#<tree>` and `kids#<tree>`
 //! - Index:    pk = `P#<property key>#<S|I|F|B>#<value>`, sk = `V#<id>`, for declared property keys
 //! - Range:    pk = `R#<property key>#<S|I|F>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, attribute `props`

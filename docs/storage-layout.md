@@ -1,0 +1,111 @@
+# Storage layout
+
+Everything lives in one DynamoDB table with a string partition key `pk` and a string sort key `sk`, and no secondary index. A vertex is one item; an edge is two items, one in each end's partition; declared value indexes and declared trees add key-only items of their own. Every write that touches more than one item is a single DynamoDB transaction, so the items never disagree. The key formats are pure functions in `src/keys.rs`; only `src/dynamodb.rs` turns them into SDK calls.
+
+## Items
+
+| Item | `pk` | `sk` | Attributes |
+|---|---|---|---|
+| Vertex | `V#<id>` | `V` | `label`, `props`, `degree`, `revision`, per tree `up#<tree>` and `kids#<tree>` |
+| Out-edge | `V#<source>` | `O#<label>#<target>` | `props` |
+| In-edge | `V#<target>` | `I#<label>#<source>` | `props` (a copy) |
+| Equality index | `P#<property key>#<S\|I\|F\|B>#<value>` | `V#<id>` | none |
+| Range index | `R#<property key>#<S\|I\|F>` | `<ordered value>\0<id>` | none |
+| Closure | `T#<tree>#<ancestor>` | `<descendant's label>#<depth, 3 digits>#<descendant>` | none |
+
+Every `<id>`, `<source>`, `<target>`, `<ancestor>` and `<descendant>` is escaped (see below).
+
+### Vertex attributes
+
+- `label` (S): the vertex label.
+- `props` (M): the properties, one map entry per property key.
+- `degree` (N): the number of edge items in the vertex's partition. An edge a->b counts 1 on each vertex, a self-loop 2. Maintained with `ADD` in the edge's transaction, so `delete_vertex` can require 0 atomically.
+- `revision` (N): starts at 0 and grows by 1 with every property write. `update_vertex` and `delete_vertex` are conditioned on it. Edge writes leave it alone.
+- `up#<tree>` (S): the vertex's ancestors in that tree, root-most first, each escaped, joined by `#`. Absent when it has no parent.
+- `kids#<tree>` (N): its child count in that tree. Absent until it first has a child, then left at 0 when the last one goes.
+
+`degree`, `revision`, `up#` and `kids#` are bookkeeping, never properties. Items written before these attributes existed read as malformed; there is no migration.
+
+### Values
+
+| `Value` | Stored as |
+|---|---|
+| `Bool` | `BOOL` |
+| `Int(i64)` | `N` |
+| `Float` | `B`: the f64's 8 bytes, big-endian |
+| `Str` | `S` |
+| `List` | `L` |
+| `Map` | `M` |
+
+A float is binary, not a number: DynamoDB reads `1.0` back as `1` and its numbers cover only 1E-130 to 9.99E+125. As binary, `Int(1)` and `Float(1.0)` round-trip as themselves and every finite f64 is exact.
+
+### Equality index
+
+- One item per declared property, written with the vertex. The partition key holds the value: all vertices with one key and value are one partition, and an index start reads it whole.
+- Value text by type tag: `S` the string itself, `I` the decimal integer, `F` the shortest round-trip text in `{:e}` form, `B` `true` or `false`. The type tag keeps `Int(42)` and `Str("42")` apart.
+- Lists and maps get no index item.
+
+### Range index
+
+- One item per range-declared property of type integer, float or string. Bools, lists and maps get none.
+- All vertices with one key and value type share one partition.
+- Ordered value text, so byte order is value order:
+  - integer: the value with its sign bit flipped, as 16 hex digits;
+  - float: the f64 bits with the sign bit flipped (all bits for a negative value), as 16 hex digits;
+  - string: itself (byte-wise UTF-8, DynamoDB's order).
+- NUL (`keys::END`) ends the value. It sorts below every other character, so a value sorts before its extensions, and the id is everything after the first NUL. Text under a range-declared key may not contain NUL: `add_vertex` and `update_vertex` refuse it with `NulInRangeText`.
+- Every item of value v sorts strictly between `v\0` and `v\u{1}`. `keys::range_of` maps each predicate to a `KeyRange` with inclusive, optionally open bounds that never equal an item: one key condition (`BETWEEN`, `>=`, `<=`). A range with lower bound above upper bound is answered with nothing and no query, as DynamoDB refuses it.
+
+### Closure items
+
+- One item per (ancestor, descendant) pair in a declared tree. All descendants of an ancestor are one partition.
+- The sort key starts with the descendant's vertex label, so the descendants of one label are one prefix query (`<label>#`). Within a label they sort by depth, nearest first.
+- All descendants are one query on the partition alone (an empty prefix; DynamoDB refuses an empty key value, so the adapter queries `pk = :pk`).
+- The depth has 3 digits; the 100-operation transaction limit keeps trees far shallower.
+
+## Escaping
+
+- Labels, property keys and tree names may not contain `#` (`ParseError::ContainsSeparator`). A label prefix query ends in `#` where it names a whole label, so `knows` never matches `knowsx`.
+- Vertex ids may hold any non-empty text. Wherever an id is embedded (every key kind and the `up#<tree>` list), `keys::escape` maps `%` to `%25` and `#` to `%23`. An escaped id holds no `#`, so every key splits uniquely.
+- `keys::unescape` reverses it and refuses text no id escapes to (a stray `%` or `#`). The mapping is injective, and an id with neither character keeps its keys byte for byte.
+- NUL and `\u{1}` need no escape: an id is always the last segment of a sort key, after the NUL of a range key.
+- An index partition's string value is not escaped: it is the last segment of the partition key.
+- Key length: DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. The library checks neither; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes of a key.
+
+## Writes
+
+Every write is one request. A transaction holds at most 100 operations.
+
+| Operation | DynamoDB request | Contents |
+|---|---|---|
+| `add_vertex` without index items | PutItem | the vertex item, condition `attribute_not_exists(pk)` |
+| `add_vertex` with index items | TransactWriteItems | Put of the vertex (same condition), Put of each equality and range item |
+| `update_vertex` | TransactWriteItems | Update of the vertex (`SET props, revision`, condition `revision = <read>`), Delete of the old index items and Put of the new ones, for changed properties only |
+| `delete_vertex` | TransactWriteItems | Delete of the vertex (condition `revision = <read> AND degree = 0`), Delete of its index items |
+| `add_edge` | TransactWriteItems | one Update per vertex (`ADD degree`, condition `attribute_exists(pk)`, plus the tree changes below), Put of both edge items (condition `attribute_not_exists(pk)`, each with `props`), Put of each new closure item |
+| `update_edge` | TransactWriteItems | Update of both edge items: one `SET props.#pN` or `REMOVE props.#pN` per changed key, condition `attribute_exists(pk)`; no changes is `SET props = props` (still checks the edge exists) |
+| `remove_edge` | TransactWriteItems | Delete of both edge items (condition `attribute_exists(pk)`), one Update per vertex (`ADD degree -n`, plus the tree changes below), Delete of the child's closure items |
+
+A self-loop has one vertex update adding 2, as a transaction may not touch an item twice.
+
+### Tree changes in an edge write
+
+- Attach (`add_edge` of an edge whose label is in a declared tree): both ends are read first (one BatchGetItem). The child's update sets `up#<tree>` under the condition that it has no `up#<tree>` and no or zero `kids#<tree>`. The parent's update adds 1 to `kids#<tree>` under the condition that its `up#<tree>` is as read (or absent). One closure item per ancestor of the child, the parent included. Operations: 2 edge items + 2 vertex updates + one per ancestor, so a vertex may be at most 96 levels below its root.
+- Detach (`remove_edge` of the edge through which the child hangs under the parent): the child is read first. The child's update removes `up#<tree>` under the condition that it is as read and the child has no children; the parent's update adds -1 to `kids#<tree>`. Its closure items are deleted.
+- A failed tree condition (the read went stale) is `Conflict`.
+
+### How refusals are told apart
+
+- The adapter puts the conditioned vertex operation where it can identify it, and asks for the old item (`ReturnValuesOnConditionCheckFailure::ALL_OLD`) on vertex operations. No old item means the vertex is missing; an old item means its revision (or tree state) moved on.
+- `transact` reports the first failed condition in request order; only without one does a `TransactionConflict` cancellation become `StoreError::Conflict`, and a throttling cancellation `StoreError::Throttled`.
+
+## Reads
+
+| Read | DynamoDB request |
+|---|---|
+| one vertex (`get_vertex`, before `update_vertex`/`delete_vertex`) | GetItem, eventually consistent |
+| many vertices (traversals, tree checks) | BatchGetItem of at most 100 keys, eventually consistent; unprocessed keys requested again, at most 5 requests with waits from 50 ms doubling |
+| a vertex's edges | Query `pk = V#<id> AND begins_with(sk, <O\|I>#[<label>[#]])`, all pages |
+| an equality index start | Query `pk = P#... AND begins_with(sk, V#)`, all pages |
+| a range index start | Query `pk = R#...` with `BETWEEN`, `>=` or `<=` on `sk`, all pages |
+| a tree's descendants | Query `pk = T#<tree>#<ancestor>`, with `begins_with(sk, <label>#)` for one label, all pages |
