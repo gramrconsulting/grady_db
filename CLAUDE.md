@@ -16,6 +16,7 @@ Record decisions here as they are made. Index layout, key design and the query l
 
 - **Deployment:** the library must work from both short-lived callers (Lambda, no warm cache) and long-lived processes. Nothing may depend on a warm cache or a background process.
 - **No transactor:** no single serial writer as in Datomic. Writers are independent and use DynamoDB's own conditional writes and transactions where atomicity is needed.
+- **Edge identity:** no parallel edges. An edge is identified by (source, label, target); there is no separate edge id.
 - **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
 ## Commands
