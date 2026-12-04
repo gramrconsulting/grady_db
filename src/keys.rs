@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::domain::{Direction, Edge, Label, PropertyKey, SEP, Value, VertexId};
+use crate::domain::{Direction, Edge, Label, Predicate, PropertyKey, SEP, Value, VertexId};
 
 /// A full item key, or a partition key plus sort-key prefix for a query.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -106,6 +106,61 @@ pub fn range_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Option<
     Some(Key {
         pk: range_partition(key, tag),
         sk: format!("{text}{END}{}", vertex.as_str()),
+    })
+}
+
+/// The items of partition `pk` whose sort key lies between `from` and `to`, both inclusive;
+/// a missing bound is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRange {
+    pub pk: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
+impl KeyRange {
+    /// True when `from` is above `to`, which DynamoDB refuses rather than answering with nothing.
+    pub fn is_empty(&self) -> bool {
+        matches!((&self.from, &self.to), (Some(from), Some(to)) if from > to)
+    }
+}
+
+/// The range index items of `key` whose value satisfies `predicate`. `None` if the range
+/// index cannot answer it: `Neq`, a bool, mixed types, or text containing [`END`].
+pub fn range_of(key: &PropertyKey, predicate: &Predicate) -> Option<KeyRange> {
+    // Every item of value v sorts strictly between "v\0" and "v\u{1}": its id is non-empty
+    // and its value has no NUL, so neither bound is ever an item.
+    let bound = |value: &Value, above: bool| {
+        let (tag, text) = ordered(value)?;
+        if text.contains(END) {
+            return None;
+        }
+        Some((tag, format!("{text}{}", if above { '\u{1}' } else { END })))
+    };
+    let below = |value| bound(value, false);
+    let above = |value| bound(value, true);
+    let (tag, from, to) = match predicate {
+        Predicate::Eq(v) => {
+            let (tag, from) = below(v)?;
+            (tag, Some(from), Some(above(v)?.1))
+        }
+        Predicate::Gt(v) => above(v).map(|(tag, from)| (tag, Some(from), None))?,
+        Predicate::Gte(v) => below(v).map(|(tag, from)| (tag, Some(from), None))?,
+        Predicate::Lt(v) => below(v).map(|(tag, to)| (tag, None, Some(to)))?,
+        Predicate::Lte(v) => above(v).map(|(tag, to)| (tag, None, Some(to)))?,
+        Predicate::Between(lo, hi) => {
+            let ((tag, from), (hi_tag, to)) = (below(lo)?, below(hi)?);
+            if tag != hi_tag {
+                return None;
+            }
+            (tag, Some(from), Some(to))
+        }
+        Predicate::Neq(_) => return None,
+    };
+    Some(KeyRange {
+        pk: range_partition(key, tag),
+        from,
+        to,
     })
 }
 
@@ -365,6 +420,130 @@ mod tests {
         assert_eq!(vertex_from_range_key(&key("P#age#I#42", "V#bob")), None);
         assert_eq!(vertex_from_range_key(&key("R#age#S", "bob")), None);
         assert_eq!(vertex_from_range_key(&key("R#age#S", "x\0")), None);
+    }
+
+    fn in_range(range: &KeyRange, item: &Key) -> bool {
+        item.pk == range.pk
+            && range.from.as_ref().is_none_or(|from| item.sk >= *from)
+            && range.to.as_ref().is_none_or(|to| item.sk <= *to)
+    }
+
+    /// Every comparison predicate, bounded by each value and each pair of values.
+    fn predicates(values: &[Value]) -> Vec<Predicate> {
+        let mut all = Vec::new();
+        for b in values {
+            all.extend([
+                Predicate::Eq(b.clone()),
+                Predicate::Gt(b.clone()),
+                Predicate::Gte(b.clone()),
+                Predicate::Lt(b.clone()),
+                Predicate::Lte(b.clone()),
+            ]);
+            all.extend(
+                values
+                    .iter()
+                    .map(|hi| Predicate::Between(b.clone(), hi.clone())),
+            );
+        }
+        all
+    }
+
+    /// Given items for every value, on vertices whose ids share prefixes, when each predicate
+    /// is turned into a key range, then the range holds exactly the items whose value
+    /// satisfies the predicate: bounds are exact, also for neighbours and prefixes.
+    fn assert_ranges_are_exact(values: &[Value]) {
+        let ids = ["v", "v1", "vv"].map(|id| VertexId::parse(id).unwrap());
+        let items: Vec<(&Value, Key)> = values
+            .iter()
+            .flat_map(|value| {
+                ids.iter()
+                    .map(move |id| (value, range_key(&age(), value, id).unwrap()))
+            })
+            .collect();
+        for predicate in predicates(values) {
+            let range = range_of(&age(), &predicate).unwrap();
+            for (value, item) in &items {
+                assert_eq!(
+                    in_range(&range, item),
+                    predicate.test(value),
+                    "{predicate:?} on {item:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn integer_ranges_hold_exactly_the_matching_items() {
+        let values = [
+            i64::MIN,
+            i64::MIN + 1,
+            -31,
+            -30,
+            -29,
+            -1,
+            0,
+            1,
+            29,
+            30,
+            31,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        assert_ranges_are_exact(&values.map(Value::Int));
+    }
+
+    #[test]
+    fn string_ranges_hold_exactly_the_matching_items() {
+        let values = ["", "a", "a\u{1}", "a\u{1}b", "a#", "a#b", "ab", "b", "é"];
+        assert_ranges_are_exact(&values.map(|s| Value::Str(s.into())));
+    }
+
+    /// Given ranges on ints and text, then they live in the partition of their type,
+    /// and bounds are open where the predicate has none.
+    #[test]
+    fn a_range_is_in_the_partition_of_its_type() {
+        let open_above = range_of(&age(), &Predicate::Gte(Value::Int(-1))).unwrap();
+        let expected = KeyRange {
+            pk: "R#age#I".into(),
+            from: Some("7fffffffffffffff\0".into()),
+            to: None,
+        };
+        assert_eq!(open_above, expected);
+        let open_below = range_of(&age(), &Predicate::Lte(Value::Str("a#".into()))).unwrap();
+        let expected = KeyRange {
+            pk: "R#age#S".into(),
+            from: None,
+            to: Some("a#\u{1}".into()),
+        };
+        assert_eq!(open_below, expected);
+    }
+
+    /// Neq, bools, mixed types and text containing the terminator have no range.
+    #[test]
+    fn a_predicate_the_range_index_cannot_answer_has_no_range() {
+        let int = Value::Int;
+        let s = |x: &str| Value::Str(x.into());
+        for predicate in [
+            Predicate::Neq(int(1)),
+            Predicate::Eq(Value::Bool(true)),
+            Predicate::Gt(Value::Bool(false)),
+            Predicate::Between(int(1), s("z")),
+            Predicate::Lt(s("a\0b")),
+            Predicate::Between(s("a"), s("b\0")),
+        ] {
+            assert_eq!(range_of(&age(), &predicate), None, "{predicate:?}");
+        }
+    }
+
+    /// Given between(31, 30), then the range is empty, so no query is made for it;
+    /// between(30, 30) is not, though it matches nothing.
+    #[test]
+    fn a_between_with_its_bounds_reversed_is_empty() {
+        let between =
+            |lo, hi| range_of(&age(), &Predicate::Between(Value::Int(lo), Value::Int(hi)));
+        assert!(between(31, 30).unwrap().is_empty());
+        assert!(!between(30, 30).unwrap().is_empty());
+        assert!(!between(30, 31).unwrap().is_empty());
     }
 
     #[test]
