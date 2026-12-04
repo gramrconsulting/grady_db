@@ -135,7 +135,7 @@ impl Ord for Float {
 /// Integers and floats are separate types: `Int(1)` and `Float(1.0)` are different values and
 /// never compare in a predicate. Lists and maps are payload: equal when equal throughout, never
 /// ordered by a predicate, never indexed.
-// shortcut: no depth limit, DynamoDB refuses more than 32 levels as a storage error; check it in add_vertex when data nests that deep.
+// shortcut: no depth limit and empty map keys allowed, DynamoDB refuses both (over 32 levels) as a storage error; check them in logic when data has them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Value {
     Bool(bool),

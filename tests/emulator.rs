@@ -1912,3 +1912,106 @@ async fn floats_round_trip_exactly_and_are_indexed() {
         assert_eq!(run(filtered).await, expected, "{predicate:?}");
     }
 }
+
+fn list(items: &[Value]) -> Value {
+    Value::List(items.to_vec())
+}
+
+fn map(entries: &[(&str, Value)]) -> Value {
+    Value::Map(
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    )
+}
+
+/// Given site north with a location map (floats, text, a list), tags nested ten levels, an
+/// empty list and an empty map, the first two under keys declared for both indexes, and an
+/// edge to hall carrying a list of maps, in DynamoDB, then all read back equal; an update
+/// replaces a nested value whole on the vertex and on the edge. A map with an empty key is
+/// refused by DynamoDB, as a storage error.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn nested_values_round_trip_and_are_replaced_whole() {
+    let (client, table) = shared_table("nested").await;
+    let indexes: Indexes = [
+        (key("location"), IndexKind::Both),
+        (key("tags"), IndexKind::Both),
+    ]
+    .into();
+    let s = |x: &str| Value::Str(x.into());
+    let location = map(&[
+        ("lat", float(52.52)),
+        ("lon", float(-13.4)),
+        ("name", s("a#b.c")),
+        ("codes", list(&[Value::Int(1), s(""), Value::Bool(false)])),
+    ]);
+    let deep = (0..10).fold(s("leaf"), |inner, i| match i % 2 {
+        0 => list(&[inner]),
+        _ => map(&[("in", inner)]),
+    });
+    let north = vertex(
+        "north",
+        "site",
+        &[
+            ("location", location),
+            ("tags", deep),
+            ("none", list(&[])),
+            ("empty", map(&[])),
+        ],
+    );
+    add_vertex(&north, &indexes, |w| put_vertex(&client, &table, w))
+        .await
+        .unwrap();
+    add_v(&client, &table, &vertex("hall", "building", &[]))
+        .await
+        .unwrap();
+    let path = list(&[
+        map(&[("step", Value::Int(1))]),
+        map(&[("step", float(2.5))]),
+    ]);
+    let has = edge("north", "has", "hall");
+    add_with(&client, &table, &has, &props(&[("path", path.clone())]))
+        .await
+        .unwrap();
+
+    assert_eq!(read_v(&client, &table, "north").await, Some(north.clone()));
+    let blank = vertex("blank", "site", &[("location", map(&[("", s("x"))]))]);
+    let refused = add_v(&client, &table, &blank).await;
+    assert!(
+        matches!(refused, Err(GraphError::Storage(_))),
+        "{refused:?}"
+    );
+    assert_eq!(read_v(&client, &table, "blank").await, None);
+    let expected = EdgeWithProperties {
+        edge: has.clone(),
+        properties: props(&[("path", path)]),
+    };
+    assert_eq!(
+        read_props(&client, &table, Direction::In, "hall", None).await,
+        vec![expected]
+    );
+
+    let smaller = map(&[("lat", float(1.0))]);
+    let changes = [("location", Some(smaller.clone()))];
+    update(&client, &table, "north", &changes, &indexes)
+        .await
+        .unwrap();
+    let shorter = list(&[Value::Int(3)]);
+    let changes = [(key("path"), Some(shorter.clone()))].into();
+    update_edge(&has, &changes, |w| db_update_edge(&client, &table, w))
+        .await
+        .unwrap();
+    let mut expected = north;
+    expected.properties.insert(key("location"), smaller);
+    assert_eq!(read_v(&client, &table, "north").await, Some(expected));
+    let expected = EdgeWithProperties {
+        edge: has,
+        properties: props(&[("path", shorter)]),
+    };
+    assert_eq!(
+        read_props(&client, &table, Direction::Out, "north", None).await,
+        vec![expected]
+    );
+}
