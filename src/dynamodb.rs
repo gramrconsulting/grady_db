@@ -746,7 +746,8 @@ async fn batch_get(
 }
 
 /// The items `request` finds for `keys`, requesting the keys it leaves unprocessed again
-/// after a doubling wait, at most `BATCH_ATTEMPTS` times in all.
+/// after a doubling wait, at most `BATCH_ATTEMPTS` times in all; keys still left are
+/// `Throttled`, as only capacity leaves them that long (the 16 MB limit makes progress).
 async fn until_processed<R, RF, S, SF>(
     mut keys: Vec<Item>,
     request: R,
@@ -772,10 +773,7 @@ where
             wait *= 2;
         }
     }
-    Err(StoreError::Other(format!(
-        "{} keys still unprocessed after {BATCH_ATTEMPTS} batch reads",
-        keys.len()
-    )))
+    Err(StoreError::Throttled)
 }
 
 #[cfg(test)]
@@ -869,9 +867,9 @@ mod tests {
     }
 
     /// Given batch reads that never process a key, then after 5 requests and waits of
-    /// 50, 100, 200 and 400 ms the read fails.
+    /// 50, 100, 200 and 400 ms the read is refused as throttled, which a caller retries.
     #[tokio::test]
-    async fn keys_still_unprocessed_after_the_last_attempt_are_an_error() {
+    async fn keys_still_unprocessed_after_the_last_attempt_are_throttled() {
         let requests = RefCell::new(0);
         let waits = RefCell::new(Vec::new());
         let request = |keys: Vec<Item>| {
@@ -883,7 +881,7 @@ mod tests {
             async {}
         };
         let found = until_processed(vec![item("a")], request, sleep).await;
-        assert!(matches!(found, Err(StoreError::Other(_))), "{found:?}");
+        assert_eq!(found, Err(StoreError::Throttled));
         assert_eq!(requests.into_inner(), 5);
         let ms = [50, 100, 200, 400].map(Duration::from_millis);
         assert_eq!(waits.into_inner(), ms.to_vec());

@@ -1346,10 +1346,14 @@ async fn a_batch_read_over_16_mb_returns_every_vertex() {
         add_v(&client, &table, &big).await.unwrap();
     }
 
-    let keys = ids.iter().map(|id| vertex_key(&v(id))).collect();
-    let mut found = get_vertices(&client, &table, keys, Read::Strong)
-        .await
-        .unwrap();
+    let keys: Vec<Key> = ids.iter().map(|id| vertex_key(&v(id))).collect();
+    // A strong read of 19.5 MB can outrun a new real table's read capacity.
+    let mut found = loop {
+        match get_vertices(&client, &table, keys.clone(), Read::Strong).await {
+            Err(StoreError::Throttled) => tokio::time::sleep(Duration::from_millis(200)).await,
+            found => break found.unwrap(),
+        }
+    };
     found.sort_by(|(a, _), (b, _)| a.cmp(b));
     let expected: Vec<Key> = ids.iter().map(|id| vertex_key(&v(id))).collect();
     assert_eq!(
