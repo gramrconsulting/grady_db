@@ -957,7 +957,7 @@ async fn formulas_referencing_a_sensor_are_found() {
     let expected_nodes = vids(referencing(&sensor).iter().map(|f| pk(f)));
 
     let (by_formula, by_node) = (Calls::default(), Calls::default());
-    let back = Traversal::v([vid(&sensor)]).in_(label("references"));
+    let back = Traversal::v_unchecked([vid(&sensor)]).in_(label("references"));
     let found_formulas = sorted(run!(traversal::ids, &back, client, &by_formula));
     let owners = back.in_(label("has_formula"));
     let found_nodes = sorted(run!(traversal::ids, &owners, client, &by_node));
@@ -1111,7 +1111,8 @@ async fn sub_meter_chains_are_followed() {
     let expected = vids(under);
 
     let calls = Calls::default();
-    let walk = Traversal::v([vid(&main)]).repeat_emit(|b| b.in_(label("sub_meter_of")), 9);
+    let walk =
+        Traversal::v_unchecked([vid(&main)]).repeat_emit(|b| b.in_(label("sub_meter_of")), 9);
     let found = sorted(run!(traversal::ids, &walk, client, &calls));
 
     assert_eq!(found, expected);
@@ -1153,7 +1154,7 @@ async fn sensors_of_a_node_ordered_by_name_are_limited() {
     let expected: Vec<Value> = names.into_iter().take(3).map(Value::Str).collect();
 
     let calls = Calls::default();
-    let first = Traversal::v([vid(&node)])
+    let first = Traversal::v_unchecked([vid(&node)])
         .out(label("has_sensor"))
         .order(key("name"), Order::Asc)
         .limit(3);
