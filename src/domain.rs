@@ -63,11 +63,14 @@ impl PropertyKey {
 }
 
 // shortcut: no floats, a DynamoDB number would not round-trip to Int or Float; add a variant when needed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Ordered totally, for sorting values of mixed types: by type first (bool, then integer, then
+/// string, Gremlin's type order), then by value: false before true, integers numerically,
+/// strings byte-wise. The variant order defines the type order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {
-    Str(String),
-    Int(i64),
     Bool(bool),
+    Int(i64),
+    Str(String),
 }
 
 pub type Properties = BTreeMap<PropertyKey, Value>;
@@ -241,6 +244,35 @@ mod tests {
         assert!(Eq(Value::Bool(true)).test(&Value::Bool(true)));
         assert!(Neq(Value::Bool(true)).test(&Value::Bool(false)));
         assert!(!Gt(Value::Bool(false)).test(&Value::Bool(true)));
+    }
+
+    /// Given values of every type, when sorted, then bools come first (false before true),
+    /// then integers in numeric order, then strings in byte order.
+    #[test]
+    fn values_are_ordered_by_type_then_value() {
+        let s = |x: &str| Value::Str(x.into());
+        let mut values = vec![
+            s("a"),
+            Value::Int(10),
+            Value::Bool(true),
+            s("Z"),
+            Value::Int(-3),
+            s("10"),
+            Value::Bool(false),
+            Value::Int(9),
+        ];
+        values.sort();
+        let expected = vec![
+            Value::Bool(false),
+            Value::Bool(true),
+            Value::Int(-3),
+            Value::Int(9),
+            Value::Int(10),
+            s("10"),
+            s("Z"),
+            s("a"),
+        ];
+        assert_eq!(values, expected);
     }
 
     #[test]
