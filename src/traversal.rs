@@ -1773,8 +1773,9 @@ where
 
 /// Runs `traversal` and returns the ids of the vertices it ends on. `query_edges_fn` is the
 /// storage closure of `logic::edges`; `get_vertices_fn` takes at most 100 distinct vertex
-/// keys and returns the records of those that exist, each with its key. Both are called many
-/// times, never with no key. `query_prefix_fn` returns every key under a prefix (all of the
+/// keys and returns the records of those that exist, each with its key; `get_edges_fn` takes at
+/// most 100 distinct edge item keys and returns the items that exist, for hops by key. All
+/// three are called many times, never with no key. `query_prefix_fn` returns every key under a prefix (all of the
 /// partition for an empty one): for an index start and once per vertex of a `descendants`
 /// step. `query_range_fn` returns every key of a [`KeyRange`], called at most once, for a
 /// range start.

@@ -109,7 +109,7 @@ Every repeat has a bound, so there is no unbounded walk. The body is a `Body` cl
 
 ## Terminals
 
-All terminals are `async` functions in `traversal` taking `&Traversal<..>` and the four ports. None reads more than the steps need, except where noted.
+All terminals are `async` functions in `traversal` taking `&Traversal<..>` and the five ports. None reads more than the steps need, except where noted.
 
 | Terminal | On | Returns | Extra cost |
 |---|---|---|---|
