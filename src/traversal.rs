@@ -131,6 +131,33 @@ impl Body {
 }
 
 impl<At> Traversal<At> {
+    /// Keeps one traverser at each vertex, or at each edge (source, label, target).
+    pub fn dedup(self) -> Self {
+        self.then(Step::Dedup)
+    }
+
+    /// Keeps `n` traversers, unspecified which. Steps before it still read everything they match.
+    pub fn limit(self, n: usize) -> Self {
+        self.then(Step::Limit(n))
+    }
+
+    /// Keeps the vertices, or edges, with this label.
+    pub fn has_label(self, label: Label) -> Self {
+        self.then(Step::HasLabel(label))
+    }
+
+    /// Keeps the vertices, or edges, whose property `key` equals `value`; one without the key is
+    /// dropped. On edges it reads nothing: their properties came with them.
+    pub fn has(self, key: PropertyKey, value: Value) -> Self {
+        self.then(Step::Has(key, value))
+    }
+
+    /// Keeps the vertices, or edges, whose property `key` satisfies `predicate`; one without the
+    /// key is dropped, also for `Neq`. On edges it reads nothing: their properties came with them.
+    pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
+        self.then(Step::HasWhere(key, predicate))
+    }
+
     fn then(mut self, step: Step) -> Self {
         self.stages.push(Stage::Step(step));
         self
@@ -241,32 +268,6 @@ impl Traversal {
     /// Moves onto the outgoing and incoming edges; a self-loop is reached twice, once per direction.
     pub fn both_e(self, label: impl Into<Option<Label>>) -> Traversal<OnEdge> {
         self.to(Step::Edges(BOTH, label.into()))
-    }
-
-    /// Keeps one traverser at each vertex.
-    pub fn dedup(self) -> Self {
-        self.then(Step::Dedup)
-    }
-
-    /// Keeps `n` traversers, unspecified which. Steps before it still read everything they match.
-    pub fn limit(self, n: usize) -> Self {
-        self.then(Step::Limit(n))
-    }
-
-    /// Keeps vertices with this label.
-    pub fn has_label(self, label: Label) -> Self {
-        self.then(Step::HasLabel(label))
-    }
-
-    /// Keeps vertices whose property `key` equals `value`; a vertex without the key is dropped.
-    pub fn has(self, key: PropertyKey, value: Value) -> Self {
-        self.then(Step::Has(key, value))
-    }
-
-    /// Keeps vertices whose property `key` satisfies `predicate`; a vertex without the key is
-    /// dropped, also for `Neq`.
-    pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
-        self.then(Step::HasWhere(key, predicate))
     }
 }
 
@@ -427,6 +428,9 @@ where
     GF: Future<Output = Result<Option<Record>, StoreError>>,
 {
     use Frontier::{Edges, Vertices};
+    let keep = |edges: Vec<EdgeAt>, test: &dyn Fn(&EdgeWithProperties) -> bool| {
+        Edges(edges.into_iter().filter(|(e, _)| test(e)).collect())
+    };
     let ends = |edges: Vec<EdgeAt>, end: fn(EdgeAt) -> VertexId| {
         Vertices(edges.into_iter().map(end).collect())
     };
@@ -458,6 +462,26 @@ where
             ids.truncate(*n);
             Vertices(ids)
         }
+        (Step::Dedup, Edges(edges)) => {
+            let mut seen = HashSet::new();
+            Edges(
+                edges
+                    .into_iter()
+                    .filter(|(e, _)| seen.insert(e.edge.clone()))
+                    .collect(),
+            )
+        }
+        (Step::Limit(n), Edges(mut edges)) => {
+            edges.truncate(*n);
+            Edges(edges)
+        }
+        (Step::HasLabel(label), Edges(edges)) => keep(edges, &|e| e.edge.label == *label),
+        (Step::Has(key, value), Edges(edges)) => {
+            keep(edges, &|e| e.properties.get(key) == Some(value))
+        }
+        (Step::HasWhere(key, predicate), Edges(edges)) => keep(edges, &|e| {
+            e.properties.get(key).is_some_and(|x| predicate.test(x))
+        }),
         (Step::HasLabel(label), Vertices(ids)) => {
             Vertices(filter(ids, cache, get_vertex_fn, |v| v.label == *label).await?)
         }
@@ -1806,5 +1830,143 @@ mod tests {
         let past_dave = start(&["dave"]).out_e(None).other_v().in_e(None).out_v();
         assert_eq!(store.ids(past_dave).await, Vec::<String>::new());
         assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+    }
+
+    /// Given the knows edges from everyone: alice to bob since 2019, to carol since 2021 and
+    /// close, bob to dave since 2022, carol to dave since the text "2020", eve to eve since
+    /// 2020, when has(key, value) filters them, then only an equal value of the same type
+    /// matches; alice likes dave, without since, never does.
+    #[tokio::test]
+    async fn has_keeps_edges_whose_property_equals_the_value() {
+        let store = Store::new();
+        let everyone = || start(&["alice", "bob", "carol", "dave", "eve"]);
+        let knowing = || everyone().out_e(knows());
+        assert_eq!(
+            store
+                .edge_names(knowing().has(since(), Value::Int(2020)))
+                .await,
+            vec!["eve knows eve"]
+        );
+        assert_eq!(
+            store
+                .edge_names(knowing().has(since(), Value::Str("2020".into())))
+                .await,
+            vec!["carol knows dave"]
+        );
+        let close = PropertyKey::parse("close").unwrap();
+        assert_eq!(
+            store
+                .edge_names(knowing().has(close, Value::Bool(true)))
+                .await,
+            vec!["alice knows carol"]
+        );
+        assert_eq!(
+            store
+                .edge_names(everyone().out_e(None).has(since(), Value::Int(2019)))
+                .await,
+            vec!["alice knows bob"]
+        );
+    }
+
+    /// Given the same edges, when has_where filters on since, then the text "2020" never
+    /// compares with an integer, Neq included, and alice likes dave, without since, is dropped.
+    #[tokio::test]
+    async fn has_where_keeps_edges_whose_property_satisfies_the_predicate() {
+        use Predicate::*;
+        let store = Store::new();
+        let edges = || start(&["alice", "bob", "carol", "dave", "eve"]).out_e(None);
+        assert_eq!(
+            store
+                .edge_names(edges().has_where(since(), Gte(Value::Int(2020))))
+                .await,
+            vec!["alice knows carol", "bob knows dave", "eve knows eve"]
+        );
+        assert_eq!(
+            store
+                .edge_names(edges().has_where(since(), Neq(Value::Int(2019))))
+                .await,
+            vec!["alice knows carol", "bob knows dave", "eve knows eve"]
+        );
+        assert_eq!(
+            store
+                .edge_names(edges().has_where(since(), Lt(Value::Str("2021".into()))))
+                .await,
+            vec!["carol knows dave"]
+        );
+    }
+
+    /// Given alice knows bob and carol and likes dave, when has_label filters her edges,
+    /// then only edges of that label remain.
+    #[tokio::test]
+    async fn has_label_keeps_edges_of_that_label() {
+        let store = Store::new();
+        let edges = || start(&["alice"]).out_e(None);
+        assert_eq!(
+            store.edge_names(edges().has_label(label("likes"))).await,
+            vec!["alice likes dave"]
+        );
+        assert_eq!(
+            store.edge_names(edges().has_label(knows())).await,
+            vec!["alice knows bob", "alice knows carol"]
+        );
+    }
+
+    /// Given alice's three edges, when filters on label and properties follow, then the
+    /// alice knows bob edge is found with the one query for alice and no vertex read beyond her.
+    #[tokio::test]
+    async fn edge_filters_make_no_storage_call() {
+        let store = Store::new();
+        let filtered = start(&["alice"])
+            .out_e(None)
+            .has_label(knows())
+            .has(since(), Value::Int(2019))
+            .has_where(since(), Predicate::Gt(Value::Int(0)));
+        assert_eq!(store.edge_names(filtered).await, vec!["alice knows bob"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+    }
+
+    /// Given eve's self-loop is reached in both directions, and bob's and carol's edges to dave
+    /// twice each (dave is reached once from bob and once from carol), when dedup follows,
+    /// then each edge stays once.
+    #[tokio::test]
+    async fn dedup_keeps_one_traverser_at_each_edge() {
+        let store = Store::new();
+        let looped = start(&["eve"]).both_e(None);
+        assert_eq!(
+            store.edge_names(looped.dedup()).await,
+            vec!["eve knows eve"]
+        );
+        let into_dave = start(&["bob", "carol"]).out_e(knows()).in_v().in_e(knows());
+        assert_eq!(
+            store.edge_names(into_dave.clone()).await,
+            vec![
+                "bob knows dave",
+                "bob knows dave",
+                "carol knows dave",
+                "carol knows dave"
+            ]
+        );
+        assert_eq!(
+            store.edge_names(into_dave.dedup()).await,
+            vec!["bob knows dave", "carol knows dave"]
+        );
+    }
+
+    /// Given alice has three outgoing edges, when the limit is 2, then two of the three come
+    /// back; 0 keeps none and 9 keeps all.
+    #[tokio::test]
+    async fn limit_keeps_that_many_edge_traversers() {
+        let store = Store::new();
+        let edges = || start(&["alice"]).out_e(None);
+        let all = ["alice knows bob", "alice knows carol", "alice likes dave"];
+        let two = store.edge_names(edges().limit(2)).await;
+        assert_eq!(two.len(), 2);
+        assert!(two.iter().all(|e| all.contains(&e.as_str())));
+        assert_ne!(two[0], two[1]);
+        assert_eq!(
+            store.edge_names(edges().limit(0)).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(store.edge_names(edges().limit(9)).await, all);
     }
 }
