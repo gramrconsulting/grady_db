@@ -329,18 +329,17 @@ pub async fn query_edges(
     prefix: Key,
 ) -> Result<Vec<EdgeItem>, StoreError> {
     let items = query_items(prefix_query(client, table, prefix)).await?;
-    items
-        .iter()
-        .map(|item| {
-            let properties = item.get("props").and_then(props_of);
-            let properties = properties
-                .ok_or_else(|| StoreError::Other(format!("malformed edge item: {item:?}")))?;
-            Ok(EdgeItem {
-                key: key_of(item)?,
-                properties,
-            })
-        })
-        .collect()
+    items.iter().map(edge_item_of).collect()
+}
+
+fn edge_item_of(item: &Item) -> Result<EdgeItem, StoreError> {
+    let properties = item.get("props").and_then(props_of);
+    let properties =
+        properties.ok_or_else(|| StoreError::Other(format!("malformed edge item: {item:?}")))?;
+    Ok(EdgeItem {
+        key: key_of(item)?,
+        properties,
+    })
 }
 
 /// Every key in the partition whose sort key lies in the range, across all pages.
@@ -651,6 +650,26 @@ pub async fn get_vertices(
     table: &str,
     keys: Vec<Key>,
 ) -> Result<Vec<(Key, Record)>, StoreError> {
+    let items = batch_get(client, table, keys).await?;
+    items
+        .iter()
+        .map(|item| Ok((key_of(item)?, record_of(item)?)))
+        .collect()
+}
+
+/// The edge items at `keys` that exist, with their properties: one BatchGetItem (at most 100
+/// distinct keys), eventually consistent, with unprocessed keys requested again.
+pub async fn get_edges(
+    client: &Client,
+    table: &str,
+    keys: Vec<Key>,
+) -> Result<Vec<EdgeItem>, StoreError> {
+    let items = batch_get(client, table, keys).await?;
+    items.iter().map(edge_item_of).collect()
+}
+
+/// The items at `keys` that exist, read as `until_processed` describes.
+async fn batch_get(client: &Client, table: &str, keys: Vec<Key>) -> Result<Vec<Item>, StoreError> {
     let sleep = (client.config().sleep_impl())
         .ok_or_else(|| StoreError::Other("the client has no sleep implementation".into()))?;
     let request = |keys: Vec<Item>| async move {
@@ -668,11 +687,7 @@ pub async fn get_vertices(
         ))
     };
     let keys = keys.into_iter().map(key_item).collect();
-    let items = until_processed(keys, request, |wait| sleep.sleep(wait)).await?;
-    items
-        .iter()
-        .map(|item| Ok((key_of(item)?, record_of(item)?)))
-        .collect()
+    until_processed(keys, request, |wait| sleep.sleep(wait)).await
 }
 
 /// The items `request` finds for `keys`, requesting the keys it leaves unprocessed again

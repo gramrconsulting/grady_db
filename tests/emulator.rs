@@ -13,13 +13,13 @@ use graph_ddb::domain::{
     Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
-    delete_edge, delete_vertex as db_delete_vertex, get_vertex as db_get_vertex, get_vertices,
-    put_edge, put_vertex, query_edges, query_prefix, query_range, update_edge as db_update_edge,
-    update_vertex as db_update_vertex,
+    delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
+    get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
+    update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
 use graph_ddb::keys::{
-    EdgeWrite, Key, Place, VertexDelete, VertexUpdate, closure_prefix, edge_key, range_key,
-    vertex_key,
+    EdgeItem, EdgeWrite, Key, Place, VertexDelete, VertexUpdate, closure_prefix, edge_key,
+    range_key, vertex_key,
 };
 use graph_ddb::logic::{
     GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
@@ -1297,6 +1297,49 @@ async fn a_batch_read_over_16_mb_returns_every_vertex() {
     for (_, record) in &found {
         assert_eq!(record.properties.get(key("blob").as_str()), Some(&blob));
     }
+}
+
+/// Given alice knows bob since 2019 and likes herself, in DynamoDB, when one batch reads both
+/// items of the first edge, the self-loop's out-item and 97 keys of edges that do not exist,
+/// then the three items come back with their properties and the missing keys are left out.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn edge_items_are_read_by_key_in_one_batch() {
+    let (client, table) = people("edge-batch").await;
+    let knows = edge("alice", "knows", "bob");
+    let since = props(&[("since", Value::Int(2019))]);
+    add_with(&client, &table, &knows, &since).await.unwrap();
+    let likes = edge("alice", "likes", "alice");
+    add(&client, &table, &likes).await.unwrap();
+
+    let mut keys = vec![
+        edge_key(Direction::Out, &knows),
+        edge_key(Direction::In, &knows),
+        edge_key(Direction::Out, &likes),
+    ];
+    let missing =
+        (0..97).map(|i| edge_key(Direction::Out, &edge("alice", "knows", &format!("x{i:02}"))));
+    keys.extend(missing);
+    let mut found = get_edges(&client, &table, keys.clone()).await.unwrap();
+    found.sort_by(|a, b| a.key.cmp(&b.key));
+
+    let with = |key: &Key, properties: &[(&str, Value)]| EdgeItem {
+        key: key.clone(),
+        properties: (properties.iter())
+            .map(|(k, value)| (key_name(k), value.clone()))
+            .collect(),
+    };
+    let mut expected = vec![
+        with(&keys[0], &[("since", Value::Int(2019))]),
+        with(&keys[1], &[("since", Value::Int(2019))]),
+        with(&keys[2], &[]),
+    ];
+    expected.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(found, expected);
+}
+
+fn key_name(k: &str) -> String {
+    key(k).as_str().to_owned()
 }
 
 /// Given 250 people, each with their number, in DynamoDB, when the vertices terminal returns
