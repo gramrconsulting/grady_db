@@ -8,7 +8,7 @@
 
 - **Works from short-lived and long-lived callers.** Lambda has no warm cache, so nothing may depend on a warm cache or a background process.
 - **No transactor.** No single serial writer as in Datomic. Writers are independent and use DynamoDB's conditional writes and transactions where atomicity is needed.
-- **Eventual consistency is acceptable on reads.** So GSIs and stream-maintained items are allowed on read paths. All current reads are eventually consistent; write conditions catch stale reads.
+- **Eventual consistency is acceptable on reads.** So GSIs and stream-maintained items are allowed on read paths. Queries read eventually consistently. The read a conditional write is computed from reads strongly (provisional, below): a stale one there refuses a vertex just written, and in `remove_edge` can even skip the detach, which no write condition catches.
 - **The library does not manage tables.** The caller creates the table (string `pk` and `sk`). The tests create their own.
 - **Futures are `Send`.** Every async function returns a `Send` future when the storage closures and their futures are, and `Graph` is `Send + Sync`, so queries run inside `tokio::spawn` on a multi-threaded runtime and an `Arc<Graph>` serves an ordinary async service. The core still runs on non-`Send` closures (the unit-test fakes use `RefCell`). The library depends on no runtime; tokio is a dev-dependency.
 - **Storage is injected as closures.** `logic` and `traversal` are pure and take async closures; only `dynamodb` names the AWS SDK. Unit tests run on in-memory closures, with no mocks and no storage trait.
@@ -19,7 +19,7 @@
 - **`add_edge` requires both vertices to exist**, checked in the edge's transaction: the degree updates carry the existence condition.
 - **A degree counter on each vertex** counts its edge items, updated in the edge's transaction, so `delete_vertex` can require zero edges atomically.
 - **No cascade on `delete_vertex`.** The caller removes edges first: a cascade over more than 100 items cannot be atomic.
-- **Optimistic writes.** `update_vertex` and `delete_vertex` read, then write conditioned on the read revision. A stale revision and a DynamoDB `TransactionConflict` are both `GraphError::Conflict`: nothing was written, read again and retry. A failed condition wins over a conflict.
+- **Optimistic writes.** `update_vertex` and `delete_vertex` read (strongly consistent), then write conditioned on the read revision. A stale revision and a DynamoDB `TransactionConflict` are both `GraphError::Conflict`: nothing was written, read again and retry. A failed condition wins over a conflict.
 - **`update_vertex` changes properties only**; label and id are immutable. Only properties whose value changes get new index items. The 100-operation check runs before any call, so it uses an upper bound (1 + 2 per declared index kind per changed key).
 - **Edge properties** are stored on both edge items, so one query returns edges with properties in either direction. `update_edge` writes each changed property on its own with no read, so concurrent updates of different properties all survive.
 - **Vertex ids are any non-empty text**, because ids come from data. The key layer escapes them.
@@ -60,7 +60,7 @@
 
 ### Declared trees
 
-- the names `Trees`, `Tree`, `TreeName`, `Parent`, `Place`, `Attach`, `Detach`, `TreeParentExists`, `TreeHasChildren` (attach and detach alike), `TreeLoop`, `closure_key`, `closure_prefix`, `descendant_from_closure_key`, `Ancestry`; the `T#` prefix and 3-digit depth; ancestors stored as one `#`-joined string (a string equality is the guard condition) rather than a list; flat `up#<tree>`/`kids#<tree>` attributes rather than a map (no parent map has to exist for `SET`, and old vertices need no migration); refusals decided from the (eventually consistent) read, the transaction's conditions only guarding against change (`Conflict`); an edge label matching several declared trees attaches in each; `has_formula` left out of the hierarchy test's node tree.
+- the names `Trees`, `Tree`, `TreeName`, `Parent`, `Place`, `Attach`, `Detach`, `TreeParentExists`, `TreeHasChildren` (attach and detach alike), `TreeLoop`, `closure_key`, `closure_prefix`, `descendant_from_closure_key`, `Ancestry`; the `T#` prefix and 3-digit depth; ancestors stored as one `#`-joined string (a string equality is the guard condition) rather than a list; flat `up#<tree>`/`kids#<tree>` attributes rather than a map (no parent map has to exist for `SET`, and old vertices need no migration); refusals decided from the (strongly consistent) read, the transaction's conditions only guarding against change (`Conflict`); an edge label matching several declared trees attaches in each; `has_formula` left out of the hierarchy test's node tree.
 - `nearest` as the way to expose distance (rather than an ordered `ancestors` with `limit`), the names `ancestors`, `descendants`, `nearest`, `descend`; no depth bound on `descendants` (the depth is in the sort key, so a bound is a filter or, with a label, a range: add it when a query needs it) and no `parent`/`children` steps (children is the one-query hop over the tree's labels; no query needed `parent` so far); `Cache` as a struct of vertices and ancestries.
 
 ### Vertex writes
@@ -81,7 +81,7 @@
 
 ### Batch vertex reads
 
-- the port returns tuples, not a named item type; `logic::get_vertices` is `pub(crate)` (the traversal's only); keys returned but not requested are ignored; 5 attempts with 50 ms doubling (750 ms of waits at most); the waits use the client's own sleep implementation (`config().sleep_impl()`), and a client without one is refused with a storage error; the names `get_vertices`, `BATCH_SIZE`, `BATCH_ATTEMPTS`, `BATCH_BACKOFF`, `until_processed`, `record_of`.
+- the port returns tuples, not a named item type; `logic::get_vertices` is `pub(crate)` (the traversal's only); keys returned but not requested are ignored; 5 attempts with 50 ms doubling (750 ms of waits at most), keys still unprocessed then reported as `Throttled`; the waits use the client's own sleep implementation (`config().sleep_impl()`), and a client without one is refused with a storage error; the names `get_vertices`, `BATCH_SIZE`, `BATCH_ATTEMPTS`, `BATCH_BACKOFF`, `until_processed`, `record_of`.
 
 ### Traversal ports, types and names
 
@@ -125,3 +125,12 @@
 
 - the fan-out of `load`, `expand`, `between` and `descend` goes through one helper, `bounded`: it collects the inputs first (batch keys are copied before the first call rather than as each starts) and polls at most `CONCURRENCY` futures in a `FuturesUnordered`, starting the next as one finishes, instead of `stream::iter(..).map(..).buffer_unordered(n)`, whose closures over borrowed items the compiler cannot prove `Send`; no future is boxed. Same calls, batches and early exit on the first error.
 - the proof as tests: `every_future_of_the_handle_is_send` (each write and terminal, on vertex and edge queries, and `Graph`/`Storage` being `Send + Sync`), `terminals_over_send_closures_are_send`, `operations_over_send_closures_are_send`, and two runtime tests spawning four queries on a 4-worker runtime, `queries_run_in_spawned_tasks` (memory) and `queries_run_in_spawned_tasks_over_the_table` (emulator).
+
+### Read consistency
+
+- `keys::Read` (`Eventual`, `Strong`) rather than a bool. Every adapter read takes one; the `get_vertex` and `get_vertices` ports take `(key or keys, Read)` instead of a second pair of ports, and `dynamodb::storage` binds the other read ports to `Eventual`. `logic` is unchanged: its docs require the read before a write to be strongly consistent, and the handle passes `Read::Strong` there and `Read::Eventual` in queries, `get_vertex` included. `Memory` reads every write, so it ignores `Read`.
+- Why strong rather than catching staleness in the conditions: a stale read of the child in `remove_edge` skips the detach and the transaction checks nothing about it (the edge goes, the child stays in the tree); stale reads elsewhere refuse wrongly (`VertexMissing`, `TreeParentExists`, `TreeHasChildren`). Measured on real DynamoDB: 0 stale reads in 960 eventually consistent reads right after an attach, so the cost is paid for a rare case; the observed intermittent failure was throttling.
+- The adapter tests read strongly, so an assertion right after a write cannot lag; the handle's tests, whose queries read eventually by design, assert with `assert_eventually` (same expected value, at most 10 reads 200 ms apart). Test writes retry `Throttled` (`unthrottled`, `retrying`); `write_all` also resends a throttled batch.
+- `#[allow(clippy::type_complexity)]` on the `get_vertices` port rather than a new type alias.
+- Not closed, as it needs no stale read: `remove_edge` decides from its read whether the child hangs under the edge, and the delete has no condition on it, so an edge removed and re-added with the tree declared between the read and the write leaves the child attached (a `shortcut` in `detaching`).
+- Keys still unprocessed after the 5 batch requests are `Throttled` rather than a storage error: only capacity leaves keys unprocessed that long.

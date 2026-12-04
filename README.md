@@ -466,13 +466,13 @@ async fn main() {
 
 ## Cost model
 
-Each operation is a fixed number of DynamoDB requests; nothing scans.
+Each operation is a fixed number of DynamoDB requests; nothing scans. Queries read eventually consistently; a strongly consistent read, which a write's read is, costs twice the read units.
 
 | Operation | Requests |
 |---|---|
 | `add_vertex` | 1 write (a transaction if the vertex has index items) |
-| `update_vertex`, `delete_vertex` | 1 read + 1 transaction |
-| `add_edge`, `remove_edge` | 1 transaction, plus 1 batch read when the edge is in a declared tree |
+| `update_vertex`, `delete_vertex` | 1 strongly consistent read + 1 transaction |
+| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree |
 | `update_edge` | 1 transaction, no read |
 | `logic::edges` | 1 query (all pages) |
 
@@ -501,7 +501,7 @@ Write amplification:
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, and all descendants of one ancestor are each one partition. A popular value or a big hub can throttle: attaching 1,200 leaves under one hub throttled a new table.
 - **No backfill.** Indexes and trees know only what was written while they were declared. Pass the same declarations everywhere.
 - **Int vs float.** Integers and floats are separate types: predicates and indexes never match one against the other.
-- **Eventual consistency.** All reads are eventually consistent. A traversal may miss a write made a moment ago; conditional writes catch stale reads as `Conflict`.
+- **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
 - **Re-added vertices** restart at revision 0, so a write based on a read made before a delete and re-add can still succeed.
 - **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
 

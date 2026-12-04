@@ -17,7 +17,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 
 - Ports, in the order every terminal takes them:
   - `query_edges_fn` (`Fn(Key)`): every hop. Adapter: `dynamodb::query_edges`.
-  - `get_vertices_fn` (`Fn(Vec<Key>)`): batch vertex reads, at most 100 keys. Adapter: `dynamodb::get_vertices`.
+  - `get_vertices_fn` (`Fn(Vec<Key>)`): batch vertex reads, at most 100 keys. Adapter: `dynamodb::get_vertices` with `Read::Eventual` (every adapter read takes a `Read`; the handle's queries read eventually).
   - `get_edges_fn` (`Fn(Vec<Key>)`): batch edge item reads for hops by key, at most 100 distinct keys, returning the items that exist. Adapter: `dynamodb::get_edges`.
   - `query_prefix_fn` (`Fn(Key)`): the equality-index start and each `descendants` query. Adapter: `dynamodb::query_prefix`.
   - `query_range_fn` (`FnOnce(KeyRange)`): the range-index start only. Adapter: `dynamodb::query_range`.

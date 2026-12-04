@@ -92,7 +92,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 
 - Attach (`add_edge` of an edge whose label is in a declared tree): both ends are read first (one BatchGetItem). The child's update sets `up#<tree>` under the condition that it has no `up#<tree>` and no or zero `kids#<tree>`. The parent's update adds 1 to `kids#<tree>` under the condition that its `up#<tree>` is as read (or absent). One closure item per ancestor of the child, the parent included. Operations: 2 edge items + 2 vertex updates + one per ancestor, so a vertex may be at most 96 levels below its root.
 - Detach (`remove_edge` of the edge through which the child hangs under the parent): the child is read first. The child's update removes `up#<tree>` under the condition that it is as read and the child has no children; the parent's update adds -1 to `kids#<tree>`. Its closure items are deleted.
-- A failed tree condition (the read went stale) is `Conflict`.
+- A failed tree condition (a vertex changed since the read) is `Conflict`.
 
 ### How refusals are told apart
 
@@ -103,10 +103,12 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 
 | Read | DynamoDB request |
 |---|---|
-| one vertex (`get_vertex`, before `update_vertex`/`delete_vertex`) | GetItem, eventually consistent |
-| many vertices (traversals, tree checks) | BatchGetItem of at most 100 keys, eventually consistent; unprocessed keys requested again, at most 5 requests with waits from 50 ms doubling |
+| one vertex (`get_vertex`, before `update_vertex`/`delete_vertex`) | GetItem, strongly consistent before a write, eventually in a query |
+| many vertices (traversals, tree checks) | BatchGetItem of at most 100 keys, strongly consistent for the tree checks of `add_edge`/`remove_edge`, eventually in traversals; unprocessed keys requested again, at most 5 requests with waits from 50 ms doubling, then `Throttled` |
 | edges known by both ends (hops by key) | BatchGetItem of at most 100 edge item keys (`O#` or `I#` item in the traversed vertex's partition), eventually consistent, retried as vertex batches |
 | a vertex's edges | Query `pk = V#<id> AND begins_with(sk, <O\|I>#[<label>[#]])`, all pages |
 | an equality index start | Query `pk = P#... AND begins_with(sk, V#)`, all pages |
 | a range index start | Query `pk = R#...` with `BETWEEN`, `>=` or `<=` on `sk`, all pages |
 | a tree's descendants | Query `pk = T#<tree>#<ancestor>`, with `begins_with(sk, <label>#)` for one label, all pages |
+
+Every adapter read takes a `keys::Read`: `Strong` sets `ConsistentRead` and costs twice the read units of `Eventual`. The handle reads strongly only where a write is computed from the read.
