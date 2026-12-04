@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 aws-sdk-dynamodb = "1.141.0"
+futures-util = "0.3.34"
 thiserror = "2.0.21"
 
 [dev-dependencies]
