@@ -20,13 +20,13 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 pub use crate::domain::Labels;
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, Properties, PropertyKey,
-    Select, Value, Vertex, VertexId,
+    Select, TreeName, Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeItem, Key, KeyRange, Record, edge_label_prefix, edge_prefix, index_prefix, range_of,
     vertex_from_index_key, vertex_from_range_key,
 };
-use crate::logic::{self, GraphError, StoreError, get_vertices, storage};
+use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
 /// Storage calls in flight at once while a frontier is expanded or loaded.
 const CONCURRENCY: usize = 16;
@@ -86,6 +86,8 @@ enum Step {
     Union(Vec<Vec<Step>>),
     SimplePath,
     Order(PropertyKey, Order),
+    /// From each vertex to each of its ancestors in the tree.
+    Ancestors(TreeName),
 }
 
 /// Whether an edge step adds the edge to the path: `out_e` does, `out` adds only the vertex
@@ -351,6 +353,11 @@ impl Body {
     pub fn both_e(self, labels: impl Into<Labels>) -> Body<OnEdge> {
         self.to(Step::Edges(BOTH, labels.into(), EdgeInPath::Added))
     }
+
+    /// Moves to each ancestor in `tree` (see [`Traversal::ancestors`]).
+    pub fn ancestors(self, tree: TreeName) -> Self {
+        self.then(Step::Ancestors(tree))
+    }
 }
 
 impl Body<OnEdge> {
@@ -604,6 +611,14 @@ impl Traversal {
     pub fn both_e(self, labels: impl Into<Labels>) -> Traversal<OnEdge> {
         self.to(Step::Edges(BOTH, labels.into(), EdgeInPath::Added))
     }
+
+    /// Moves each traverser to each of its vertex's ancestors in the declared tree `tree`, as
+    /// stored on the vertex: no edge query, only the vertex read (through the per-run cache).
+    /// A vertex with no parent there, or that does not exist, yields nothing. The path records
+    /// only the ancestor reached.
+    pub fn ancestors(self, tree: TreeName) -> Self {
+        self.then(Step::Ancestors(tree))
+    }
 }
 
 impl Traversal<OnEdge> {
@@ -774,8 +789,14 @@ impl Frontier {
     }
 }
 
-/// Vertices read during one run; `None` for an id with no vertex.
-type Cache = HashMap<VertexId, Option<Vertex>>;
+/// Vertices read during one run.
+#[derive(Default)]
+struct Cache {
+    /// `None` for an id with no vertex.
+    vertices: HashMap<VertexId, Option<Vertex>>,
+    /// The ancestors of each vertex read, in each tree where it has a parent.
+    ancestors: HashMap<VertexId, Ancestry>,
+}
 
 fn distinct<'a>(ids: impl IntoIterator<Item = &'a VertexId>) -> Vec<&'a VertexId> {
     let mut ids: Vec<&VertexId> = ids.into_iter().collect();
@@ -795,14 +816,20 @@ where
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
     let missing: Vec<&VertexId> = (distinct(ids).into_iter())
-        .filter(|id| !cache.contains_key(*id))
+        .filter(|id| !cache.vertices.contains_key(*id))
         .collect();
-    let read: Vec<Vec<(VertexId, Option<Vertex>)>> = stream::iter(missing.chunks(BATCH_SIZE))
+    let read: Vec<Vec<_>> = stream::iter(missing.chunks(BATCH_SIZE))
         .map(|batch| get_vertices(batch, get_vertices_fn))
         .buffer_unordered(CONCURRENCY)
         .try_collect()
         .await?;
-    cache.extend(read.into_iter().flatten());
+    for (id, found) in read.into_iter().flatten() {
+        let (vertex, ancestry) = found.unzip();
+        cache
+            .ancestors
+            .insert(id.clone(), ancestry.unwrap_or_default());
+        cache.vertices.insert(id, vertex);
+    }
     Ok(())
 }
 
@@ -873,7 +900,7 @@ where
     Ok(match frontier {
         Frontier::Vertices(ids) => {
             load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
-            let vertex = |(id, _): (VertexId, Path)| cache[&id].clone();
+            let vertex = |(id, _): (VertexId, Path)| cache.vertices[&id].clone();
             (ids.into_iter().filter_map(vertex))
                 .map(|v| (v.label, v.properties))
                 .collect()
@@ -898,7 +925,7 @@ where
     load(cache, frontier.iter().map(|(id, _)| id), get_vertices_fn).await?;
     Ok(frontier
         .into_iter()
-        .filter(|(id, _)| cache[id].as_ref().is_some_and(&keep))
+        .filter(|(id, _)| cache.vertices[id].as_ref().is_some_and(&keep))
         .collect())
 }
 
@@ -1019,8 +1046,9 @@ where
         }
         (Step::Order(key, order), Vertices(ids)) => {
             load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
-            let value =
-                |(id, _): &(VertexId, Path)| cache[id].as_ref()?.properties.get(key).cloned();
+            let value = |(id, _): &(VertexId, Path)| {
+                cache.vertices[id].as_ref()?.properties.get(key).cloned()
+            };
             Vertices(sorted(ids, value, *order))
         }
         (Step::Order(key, order), Edges(edges)) => Edges(sorted(
@@ -1028,6 +1056,15 @@ where
             |((e, _), _)| e.properties.get(key).cloned(),
             *order,
         )),
+        (Step::Ancestors(tree), Vertices(ids)) => {
+            load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+            let mut above = Vec::new();
+            for (id, path) in &ids {
+                let ancestors = cache.ancestors.get(id).and_then(|a| a.get(tree));
+                above.extend((ancestors.into_iter().flatten()).map(|a| reach(a.clone(), path)));
+            }
+            Vertices(above)
+        }
         (Step::SimplePath, Vertices(ids)) => Vertices(
             ids.into_iter()
                 .filter(|(_, path)| is_simple(path))
@@ -1196,7 +1233,7 @@ where
             Ends::Until(condition) => {
                 load(cache, current.iter().map(|(id, _)| id), get_vertices_fn).await?;
                 let done = |(id, _): &(VertexId, Path)| {
-                    let vertex = cache[id].as_ref();
+                    let vertex = cache.vertices[id].as_ref();
                     vertex.is_some_and(|v| condition.iter().all(|step| holds(step, v)))
                 };
                 let (done, rest) = current.into_iter().partition(done);
@@ -1234,7 +1271,7 @@ where
         Start::Ids(ids) => {
             load(cache, ids, get_vertices_fn).await?;
             ids.iter()
-                .filter(|id| cache[*id].is_some())
+                .filter(|id| cache.vertices[*id].is_some())
                 .cloned()
                 .collect()
         }
@@ -1298,7 +1335,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1330,7 +1367,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1345,7 +1382,7 @@ where
     load(&mut cache, found.iter().map(|(id, _)| id), &get_vertices_fn).await?;
     Ok(found
         .iter()
-        .filter_map(|(id, _)| cache[id].clone())
+        .filter_map(|(id, _)| cache.vertices[id].clone())
         .collect())
 }
 
@@ -1368,7 +1405,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1407,7 +1444,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1440,7 +1477,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1476,7 +1513,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1514,7 +1551,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1554,7 +1591,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1598,7 +1635,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1638,7 +1675,7 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
-    let mut cache = Cache::new();
+    let mut cache = Cache::default();
     let found = run(
         traversal,
         &query_edges_fn,
@@ -1665,7 +1702,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::domain::{Edge, IndexKind};
-    use crate::keys::{edge_key, vertex_key};
+    use crate::keys::{Place, closure_key, edge_key, vertex_key};
 
     /// The fixture graph, counting storage calls.
     ///
@@ -1692,6 +1729,7 @@ mod tests {
         Vertex(Record),
         Edge(BTreeMap<String, Value>),
         Index,
+        Closure,
     }
 
     fn v(id: &str) -> VertexId {
@@ -4689,5 +4727,134 @@ mod tests {
             let found = effective(&store, user, node).await;
             assert_eq!(found.as_deref(), expected, "{user} on {node}");
         }
+    }
+
+    fn org() -> TreeName {
+        TreeName::parse("org").unwrap()
+    }
+
+    impl Store {
+        /// The fixture plus a plant in the tree org (its `has_` edges, parent at the source):
+        /// company acme has_site north and south; north has_building hall; hall has_sensor m1
+        /// and m2; south has_sensor m3. m1 and m3 are active (`active` true). Each vertex holds
+        /// its ancestors and child count, and there is a closure item per ancestor and
+        /// descendant, as `logic::add_edge` writes them.
+        fn with_tree() -> Self {
+            let mut store = Store::new();
+            let vertices = [
+                ("acme", "company", None, 2),
+                ("north", "site", Some("acme"), 1),
+                ("south", "site", Some("acme"), 1),
+                ("hall", "building", Some("north"), 2),
+                ("m1", "sensor", Some("hall"), 0),
+                ("m2", "sensor", Some("hall"), 0),
+                ("m3", "sensor", Some("south"), 0),
+            ];
+            let parent = |id: &str| vertices.iter().find(|v| v.0 == id).and_then(|v| v.2);
+            for (id, kind, up, children) in vertices {
+                let mut ancestors: Vec<&str> = std::iter::successors(up, |a| parent(a)).collect();
+                ancestors.reverse();
+                let depth = ancestors.len();
+                for (i, ancestor) in ancestors.iter().enumerate() {
+                    let item = closure_key(&org(), &v(ancestor), &label(kind), depth - i, &v(id));
+                    store.items.insert(item, Item::Closure);
+                }
+                let active = ["m1", "m3"].contains(&id);
+                let place = Place {
+                    ancestors: ancestors.iter().map(|a| a.to_string()).collect(),
+                    children,
+                };
+                let record = Record {
+                    label: kind.into(),
+                    properties: (active.then(|| ("active".to_owned(), Value::Bool(true))))
+                        .into_iter()
+                        .collect(),
+                    degree: 0,
+                    revision: 0,
+                    trees: BTreeMap::from([("org".to_owned(), place)]),
+                };
+                store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
+                if let Some(up) = up {
+                    let edge = Edge {
+                        source: v(up),
+                        label: label(&format!("has_{kind}")),
+                        target: v(id),
+                    };
+                    for direction in [Direction::Out, Direction::In] {
+                        let item = Item::Edge(BTreeMap::new());
+                        store.items.insert(edge_key(direction, &edge), item);
+                    }
+                }
+            }
+            store
+        }
+    }
+
+    fn unchecked(ids: &[&str]) -> Traversal {
+        Traversal::v_unchecked(ids.iter().map(|id| v(id)))
+    }
+
+    /// Given the plant, when m1, m3 and acme move to their ancestors in org, then m1 reaches
+    /// hall, north and acme, m3 south and acme, and acme (a root) nothing: one batch read of the
+    /// three starts and no query at all. A vertex not in org, a missing one or another tree
+    /// name yields nothing.
+    #[tokio::test]
+    async fn ancestors_are_read_off_the_start_vertices_without_a_query() {
+        let store = Store::with_tree();
+        assert_eq!(
+            store
+                .ids(unchecked(&["m1", "m3", "acme"]).ancestors(org()))
+                .await,
+            vec!["acme", "acme", "hall", "north", "south"]
+        );
+        assert_eq!(store.queries.get(), 0);
+        assert_eq!(*store.batches.borrow(), vec![3]);
+
+        let store = Store::with_tree();
+        let other = TreeName::parse("meters").unwrap();
+        assert_eq!(
+            store.ids(unchecked(&["m1"]).ancestors(other)).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store
+                .ids(unchecked(&["alice", "ghost"]).ancestors(org()))
+                .await,
+            Vec::<String>::new()
+        );
+    }
+
+    /// Given the plant, when m1's ancestors are taken, then each path is m1 and the ancestor
+    /// reached, nothing in between: the step jumps.
+    #[tokio::test]
+    async fn the_path_of_an_ancestor_holds_only_the_ancestor_reached() {
+        let store = Store::with_tree();
+        assert_eq!(
+            store.paths(unchecked(&["m1"]).ancestors(org())).await,
+            vec!["m1 > acme", "m1 > hall", "m1 > north"]
+        );
+    }
+
+    /// Given the plant, when ancestors are taken in a where_, a union branch and a repeat body,
+    /// then they behave as in the main traversal: the sensors with a building above them, m1
+    /// with its ancestors, and two rounds of ancestors from m1 (each ancestor's own).
+    #[tokio::test]
+    async fn ancestors_work_in_sub_traversals_unions_and_repeats() {
+        let store = Store::with_tree();
+        let building = |b: Body| b.ancestors(org()).has_label(label("building"));
+        assert_eq!(
+            store
+                .ids(unchecked(&["m1", "m2", "m3"]).where_(building))
+                .await,
+            vec!["m1", "m2"]
+        );
+        let with_self =
+            unchecked(&["m1"]).union(|u| u.branch(|b| b).branch(|b| b.ancestors(org())));
+        assert_eq!(
+            store.ids(with_self).await,
+            vec!["acme", "hall", "m1", "north"]
+        );
+        let twice = unchecked(&["m1"]).repeat(|b| b.ancestors(org()), 2);
+        assert_eq!(store.ids(twice).await, vec!["acme", "acme", "north"]);
     }
 }

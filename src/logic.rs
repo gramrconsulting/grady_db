@@ -241,11 +241,15 @@ where
     record.map(|r| parse_vertex(id, r)).transpose()
 }
 
-/// The vertices of `ids`, distinct, read in one call; `None` for an id with no vertex.
+/// A vertex's ancestors, root-most first, in each tree where it has a parent.
+pub(crate) type Ancestry = BTreeMap<TreeName, Vec<VertexId>>;
+
+/// The vertices of `ids`, distinct, with their ancestry, read in one call; `None` for an id
+/// with no vertex.
 pub(crate) async fn get_vertices<F, Fut>(
     ids: &[&VertexId],
     get_vertices_fn: F,
-) -> Result<Vec<(VertexId, Option<Vertex>)>, GraphError>
+) -> Result<Vec<(VertexId, Option<(Vertex, Ancestry)>)>, GraphError>
 where
     F: FnOnce(Vec<Key>) -> Fut,
     Fut: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
@@ -253,13 +257,22 @@ where
     let keys = ids.iter().map(|id| vertex_key(id)).collect();
     let found = get_vertices_fn(keys).await.map_err(storage)?;
     let mut found: HashMap<Key, Record> = found.into_iter().collect();
+    let read = |id: &VertexId, record: Record| {
+        let mut ancestry = Ancestry::new();
+        for tree in record.trees.keys() {
+            let corrupt = |_| GraphError::CorruptVertex(id.clone());
+            let tree = TreeName::parse(tree).map_err(corrupt)?;
+            let ancestors = ancestors_in(id, &record, &tree)?;
+            if !ancestors.is_empty() {
+                ancestry.insert(tree, ancestors);
+            }
+        }
+        Ok((parse_vertex(id, record)?, ancestry))
+    };
     ids.iter()
         .map(|id| {
             let record = found.remove(&vertex_key(id));
-            Ok((
-                (*id).clone(),
-                record.map(|r| parse_vertex(id, r)).transpose()?,
-            ))
+            Ok(((*id).clone(), record.map(|r| read(id, r)).transpose()?))
         })
         .collect()
 }
