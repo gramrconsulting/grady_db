@@ -1,0 +1,100 @@
+# Design decisions
+
+`graph_ddb` stores a property graph in one DynamoDB table and queries it with a Gremlin-like traversal builder. The model is Datomic on DynamoDB, but with the indexes as plain items and a graph query language instead of Datalog. This page lists the decisions behind the current design and why they were made. The first part holds the decisions recorded as settled; the second part holds the choices Claude made while building, marked provisional: they are open to change without a design discussion. The research behind the layout is in [Graph index design on DynamoDB](../reports/Graph%20index%20design%20on%20DynamoDB.md) (notes in `research_notes/`), and the evidence from a real data set in [Hierarchy import findings](../reports/Hierarchy%20import%20findings.md). Key formats are in [storage-layout.md](storage-layout.md), the query language in [traversal.md](traversal.md).
+
+## Settled decisions
+
+### Runtime
+
+- **Works from short-lived and long-lived callers.** Lambda has no warm cache, so nothing may depend on a warm cache or a background process.
+- **No transactor.** No single serial writer as in Datomic. Writers are independent and use DynamoDB's conditional writes and transactions where atomicity is needed.
+- **Eventual consistency is acceptable on reads.** So GSIs and stream-maintained items are allowed on read paths. All current reads are eventually consistent; write conditions catch stale reads.
+- **The library does not manage tables.** The caller creates the table (string `pk` and `sk`). The tests create their own.
+- **Storage is injected as closures.** `logic` and `traversal` are pure and take async closures; only `dynamodb` names the AWS SDK. Unit tests run on in-memory closures, with no mocks and no storage trait.
+
+### Graph model
+
+- **Edge identity is (source, label, target).** No parallel edges and no separate edge id. Adding an existing edge is refused (`EdgeExists`), not an upsert.
+- **`add_edge` requires both vertices to exist**, checked in the edge's transaction: the degree updates carry the existence condition.
+- **A degree counter on each vertex** counts its edge items, updated in the edge's transaction, so `delete_vertex` can require zero edges atomically.
+- **No cascade on `delete_vertex`.** The caller removes edges first: a cascade over more than 100 items cannot be atomic.
+- **Optimistic writes.** `update_vertex` and `delete_vertex` read, then write conditioned on the read revision. A stale revision and a DynamoDB `TransactionConflict` are both `GraphError::Conflict`: nothing was written, read again and retry. A failed condition wins over a conflict.
+- **`update_vertex` changes properties only**; label and id are immutable. Only properties whose value changes get new index items. The 100-operation check runs before any call, so it uses an upper bound (1 + 2 per declared index kind per changed key).
+- **Edge properties** are stored on both edge items, so one query returns edges with properties in either direction. `update_edge` writes each changed property on its own with no read, so concurrent updates of different properties all survive.
+- **Vertex ids are any non-empty text**, because ids come from data. The key layer escapes them.
+- **Values**: bool, integer, finite float, string, list and map. Integers and floats are separate types and never compare with each other (one range partition per type, no shared encoding). Floats refuse NaN and the infinities (no DynamoDB or JSON number holds them) and store as 8 binary bytes, so every finite f64 round-trips exactly. Lists and maps are payload: compared for equality, never ordered by a predicate, never indexed.
+
+### Index layout
+
+- **Candidate B of the research report.** Each edge is two base-table items, one per end, written in one transaction. The in-edge is target-first, so `in()` works with or without a label. No GSI for the reverse direction. Reason: every surveyed graph store keeps a small fixed set of sort orders rather than materialised paths (see the report).
+- **Value indexes are declared by the caller** (`Indexes`, passed to every call) and stored as base-table items in the vertex's transaction, so an index item never outlives or contradicts its vertex. Nothing about the declaration is stored. Equality and range are separate kinds: the equality item has the value in its partition key, so ranges need a second layout.
+- **No backfill.** A vertex written before a key was declared, or by a writer with another declaration, is missing from the index, and a lookup cannot tell. Callers pass the same declaration everywhere.
+- **Declared trees use a closure index**, chosen over a materialised-path sort key: every ancestor gets its own partition holding exactly its descendants, with no per-tenant partition scheme to configure. Tree questions then cost one or two calls instead of a walk. Declared like indexes (`Trees`), not stored, no backfill.
+- **Only leaves attach or detach.** Re-rooting a subtree rewrites more than 100 closure items, which one transaction cannot hold.
+
+### Traversal language
+
+- **An embedded Rust builder**, no text syntax yet.
+- **No full scan.** A traversal starts from ids or from a declared index; `V()` would need a scan.
+- **Gremlin semantics where Gremlin has the step**: bag results, `path()`, `P.between` bounds, the scalar part of the sort order.
+- **Bounded repeats only.** Every repeat form takes its bound, so a missing bound is a compile error.
+
+### Open
+
+- Counts other than a vertex's degree.
+- Length limits on ids, labels and indexed strings. DynamoDB caps the sort key at 1,024 bytes and the partition key at 2,048; over-long keys fail as `GraphError::Storage`.
+- Re-added vertices restart at revision 0, so a write read before a delete and re-add can pass (a `shortcut:` in `add_vertex`).
+- Hot partitions: all vertices sharing an indexed value, and all descendants of an ancestor, are one partition (`shortcut:` comments in `keys`).
+
+## Provisional choices (Claude's)
+
+### Range index
+
+- the `R#` prefix, the NUL terminator and hex integer encoding, inclusive-only `KeyRange` bounds, and a reversed `between` answered with nothing and no query (DynamoDB refuses `BETWEEN` with lower > upper).
+
+### Edge properties
+
+- the names `EdgeWithProperties`, `EdgeItem`, `EdgeUpdate`, `CorruptEdge` (a stored edge property key that does not parse); `add_edge` takes the properties as a separate argument; an empty `props` map is always written, so per-property `SET props.#k` works; an empty change set still checks the edge exists (`SET props = props`); all changes in one update expression (a `shortcut:`, DynamoDB caps expressions at 4 KB).
+
+### Declared trees
+
+- the names `Trees`, `Tree`, `TreeName`, `Parent`, `Place`, `Attach`, `Detach`, `TreeParentExists`, `TreeHasChildren` (attach and detach alike), `TreeLoop`, `closure_key`, `closure_prefix`, `descendant_from_closure_key`, `Ancestry`; the `T#` prefix and 3-digit depth; ancestors stored as one `#`-joined string (a string equality is the guard condition) rather than a list; flat `up#<tree>`/`kids#<tree>` attributes rather than a map (no parent map has to exist for `SET`, and old vertices need no migration); refusals decided from the (eventually consistent) read, the transaction's conditions only guarding against change (`Conflict`); an edge label matching several declared trees attaches in each; `has_formula` left out of the hierarchy test's node tree.
+- `nearest` as the way to expose distance (rather than an ordered `ancestors` with `limit`), the names `ancestors`, `descendants`, `nearest`, `descend`; no depth bound on `descendants` (the depth is in the sort key, so a bound is a filter or, with a label, a range: add it when a query needs it) and no `parent`/`children` steps (children is the one-query hop over the tree's labels; no query needed `parent` so far); `Cache` as a struct of vertices and ancestries.
+
+### Vertex writes
+
+- `degree` and `revision` as fields of `keys::Record` (degree is read but never turned into a property); `changes` as `BTreeMap<PropertyKey, Option<Value>>`; a no-op update still writes and bumps the revision; the conservative 100-operation bound above; old values are not checked for NUL (only new ones); the names `EdgeDelete`, `VertexUpdate`, `VertexDelete`, `EdgeMissing`, `VertexHasEdges`, `Conflict`, `TransactionTooLarge`, `StoreError::{Conflict, HasEdges}`; the adapter tells refusals apart with `ReturnValuesOnConditionCheckFailure::ALL_OLD` on the one conditioned vertex operation; `degree` is maintained with `ADD`.
+
+### Vertex ids
+
+- `%` as the escape character with percent-style escapes; escaping only `%` and `#`; the names `escape`, `unescape`, `ancestor_list`, `ancestors_from_list`; no length limit on ids.
+
+### Floats
+
+- separate types rather than Gremlin's numeric cross-type comparison (one range partition per type, no shared encoding needed); refusing the infinities although binary storage could hold them; -0.0 normalised; binary storage; `{:e}` text in the equality key; the names `Float`, `NotFinite`.
+
+### Nested values
+
+- not indexed rather than a domain error; lists before maps in the type order; the name `NotIndexable`; `index_key`/`index_prefix` returning `Option`.
+
+### Batch vertex reads
+
+- the port returns tuples, not a named item type; `logic::get_vertices` is `pub(crate)` (the traversal's only); keys returned but not requested are ignored; 5 attempts with 50 ms doubling (750 ms of waits at most); the waits use the client's own sleep implementation (`config().sleep_impl()`), and a client without one is refused with a storage error; the names `get_vertices`, `BATCH_SIZE`, `BATCH_ATTEMPTS`, `BATCH_BACKOFF`, `until_processed`, `record_of`.
+
+### Traversal ports, types and names
+
+- one edge port for all hops (simpler, at the cost of reading edge properties also for `out`/`in_`/`both`); the marker names `OnVertex`/`OnEdge` and a type parameter (not separate edge types), so shared filters are written once; the terminal name `edges` (it shares its name with `logic::edges`; import it by module path when both are needed); the closure order above; the interpreter keeps one untyped frontier (vertices or edges) and treats a kind mismatch as `unreachable!`, which the builder types rule out.
+- the names `Predicate`, `has_where`, `v_has_where`, `IndexKind`, `Indexes`, and `query_range_fn` as the last parameter of `ids` and `vertices`.
+
+### Paths and order
+
+- the names `paths`, `Element`, `simple_path`, `order`, `Order` (in `domain`), `EdgeInPath`, `Visit`; the type order bool < integer < float < string < list < map, the scalar part taken from TinkerPop; `order` only on `Traversal` (not `Body`), so it is a compile error in a repeat body; order keys are cloned once per traverser for the sort; `Element` derives `Ord` so callers can sort paths; a path is dropped recursively (a `shortcut:`: ~100k elements may overflow the stack).
+
+### Repeats and label sets
+
+- the names `repeat` / `repeat_emit`, the bound as a second argument (not a `.times(n)` call, so a missing bound is a compile error), the body as a closure over `Body` (not a `Traversal`, so no runtime check is needed), and an empty body allowed (identity).
+- the names `Labels`, `any_of`, `prefix`, `except`, `v_unchecked`, `Repeat`, `repeat_with`, `emit_first`, `until`, `Until`, `visit_once`, `edge_label_prefix`, `edges_under`; a label prefix is a `Label` (non-empty, no `#`); `except` combines with every form (the hierarchy's "children" needs prefix minus `has_sensor`/`has_formula`); visit-once as a modifier of `Repeat` and taking a vertex when it is first reached (also one that leaves through `until`), not only when expanded; `until` and emit-first not combinable (one ending per `Repeat`); `Until` holds vertex filters only.
+
+### Filters, sub-traversals and terminals
+
+- the names `has_key`, `has_not`, `where_` (`where` is a keyword), `not`, `union`, `Union`, `branch`, `count`, `values`, `value_rows`, `group_count`, `group_count_by_label`, `group_count_by`, `sifted`, `numbered`, `joined`, `described`, `looks_at_paths`, `Visit::origin`; the key as the terminal's second argument; union branches run one after another, not concurrently (they share the `&mut` cache); the union builder as a closure over `Union` (so every branch is typed from the current kind); `where_`/`not` and `union` also in bodies; sub-traversal paths start at the element; no compaction of sub-traversers beyond what hops do; three `group_count` functions rather than one with a `by` argument (their keys differ in type).

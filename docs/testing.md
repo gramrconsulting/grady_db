@@ -44,6 +44,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
   - Labels need no namespace: they appear only in edge sort keys under a namespaced `V#<id>` partition and in the vertex's `label` attribute.
 - The namespace makes ids longer. `edges_beyond_one_query_page_are_all_read` pads targets to 950 characters to stay under the 1,024-byte sort key; `a_range_beyond_one_query_page_is_all_read` is at 1,023 bytes, so a longer test name there needs shorter padding.
 - `a_batch_read_over_16_mb_returns_every_vertex` exercises the BatchGetItem retry for real: the emulator implements the 16 MB response limit and returns 50 vertices of 390 KB as 43 plus 7 in `UnprocessedKeys`.
+- Provisional (Claude's choice): the table name constant `TABLE`, the helper names `shared_table`, `ensure_table`, `ns`, `key`, the thread-local rather than a context value, namespacing every property key (also non-indexed and edge ones), and the `-` separator.
 
 ## Real DynamoDB
 
