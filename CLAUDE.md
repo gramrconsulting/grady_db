@@ -155,6 +155,7 @@ The check for a step to count as "ready": `cargo test` and `cargo clippy --all-t
 ### Emulator notes
 
 - Real DynamoDB: `emulator/test-aws.sh` sets `GRAPH_DDB_REAL_AWS=1`, which is the only way the tests leave the emulator. Run it before relying on behaviour the emulator might not share. All adapter tests passed on real DynamoDB on 2026-12-04.
+- Throttling: the adapter reports DynamoDB capacity refusals as `StoreError::Throttled` / `GraphError::Throttled` (retryable, nothing written), recognised by error code in the rendered SDK error. The SDK has already retried by then. A declared tree makes each ancestor's closure partition write-hot: 1,200 attaches under one hub throttled on a new real table.
 - Real DynamoDB throttles a new table: raw batch writes in test setup must resend unprocessed items (`write_all`).
 - `tests/emulator.rs` holds the adapter tests. They are `#[ignore]`d under plain `cargo test` and refuse any endpoint other than `https://127.0.0.1:`.
 - The emulator is AWS Emulator (github.com/aws/aws-emulator), built from `emulator/Dockerfile`; AWS publishes no image. `start.sh` turns its telemetry off.

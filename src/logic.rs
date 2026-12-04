@@ -23,6 +23,9 @@ pub enum StoreError {
     /// Another write got there first; nothing was written.
     #[error("a concurrent write conflicted")]
     Conflict,
+    /// DynamoDB refused the request for capacity; nothing was written. Retry after a pause.
+    #[error("storage is throttling requests")]
+    Throttled,
     #[error("required item {0:?} does not exist")]
     Missing(Key),
     #[error("storage: {0}")]
@@ -60,6 +63,9 @@ pub enum GraphError {
     /// Another writer changed an item this write depends on; nothing was written. Retry.
     #[error("a concurrent write conflicted; read again and retry")]
     Conflict,
+    /// Storage refused the request for capacity; nothing was written. Retry after a pause.
+    #[error("storage is throttling requests; retry after a pause")]
+    Throttled,
     #[error("the write may need {0} operations; a DynamoDB transaction holds at most 100")]
     TransactionTooLarge(usize),
     #[error("vertex {1:?} already has a parent in tree {0:?}")]
@@ -79,6 +85,7 @@ pub(crate) fn storage(e: StoreError) -> GraphError {
     match e {
         StoreError::Other(msg) => GraphError::Storage(msg),
         StoreError::Conflict => GraphError::Conflict,
+        StoreError::Throttled => GraphError::Throttled,
         e => GraphError::Storage(e.to_string()),
     }
 }
@@ -2714,6 +2721,15 @@ mod tests {
             update_edge(&e, &BTreeMap::new(), |_| conflict()).await,
             Err(GraphError::Conflict)
         );
+    }
+
+    #[tokio::test]
+    async fn throttling_is_reported_as_retryable() {
+        let failed = edges(Direction::Out, &v("alice"), None, |_| async {
+            Err(StoreError::Throttled)
+        })
+        .await;
+        assert_eq!(failed, Err(GraphError::Throttled));
     }
 
     #[tokio::test]

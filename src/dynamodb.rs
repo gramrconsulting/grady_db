@@ -21,8 +21,27 @@ use crate::keys::{
 };
 use crate::logic::StoreError;
 
+/// Error and cancellation codes DynamoDB uses when it refuses a request for capacity.
+const THROTTLING: [&str; 5] = [
+    "ThrottlingException",
+    "ThrottlingError",
+    "ProvisionedThroughputExceeded",
+    "RequestLimitExceeded",
+    "ThroughputExceeded",
+];
+
+fn is_throttling(text: &str) -> bool {
+    THROTTLING.iter().any(|code| text.contains(code))
+}
+
+// Every SDK error ends here, so throttling is recognised by its code in the rendered error.
 fn other<E: std::error::Error>(e: E) -> StoreError {
-    StoreError::Other(DisplayErrorContext(e).to_string())
+    let text = DisplayErrorContext(e).to_string();
+    if is_throttling(&text) {
+        StoreError::Throttled
+    } else {
+        StoreError::Other(text)
+    }
 }
 
 /// Why a transaction was cancelled.
@@ -57,7 +76,12 @@ fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
     if let Some(i) = first("ConditionalCheckFailed") {
         return Some(Refusal::Condition(i, reasons[i].item().cloned()));
     }
-    first("TransactionConflict").map(|_| Refusal::Store(StoreError::Conflict))
+    first("TransactionConflict")
+        .map(|_| Refusal::Store(StoreError::Conflict))
+        .or_else(|| {
+            let throttled = reasons.iter().any(|r| r.code().is_some_and(is_throttling));
+            throttled.then_some(Refusal::Store(StoreError::Throttled))
+        })
 }
 
 /// The vertex attribute holding its ancestors in a tree, root-most first, as
@@ -806,6 +830,22 @@ mod tests {
     /// alone is the retryable `Conflict`.
     #[test]
     fn a_cancellation_is_read_as_a_failed_condition_or_a_conflict() {
+        let throttled = reasons(&["None", "ThrottlingError"]);
+        assert_eq!(
+            refusal(&throttled),
+            Some(Refusal::Store(StoreError::Throttled))
+        );
+        let io = |text: &str| std::io::Error::other(text.to_owned());
+        assert_eq!(
+            other(io(
+                "ThrottlingException: Throughput exceeds the current capacity"
+            )),
+            StoreError::Throttled
+        );
+        assert!(matches!(
+            other(io("ValidationException: no")),
+            StoreError::Other(_)
+        ));
         let conflict = reasons(&["None", "TransactionConflict"]);
         assert_eq!(
             refusal(&conflict),
@@ -813,6 +853,6 @@ mod tests {
         );
         let both = reasons(&["TransactionConflict", "ConditionalCheckFailed"]);
         assert_eq!(refusal(&both), Some(Refusal::Condition(1, None)));
-        assert_eq!(refusal(&reasons(&["None", "ThrottlingError"])), None);
+        assert_eq!(refusal(&reasons(&["None", "ValidationError"])), None);
     }
 }

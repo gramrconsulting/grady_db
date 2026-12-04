@@ -1688,6 +1688,21 @@ async fn tree_steps_read_the_tree_state() {
     assert_eq!(run(below).await, []);
 }
 
+/// Runs a write again while it is refused as a conflict or for capacity, as a caller would.
+async fn retrying<F, Fut>(write: F) -> Result<(), GraphError>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), GraphError>>,
+{
+    loop {
+        match write().await {
+            Err(GraphError::Conflict) => continue,
+            Err(GraphError::Throttled) => std::thread::sleep(Duration::from_millis(200)),
+            result => return result,
+        }
+    }
+}
+
 /// Given a hub with 1,200 sensors attached in DynamoDB, their ids about 900 bytes long, when
 /// the hub's descendants are taken, then all come back, although they span several 1 MB
 /// query pages.
@@ -1703,14 +1718,12 @@ async fn descendants_beyond_one_query_page_are_all_read() {
         .unwrap();
     let added: Vec<_> = stream::iter(&sensors)
         .map(|id| async {
-            add_v(&client, &table, &vertex(id, "sensor", &[])).await?;
-            // Attaches to one hub update its child count, so concurrent ones may conflict.
-            loop {
-                match attach(&client, &table, &edge("hub", "has_sensor", id)).await {
-                    Err(GraphError::Conflict) => continue,
-                    result => return result,
-                }
-            }
+            let sensor = vertex(id, "sensor", &[]);
+            let link = edge("hub", "has_sensor", id);
+            retrying(|| add_v(&client, &table, &sensor)).await?;
+            // Attaches to one hub update its child count, so concurrent ones may conflict, and
+            // their closure items share the hub's partition, which real DynamoDB throttles.
+            retrying(|| attach(&client, &table, &link)).await
         })
         .buffer_unordered(16)
         .collect()
