@@ -105,6 +105,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 |---|---|
 | one vertex (`get_vertex`, before `update_vertex`/`delete_vertex`) | GetItem, eventually consistent |
 | many vertices (traversals, tree checks) | BatchGetItem of at most 100 keys, eventually consistent; unprocessed keys requested again, at most 5 requests with waits from 50 ms doubling |
+| edges known by both ends (hops by key) | BatchGetItem of at most 100 edge item keys (`O#` or `I#` item in the traversed vertex's partition), eventually consistent, retried as vertex batches |
 | a vertex's edges | Query `pk = V#<id> AND begins_with(sk, <O\|I>#[<label>[#]])`, all pages |
 | an equality index start | Query `pk = P#... AND begins_with(sk, V#)`, all pages |
 | a range index start | Query `pk = R#...` with `BETWEEN`, `>=` or `<=` on `sk`, all pages |

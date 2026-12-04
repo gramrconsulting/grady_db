@@ -1,6 +1,6 @@
 # Traversal language
 
-A traversal is a Rust value built with `Traversal`: a start, then steps, then a terminal function that runs it against storage closures. It follows Gremlin's meaning where it has an equivalent step: results are a bag, paths are kept per traverser, and `order` sorts. The interpreter runs one frontier at a time, so each step costs a known number of DynamoDB requests: one query per distinct vertex and direction for a hop, one batch read per 100 distinct vertices for a filter, each vertex read at most once per run. There is no text syntax and no full scan: every traversal starts from ids or from a declared index.
+A traversal is a Rust value built with `Traversal`: a start, then steps, then a terminal function that runs it against storage closures. It follows Gremlin's meaning where it has an equivalent step: results are a bag, paths are kept per traverser, and `order` sorts. The interpreter runs one frontier at a time, so each step costs a known number of DynamoDB requests: one query per distinct vertex and direction for a hop, one batch read per 100 distinct edge keys for a hop by key, one batch read per 100 distinct vertices for a filter, each vertex and edge key read at most once per run. There is no text syntax and no full scan: every traversal starts from ids or from a declared index.
 
 ## Semantics
 
@@ -18,10 +18,13 @@ A traversal is a Rust value built with `Traversal`: a start, then steps, then a 
 - Ports, in the order every terminal takes them:
   - `query_edges_fn` (`Fn(Key)`): every hop. Adapter: `dynamodb::query_edges`.
   - `get_vertices_fn` (`Fn(Vec<Key>)`): batch vertex reads, at most 100 keys. Adapter: `dynamodb::get_vertices`.
+  - `get_edges_fn` (`Fn(Vec<Key>)`): batch edge item reads for hops by key, at most 100 distinct keys, returning the items that exist. Adapter: `dynamodb::get_edges`.
   - `query_prefix_fn` (`Fn(Key)`): the equality-index start and each `descendants` query. Adapter: `dynamodb::query_prefix`.
   - `query_range_fn` (`FnOnce(KeyRange)`): the range-index start only. Adapter: `dynamodb::query_range`.
 - A hop queries each distinct vertex once per direction (and per label for `Labels::any_of`), however many traversers sit there. A query follows all pages.
 - Vertices are read through a per-run cache: each vertex at most once per run, in batches of up to 100 distinct ids, never an empty batch.
+- A hop by key (`out_e_to`, `in_e_from`, `both_e_with`, `out_to`, `in_from`, `both_with`) makes no query. For n distinct vertices, L labels and m other-end ids it names n·L·m edge keys per direction and reads them in exactly ceil(n·L·m/100) batches, whatever the vertices' degrees; an empty label or id set makes no call. Edge keys go through the same per-run cache as vertices (a key with no item is remembered too), so keys read earlier in the run cost nothing.
+- `has_id` reads nothing, also as an `until` condition (an `until` of id tests only reads no vertex).
 - At most 16 storage calls are in flight at once.
 - Edges carry their properties, so edge filters, `*_v` steps and the `edges` terminal make no call. A vertex reached through an edge is read only if a later vertex filter, `order` or terminal needs it.
 - `limit` cuts the frontier after it is built; it does not save the calls of the steps before it.
@@ -46,11 +49,14 @@ A traversal is a Rust value built with `Traversal`: a start, then steps, then a 
 |---|---|---|---|
 | `out(l)`, `in_(l)`, `both(l)` | vertex | to the vertices at the other end of the edges of labels `l` | one query per distinct vertex, direction (and label for `any_of`) |
 | `out_e(l)`, `in_e(l)`, `both_e(l)` | vertex -> edge | onto the edges | as above |
+| `out_e_to(labels, ids)`, `in_e_from(labels, ids)`, `both_e_with(labels, ids)` | vertex -> edge | onto the edges of the explicit `labels` whose other end is one of `ids`; a self-loop once per direction | one batch read per 100 distinct edge keys (vertices x labels x ids, per direction), no query |
+| `out_to(labels, ids)`, `in_from(labels, ids)`, `both_with(labels, ids)` | vertex | to those of `ids` joined by such an edge; the path records only the vertex | as above |
 | `in_v()`, `out_v()`, `other_v()`, `both_v()` | edge -> vertex | target, source, the end not come from, both (source then target) | none |
 | `has_label(label)` | both | label equals | vertex: batch read; edge: none |
 | `has(key, value)` | both | property equals | vertex: batch read; edge: none |
 | `has_where(key, predicate)` | both | property satisfies the predicate | vertex: batch read; edge: none |
 | `has_key(key)`, `has_not(key)` | both | property present / absent | vertex: batch read; edge: none |
+| `has_id(ids)` | vertex | id is one of `ids` (Gremlin's `hasId`); an unchecked id of no vertex passes if listed. Negative: `not(\|b\| b.has_id(ids))`; an edge's end: `where_(\|e\| e.out_v().has_id(ids))` | none |
 | `where_(sub)`, `not(sub)` | both | keep if the sub-traversal yields something / nothing from the element | the sub-traversal, run once per distinct element, all elements together |
 | `union(\|u\| u.branch(..).branch(..))` | both | concatenation of the branches' results | each branch on a copy of the frontier, one after another |
 | `simple_path()` | both | keep traversers whose path has no element twice | none (paths are tracked) |
@@ -70,6 +76,8 @@ Hops take `impl Into<Labels>`: a `Label` (that one), `None` (every label) or a `
 - `Labels::any_of(labels)`: one query per distinct label, vertex and direction, run concurrently. An empty set makes no query.
 - `Labels::prefix(label)`: every label starting with it, the prefix itself included; one query, exact because labels hold no `#`.
 - `.except(labels)` on any of them: the same queries, the excepted edges dropped in memory (for `any_of`, the excepted labels are not queried).
+- `.only(labels)` on any of them: the same queries, only edges of these labels kept (for `any_of`, the others are not queried). `Labels::all().only(labels)` is one query per vertex and direction for any number of labels: the right choice where a vertex has few edges in that direction (a hierarchy node's incoming grants), `any_of` where it has many of other labels.
+- A hop by key takes its labels as an iterator of `Label`, not as `Labels`: a prefix or every label cannot be enumerated into keys, so it cannot be built.
 
 ### Sub-traversals: `where_`, `not`, `union`
 
@@ -121,13 +129,13 @@ All terminals are `async` functions in `traversal` taking `&Traversal<..>` and t
 ## Recipes
 
 - Top n by arrivals: `group_count`, then sort on the client. There is no server-side top n.
-- Effective permission with a declared tree (a block on the node or any ancestor wins, else the nearest grant): `not(union(self, ancestors(tree)).in_e(blocked).where_(user))`, then `nearest(tree, in_e(grants).where_(user))`, `in_e(grants)`, `where_(user)`, `edges`. Without a tree: a `not` over a union of walks up, `repeat_with(up, Repeat::emit_first(depth))`, and the client picking the shortest path.
+- Effective permission with a declared tree (a block on the node or any ancestor wins, else the nearest grant), the user known: `v_unchecked([node]).not(union(self, ancestors(tree)).in_e_from([blocked], [user]))`, then `nearest(tree, in_e_from(grants, [user]))`, `in_e_from(grants, [user])`, `edges`. Three calls for a path of up to 25 nodes and 3 grant labels: the node's read (its ancestors), one batch for the blocks, one for the grants on the whole path; the last hop reads nothing new. Without a tree: a `not` over a union of walks up, `repeat_with(up, Repeat::emit_first(depth))`, and the client picking the shortest path.
 
 ## Not expressible
 
 - `order` by more than one key, or by id or label.
 - Nested `repeat`, also inside `where_`, `not` and `union` in a body; `until` with a sub-traversal condition.
-- An id filter (`hasId`), edge starts (`E()`), a full scan (`V()`).
+- Edge starts (`E()`), a full scan (`V()`).
 - Server-side top n; aggregation over values (sum, mean, max).
 - `choose`, `coalesce`, side effects, `select`/`as`.
 - Depth bounds on `descendants`; `parent`/`children` tree steps (children is a hop over the tree's labels).

@@ -389,13 +389,21 @@ let meters = start().out(l("has_meter"));
 let neighbours = start().both(None);
 let some = start().out(Labels::any_of([l("has_meter"), l("has_sensor")]));
 let children = start().out(Labels::prefix(l("has_")).except([l("has_formula")]));
+let grants = start().in_e(Labels::all().only([l("reads"), l("writes")])); // one query
+
+// Hops to known other ends, read by key: no query, whatever the degree.
+let user = VertexId::parse("user-1")?;
+let granted = start().in_e_from([l("reads"), l("writes")], [user.clone()]);
+let readers = start().in_from([l("reads")], [user.clone()]);
 
 // Filters and predicates, on vertices and on edges.
+let spare = VertexId::parse("sensor-9")?;
 let hot = start()
     .out(l("has_sensor"))
     .has_label(l("sensor"))
     .has_where(k("temp"), Predicate::Gt(Value::Int(80)))
-    .has_not(k("disabled"));
+    .has_not(k("disabled"))
+    .not(|b| b.has_id([spare.clone()])); // by id, no read
 let recent = start()
     .out_e(l("has_sensor"))
     .has_where(k("since"), Predicate::Between(Value::Int(2020), Value::Int(2025)))
@@ -426,7 +434,8 @@ let subtree = start().descendants(nodes, None);
 |---|---|
 | Starts | `Traversal::v(ids)`, `v_unchecked(ids)`, `v_has(&indexes, key, value)`, `v_has_where(&indexes, key, predicate)` |
 | Hops | `out`, `in_`, `both` (to vertices); `out_e`, `in_e`, `both_e` (to edges); `in_v`, `out_v`, `other_v`, `both_v` (edges to vertices) |
-| Filters | `has_label`, `has`, `has_where`, `has_key`, `has_not`, `where_`, `not`, `simple_path`, `dedup`, `limit` |
+| Hops by key | `out_to`, `in_from`, `both_with` (to vertices); `out_e_to`, `in_e_from`, `both_e_with` (to edges): explicit labels, known other ends |
+| Filters | `has_label`, `has`, `has_where`, `has_key`, `has_not`, `has_id`, `where_`, `not`, `simple_path`, `dedup`, `limit` |
 | Combine | `union` |
 | Repeat | `repeat`, `repeat_emit`, `repeat_with` with `Repeat::times`, `emit`, `emit_first`, `until`, and `.visit_once()` |
 | Sort | `order(key, Order::Asc)` or `Order::Desc` (not inside repeats) |
@@ -504,7 +513,9 @@ Each operation is a fixed number of DynamoDB requests; nothing scans.
 
 Traversals:
 
-- A hop (`out`, `in_e`, ...) costs one query per distinct vertex and direction, and per label for `Labels::any_of`, however many traversers sit on that vertex.
+- A hop (`out`, `in_e`, ...) costs one query per distinct vertex and direction, and per label for `Labels::any_of`, however many traversers sit on that vertex. `Labels::all().only(labels)` is one query per vertex and direction for any number of labels.
+- A hop by key (`in_e_from`, `out_to`, ...) makes no query: n distinct vertices, L labels and m other ends are n·L·m edge keys (per direction), read in batches of up to 100, whatever the vertices' degrees. Each edge key is read at most once per run.
+- `has_id` reads nothing.
 - Vertex filters, `order` and the terminals that need properties read vertices in batches of up to 100. Each vertex is read at most once per traversal run.
 - Edges arrive with their properties: edge filters and `*_v` steps cost nothing.
 - Index starts are one query and read no vertex. `v` reads its ids; `v_unchecked` reads nothing.
@@ -527,7 +538,7 @@ Write amplification:
 - **Int vs float.** Integers and floats are separate types: predicates and indexes never match one against the other.
 - **Eventual consistency.** All reads are eventually consistent. A traversal may miss a write made a moment ago; conditional writes catch stale reads as `Conflict`.
 - **Re-added vertices** restart at revision 0, so a write based on a read made before a delete and re-add can still succeed.
-- **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), an id filter, nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
+- **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
 
 ## Development
 

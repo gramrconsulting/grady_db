@@ -98,3 +98,11 @@
 ### Filters, sub-traversals and terminals
 
 - the names `has_key`, `has_not`, `where_` (`where` is a keyword), `not`, `union`, `Union`, `branch`, `count`, `values`, `value_rows`, `group_count`, `group_count_by_label`, `group_count_by`, `sifted`, `numbered`, `joined`, `described`, `looks_at_paths`, `Visit::origin`; the key as the terminal's second argument; union branches run one after another, not concurrently (they share the `&mut` cache); the union builder as a closure over `Union` (so every branch is typed from the current kind); `where_`/`not` and `union` also in bodies; sub-traversal paths start at the element; no compaction of sub-traversers beyond what hops do; three `group_count` functions rather than one with a `by` argument (their keys differ in type).
+
+### Hops by key, id filter and `only`
+
+- the names `out_e_to`, `in_e_from`, `both_e_with`, `out_to`, `in_from`, `both_with`, `has_id`, `Labels::only`, `get_edges_fn`, `dynamodb::get_edges`; the port placed after `get_vertices_fn` and returning the existing `EdgeItem` (no new key type); labels as an iterator of `Label` rather than `Labels`, so a prefix or every label is a type error; each key read from the traversed vertex's own partition (`O#` item for out, `I#` for in), so a self-loop reached in both directions is two keys and two traversers, as `both_e`.
+- edge keys go through the per-run cache, misses included: a hop repeating keys already read (the grants after `nearest`) costs nothing, which brings the effective permission to 3 calls.
+- `nearest` left as it was: its sub-traversal already runs over all distinct candidates of all traversers together, so a hop by key inside is one batch for a vertex and all its ancestors.
+- no negative `has_id` and no edge-end id steps: `not(has_id(..))` and `where_(out_v().has_id(..))` express them with no storage call; an `until` of id tests reads no vertex.
+- `only` as a modifier of every `Labels` form, the mirror of `except`; two `only` keep the labels both list; `only` with no label still runs the query (only `any_of` of nothing makes none).
