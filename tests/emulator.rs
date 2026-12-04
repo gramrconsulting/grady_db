@@ -483,3 +483,27 @@ async fn a_traversal_starts_from_the_value_index() {
         vec![person("bob", 30, "Bob #1")]
     );
 }
+
+/// Given alice, bob and carol know each other in a ring (alice, bob, carol, alice) in DynamoDB,
+/// when out(knows) is repeated 4 times, then the bound ends the cycle: bob is where it stops,
+/// and with emit the bag holds rounds 1 to 4, bob twice.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_repeat_runs_against_dynamodb() {
+    let (client, table) = people("repeat").await;
+    for (source, target) in [("alice", "bob"), ("bob", "carol"), ("carol", "alice")] {
+        add(&client, &table, &edge(source, "knows", target))
+            .await
+            .unwrap();
+    }
+    let knows = || Label::parse("knows").unwrap();
+
+    let last = Traversal::v([v("alice")]).repeat(|b| b.out(knows()), 4);
+    assert_eq!(run_ids(&client, &table, &last).await, vec![v("bob")]);
+
+    let every = Traversal::v([v("alice")]).repeat_emit(|b| b.out(knows()), 4);
+    assert_eq!(
+        run_ids(&client, &table, &every).await,
+        vec![v("alice"), v("bob"), v("bob"), v("carol")]
+    );
+}
