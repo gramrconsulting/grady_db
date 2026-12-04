@@ -21,7 +21,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 ## Unit tests
 
 - Storage is a closure, so unit tests pass in-memory closures over a map. No mocks, no traits.
-- The fakes enforce the same conditions as the adapter (existence, revisions, degrees, tree guards), so refusals are tested in pure code.
+- The fakes enforce the same conditions as the adapter (existence, revisions and properties as read, degrees, tree guards and labels as read), so refusals are tested in pure code.
 - Tests about cost count storage calls in the fake: queries per hop, vertices read, batch sizes. The fake refuses an empty batch, a batch over 100 keys and a duplicate key.
 - Result order is unspecified, so tests sort before comparing, except after `order`.
 

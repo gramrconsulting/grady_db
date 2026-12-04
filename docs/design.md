@@ -8,7 +8,7 @@
 
 - **Works from short-lived and long-lived callers.** Lambda has no warm cache, so nothing may depend on a warm cache or a background process.
 - **No transactor.** No single serial writer as in Datomic. Writers are independent and use DynamoDB's conditional writes and transactions where atomicity is needed.
-- **Eventual consistency is acceptable on reads.** So GSIs and stream-maintained items are allowed on read paths. Queries read eventually consistently. The read a conditional write is computed from reads strongly (provisional, below): a stale one there refuses a vertex just written, and in `remove_edge` can even skip the detach, which no write condition catches.
+- **Eventual consistency is acceptable on reads.** So GSIs and stream-maintained items are allowed on read paths. Queries read eventually consistently. The read a conditional write is computed from reads strongly (provisional, below): a stale one there refuses a vertex just written; its conditions catch every change since the read as `Conflict` (see Write atomicity).
 - **The library does not manage tables.** The caller creates the table (string `pk` and `sk`). The tests create their own.
 - **Futures are `Send`.** Every async function returns a `Send` future when the storage closures and their futures are, and `Graph` is `Send + Sync`, so queries run inside `tokio::spawn` on a multi-threaded runtime and an `Arc<Graph>` serves an ordinary async service. The core still runs on non-`Send` closures (the unit-test fakes use `RefCell`). The library depends on no runtime; tokio is a dev-dependency.
 - **Storage is injected as closures.** `logic` and `traversal` are pure and take async closures; only `dynamodb` names the AWS SDK. Unit tests run on in-memory closures, with no mocks and no storage trait.
@@ -128,8 +128,44 @@
 ### Read consistency
 
 - `keys::Read` (`Eventual`, `Strong`) rather than a bool. Every adapter read takes one; the `get_vertex` and `get_vertices` ports take `(key or keys, Read)` instead of a second pair of ports, and `dynamodb::storage` binds the other read ports to `Eventual`. `logic` is unchanged: its docs require the read before a write to be strongly consistent, and the handle passes `Read::Strong` there and `Read::Eventual` in queries, `get_vertex` included. `Memory` reads every write, so it ignores `Read`.
-- Why strong rather than catching staleness in the conditions: a stale read of the child in `remove_edge` skips the detach and the transaction checks nothing about it (the edge goes, the child stays in the tree); stale reads elsewhere refuse wrongly (`VertexMissing`, `TreeParentExists`, `TreeHasChildren`). Measured on real DynamoDB: 0 stale reads in 960 eventually consistent reads right after an attach, so the cost is paid for a rare case; the observed intermittent failure was throttling.
+- Why strong although the conditions catch staleness: a stale read is refused, wrongly as `VertexMissing`, `TreeParentExists` or `TreeHasChildren`, or as `Conflict` (in `remove_edge`, a child not yet seen attached), and a retry may read stale again. Measured on real DynamoDB: 0 stale reads in 960 eventually consistent reads right after an attach, so the cost is paid for a rare case; the observed intermittent failure was throttling.
 - The adapter tests read strongly, so an assertion right after a write cannot lag; the handle's tests, whose queries read eventually by design, assert with `assert_eventually` (same expected value, at most 10 reads 200 ms apart). Test writes retry `Throttled` (`unthrottled`, `retrying`); `write_all` also resends a throttled batch.
 - `#[allow(clippy::type_complexity)]` on the `get_vertices` port rather than a new type alias.
 - `remove_edge` decides from its read whether the child hangs under the edge; when it does not, the delete is conditioned on the child's ancestors as read (`keys::Stay`), so an edge removed and re-added with the tree declared between the read and the write is a `Conflict` (see Write atomicity).
 - Keys still unprocessed after the 5 batch requests are `Throttled` rather than a storage error: only capacity leaves keys unprocessed that long.
+
+### Write atomicity
+
+Every write that reads first plans its transaction from one strongly consistent read, and the transaction holds only if everything the plan was derived from is still true at commit; otherwise it is `Conflict` with nothing written. The audit below considered, between the read and the write, another writer adding, updating, deleting or deleting and re-adding each vertex and edge involved, and an edge label matched by several declared trees (one tree decision per tree, each with its own conditions; all conditions on one vertex go into the one operation the transaction has on it). Refusals decided from the read (`VertexMissing` before a tree write, `TreeParentExists`, `TreeHasChildren`, `TransactionTooLarge`) write nothing, so they report what was true at the read.
+
+| Write | Read | Derived from | Guarded at commit by |
+|---|---|---|---|
+| `add_vertex` | none | nothing | vertex `attribute_not_exists(pk)` |
+| `update_vertex` | the vertex | existence | the revision condition fails on a missing item (no old item: `VertexMissing`) |
+| | | revision | `revision = <read>` |
+| | | properties: the whole new `props`, the index items deleted and put | `props = <read>` (closed here: a re-added vertex restarts at revision 0) |
+| | | label | not used |
+| `delete_vertex` | the vertex | existence, revision, properties (index items deleted) | as `update_vertex` |
+| | | no edges | not read: `degree = 0` |
+| | | tree state | none needed: with degree 0 it has no parent or child, so no closure item names it |
+| `add_edge` of no declared tree | none | nothing | both vertices `attribute_exists(pk)`, both edge items `attribute_not_exists(pk)` |
+| `add_edge`, per declared tree | both vertices | both exist, edge absent | as above |
+| | | the child has no parent | child `attribute_not_exists(up#t)` |
+| | | the child has no children | child `kids#t` absent or 0 |
+| | | the child's label (closure sort keys) | child `label = <read>` (closed here) |
+| | | the parent's ancestors (the child's ancestors, the closure partitions) | parent `up#t = <read>`, or absent |
+| | | the parent's label and child count | not used |
+| `remove_edge` of no declared tree | none | nothing | both edge items `attribute_exists(pk)`, both vertices exist |
+| `remove_edge`, per declared tree, child hanging under the edge | the child | the decision to detach, the ancestors (closure items deleted) | child `up#t = <read>` |
+| | | the child has no children | child `kids#t` absent or 0 |
+| | | the child's label (closure sort keys) | child `label = <read>` (closed here) |
+| | | the parent counts the child | implied: the child's ancestors end with the parent |
+| `remove_edge`, per declared tree, child not under the edge or missing | the child | the decision not to detach | child `up#t = <read>`, or absent (`keys::Stay`; closed here) |
+| `update_edge` | none | nothing | both edge items `attribute_exists(pk)` |
+
+Races this closed, none needing a stale read: a tree edge removed and attached again before a planned plain removal; a child missing at the read, then added and attached; a child deleted and added again with another label before an attach or (under the same ancestors) a detach; an update or delete of a vertex deleted and added again with other properties.
+
+- The properties as read, rather than a creation nonce or a revision that never restarts: an update or delete is derived from nothing else, so a re-added vertex with the same properties may take the write (the outcome of the serial order re-add, read, write). It needs no new attribute, no clock and no randomness, keeps `logic` pure, and changes no item format: items written before work as they are (`a_vertex_item_written_before_these_conditions_is_written_as_any`). The request carries the properties twice; write units count the item, not the request.
+- Every new condition goes into a vertex operation the transaction already has, so operation counts and the 96-level depth limit are unchanged.
+- The names `Stay`, `EdgeDelete::stay`, `Attach::label`, `Detach::label`, `old_properties`; `#label` as a placeholder in the adapter's conditions.
+- Not a race, left open: `remove_edge` takes the child to hang under the edge when its last ancestor is the edge's parent. With two edges of one tree between the same pair (the second added without the tree declared), removing either detaches the child.

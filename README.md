@@ -425,7 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 All operations return `Result<_, GraphError>`. Two variants are retryable, and nothing was written when either is returned:
 
-- `GraphError::Conflict`: another writer changed an item this write depends on (a vertex revision, a tree position, or a DynamoDB transaction conflict). Call the operation again; it reads again.
+- `GraphError::Conflict`: another writer changed an item this write depends on (a vertex's revision or properties, a tree position or a child's label, or a DynamoDB transaction conflict). Call the operation again; it reads again.
 - `GraphError::Throttled`: DynamoDB refused the request for capacity, after the SDK's own retries. Wait, then call again with backoff.
 
 Every other variant is final for the same input: an argument that does not parse (`Invalid`), a refusal by the graph rules (`VertexMissing`, `EdgeExists`, `VertexHasEdges`, `TreeHasChildren`, `TransactionTooLarge`, ...), invalid stored data (`CorruptVertex`, `CorruptEdge`, `CorruptKey`), or `Storage` for any other DynamoDB error.

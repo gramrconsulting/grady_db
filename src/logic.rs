@@ -395,7 +395,7 @@ where
 /// An edge of a tree that `trees` declares, through which its child end hangs under its parent
 /// end there, detaches the child in the same transaction: first the child is read with
 /// `get_vertices_fn` (only then), strongly consistent: a stale read that does not show the
-/// child attached yet removes the edge and leaves the child in the tree. Only a leaf is detached ([`GraphError::TreeHasChildren`]);
+/// child attached yet is refused as a conflict. Only a leaf is detached ([`GraphError::TreeHasChildren`]);
 /// its ancestors and closure items go and the parent counts one child less. The write holds
 /// only if what was read still holds, else [`GraphError::Conflict`]: read again and retry.
 pub async fn remove_edge<G, GF, F, Fut>(
