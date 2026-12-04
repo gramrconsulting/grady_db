@@ -785,7 +785,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "graph_ddb"
+name = "grady_db"
 version = "0.1.0"
 dependencies = [
  "aws-config",

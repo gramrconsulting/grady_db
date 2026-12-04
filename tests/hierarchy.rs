@@ -16,16 +16,16 @@ use aws_sdk_dynamodb::types::AttributeValue;
 use aws_smithy_json::deserialize::{json_token_iter, token::expect_document};
 use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
-use graph_ddb::domain::Order;
-use graph_ddb::domain::{
+use grady_db::domain::Order;
+use grady_db::domain::{
     Edge, Float, IndexKind, Indexes, Label, Parent, Properties, PropertyKey, Tree, TreeName, Trees,
     Value, Vertex, VertexId,
 };
-use graph_ddb::dynamodb::{self, get_vertices, put_edge, put_vertex};
-use graph_ddb::graph::{Branches, Graph as Handle, Port, Storage, Sub, between, gte};
-use graph_ddb::keys;
-use graph_ddb::logic::{GraphError, add_edge, add_vertex};
-use graph_ddb::traversal::{Element, Labels, OnVertex};
+use grady_db::dynamodb::{self, get_vertices, put_edge, put_vertex};
+use grady_db::graph::{Branches, Graph as Handle, Port, Storage, Sub, between, gte};
+use grady_db::keys;
+use grady_db::logic::{GraphError, add_edge, add_vertex};
+use grady_db::traversal::{Element, Labels, OnVertex};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};

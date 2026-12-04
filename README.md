@@ -1,16 +1,16 @@
 # grady_db
 
-`graph_ddb` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
+`grady_db` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
 
 ## Getting started
 
 ### Dependencies
 
-The crate is not published on crates.io; depend on it by path or git.
+The crate is not published on crates.io; depend on it from its git repository.
 
 ```toml
 [dependencies]
-graph_ddb = { path = "../graph_ddb" }
+grady_db = { git = "https://github.com/gramrconsulting/grady_db" }
 aws-config = "1"
 aws-sdk-dynamodb = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
@@ -40,9 +40,9 @@ Storage is a plain struct of async closures, one per storage operation (no trait
 ### A first graph
 
 ```rust,no_run
-use graph_ddb::domain::Value;
-use graph_ddb::dynamodb;
-use graph_ddb::graph::Graph;
+use grady_db::domain::Value;
+use grady_db::dynamodb;
+use grady_db::graph::Graph;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -65,7 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The same calls run in memory. Side by side with Gremlin:
 
-| Gremlin | graph_ddb |
+| Gremlin | grady_db |
 |---|---|
 | `g.V('alice').out('knows').has('age', 42).values('name')` | `g.v(["alice"]).out("knows").has("age", 42).values("name").await?` |
 | `g.V().has('name', 'Carol').in('knows').dedup().count()` | `g.v_has("name", "Carol").in_("knows").dedup().count().await?` |
@@ -74,9 +74,9 @@ The same calls run in memory. Side by side with Gremlin:
 `in` is a Rust keyword, hence `in_` (and `where_`). `V().has(..)` is a full scan in Gremlin unless the store indexes the key; here `v_has` needs the key declared in the handle's indexes, as there is no scan.
 
 ```rust
-use graph_ddb::domain::{IndexKind, Indexes, Order::Asc, PropertyKey, Value};
-use graph_ddb::graph::Graph;
-use graph_ddb::memory::Memory;
+use grady_db::domain::{IndexKind, Indexes, Order::Asc, PropertyKey, Value};
+use grady_db::graph::Graph;
+use grady_db::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -109,7 +109,7 @@ A vertex has an id, a label and properties. Ids, labels, property keys and tree 
 ```rust
 use std::collections::BTreeMap;
 
-use graph_ddb::domain::{Float, Label, ParseError, Properties, PropertyKey, Value, Vertex, VertexId};
+use grady_db::domain::{Float, Label, ParseError, Properties, PropertyKey, Value, Vertex, VertexId};
 
 let key = |k: &str| PropertyKey::parse(k).unwrap();
 let sensor = Vertex {
@@ -140,10 +140,10 @@ An edge is identified by (source, label, target): there are no parallel edges an
 ### Update and delete
 
 ```rust
-use graph_ddb::domain::{Properties, Value};
-use graph_ddb::graph::Graph;
-use graph_ddb::logic::GraphError;
-use graph_ddb::memory::Memory;
+use grady_db::domain::{Properties, Value};
+use grady_db::graph::Graph;
+use grady_db::logic::GraphError;
+use grady_db::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), GraphError> {
@@ -183,10 +183,10 @@ async fn main() -> Result<(), GraphError> {
 Without an index, a traversal can only start from known ids. To find vertices by a property, declare the key in the handle's `Indexes`: `IndexKind::Equality` (exact value), `IndexKind::Range` (comparisons on integers, floats and strings) or `IndexKind::Both`. Every write through the handle keeps the index items in step, in the vertex's transaction.
 
 ```rust
-use graph_ddb::domain::{IndexKind, Indexes, PropertyKey};
-use graph_ddb::graph::{Graph, gte, neq};
-use graph_ddb::logic::GraphError;
-use graph_ddb::memory::Memory;
+use grady_db::domain::{IndexKind, Indexes, PropertyKey};
+use grady_db::graph::{Graph, gte, neq};
+use grady_db::logic::GraphError;
+use grady_db::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -219,10 +219,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 When some edges form a hierarchy (site, building, meter, sensor), declare them as a tree in the handle's `Trees`. The library then keeps each vertex's ancestor list on the vertex and one closure item per (ancestor, descendant) pair, so "all ancestors" costs one vertex read and "all descendants, of any depth" one query.
 
 ```rust
-use graph_ddb::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
-use graph_ddb::graph::Graph;
-use graph_ddb::logic::GraphError;
-use graph_ddb::memory::Memory;
+use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
+use grady_db::graph::Graph;
+use grady_db::logic::GraphError;
+use grady_db::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -261,9 +261,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 A traversal is a start on the handle, steps and an async terminal. The builder is typed: traversers sit on vertices or on edges, and a step that makes no sense there does not compile (`in_v` on vertices, `vertices()` on edges). Results are a bag (a vertex reached twice comes back twice) and their order is unspecified, except after `order`.
 
 ```rust
-use graph_ddb::domain::{Label, Labels, Order};
-use graph_ddb::graph::{Direction, Graph, between, gt};
-use graph_ddb::memory::Memory;
+use grady_db::domain::{Label, Labels, Order};
+use grady_db::graph::{Direction, Graph, between, gt};
+use grady_db::memory::Memory;
 
 let g = Graph::builder().storage(Memory::new().storage()).build();
 let l = |s: &str| Label::parse(s).unwrap();
@@ -344,10 +344,10 @@ The full semantics and the cost of each step are in [docs/traversal.md](docs/tra
 - An invalid argument does not panic and needs no `?` on the step: the traversal keeps the first one and its terminal returns it as `GraphError::Invalid`, naming the argument, before any storage call. A start the indexes cannot answer is returned the same way.
 
 ```rust
-use graph_ddb::domain::ParseError;
-use graph_ddb::graph::Graph;
-use graph_ddb::logic::GraphError;
-use graph_ddb::memory::Memory;
+use grady_db::domain::ParseError;
+use grady_db::graph::Graph;
+use grady_db::logic::GraphError;
+use grady_db::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -363,10 +363,10 @@ async fn main() {
 The handle is a thin layer. Underneath, `logic` (the writes) and `traversal` (the builder and its terminals) are pure functions that take each storage operation as an async closure parameter; the handle parses the arguments and passes its own closures in. Use the core directly to choose the closures per call. Every traversal terminal takes the same five closures, in this order: edge queries, batch vertex reads, batch edge reads, index prefix queries, range queries.
 
 ```rust
-use graph_ddb::domain::{Label, VertexId};
-use graph_ddb::keys::Read;
-use graph_ddb::memory::Memory;
-use graph_ddb::traversal::{self, Traversal};
+use grady_db::domain::{Label, VertexId};
+use grady_db::keys::Read;
+use grady_db::memory::Memory;
+use grady_db::traversal::{self, Traversal};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -393,9 +393,9 @@ Every future of the library is `Send` whenever the storage closures and their fu
 ```rust
 use std::sync::Arc;
 
-use graph_ddb::domain::VertexId;
-use graph_ddb::graph::Graph;
-use graph_ddb::memory::Memory;
+use grady_db::domain::VertexId;
+use grady_db::graph::Graph;
+use grady_db::memory::Memory;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -433,7 +433,7 @@ Every other variant is final for the same input: an argument that does not parse
 ```rust
 use std::cell::Cell;
 
-use graph_ddb::logic::GraphError;
+use grady_db::logic::GraphError;
 
 /// Runs `attempt` again on a retryable error, at most `tries` times in all.
 async fn retrying<T, F, Fut>(tries: usize, mut attempt: F) -> Result<T, GraphError>

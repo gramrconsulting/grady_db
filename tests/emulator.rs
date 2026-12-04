@@ -11,25 +11,25 @@ use aws_sdk_dynamodb::operation::batch_write_item::BatchWriteItemError;
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
-use graph_ddb::domain::{
+use grady_db::domain::{
     Direction, Edge, EdgeWithProperties, Float, IndexKind, Indexes, Label, Order, Parent,
     Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
-use graph_ddb::dynamodb::{
+use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
     update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
-use graph_ddb::graph::{Graph, Query, gte};
-use graph_ddb::keys::{
+use grady_db::graph::{Graph, Query, gte};
+use grady_db::keys::{
     EdgeItem, EdgeWrite, Key, Place, Read, VertexDelete, VertexUpdate, closure_prefix, edge_key,
     range_key, vertex_key,
 };
-use graph_ddb::logic::{
+use grady_db::logic::{
     GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
     update_edge, update_vertex,
 };
-use graph_ddb::traversal::{self, Element, Labels, Repeat, Traversal, ids, vertices};
+use grady_db::traversal::{self, Element, Labels, Repeat, Traversal, ids, vertices};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
