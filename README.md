@@ -13,7 +13,7 @@ The crate is not published on crates.io; depend on it by path or git.
 graph_ddb = { path = "../graph_ddb" }
 aws-config = "1"
 aws-sdk-dynamodb = "1"
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ### The table
