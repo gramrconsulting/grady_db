@@ -1,17 +1,18 @@
 //! DynamoDB adapter: the only module that names the AWS SDK. Wrap these in closures for `logic`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::{
-    AttributeValue, CancellationReason, Delete, Put, TransactWriteItem, Update,
+    AttributeValue, CancellationReason, Delete, Put, ReturnValuesOnConditionCheckFailure,
+    TransactWriteItem, Update,
 };
 
 use crate::domain::Value;
-use crate::keys::{EdgeDelete, EdgeWrite, Key, KeyRange, Record, VertexWrite};
+use crate::keys::{EdgeDelete, EdgeWrite, Key, KeyRange, Record, VertexUpdate, VertexWrite};
 use crate::logic::StoreError;
 
 fn other<E: std::error::Error>(e: E) -> StoreError {
@@ -21,8 +22,9 @@ fn other<E: std::error::Error>(e: E) -> StoreError {
 /// Why a transaction was cancelled.
 #[derive(Debug, PartialEq)]
 enum Refusal {
-    /// The first operation, in request order, whose condition failed.
-    Condition(usize),
+    /// The first operation, in request order, whose condition failed, with the item it found
+    /// if the operation asked for it.
+    Condition(usize, Option<HashMap<String, AttributeValue>>),
     Store(StoreError),
 }
 
@@ -47,7 +49,7 @@ async fn transact(client: &Client, items: Vec<TransactWriteItem>) -> Result<(), 
 fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
     let first = |code| reasons.iter().position(|r| r.code() == Some(code));
     if let Some(i) = first("ConditionalCheckFailed") {
-        return Some(Refusal::Condition(i));
+        return Some(Refusal::Condition(i, reasons[i].item().cloned()));
     }
     first("TransactionConflict").map(|_| Refusal::Store(StoreError::Conflict))
 }
@@ -83,10 +85,10 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
         items.push(TransactWriteItem::builder().put(put).build());
     }
     transact(client, items).await.map_err(|r| match r {
-        Refusal::Condition(i) if i < write.degree.len() => {
+        Refusal::Condition(i, _) if i < write.degree.len() => {
             StoreError::Missing(write.degree[i].0.clone())
         }
-        Refusal::Condition(_) => StoreError::AlreadyExists,
+        Refusal::Condition(..) => StoreError::AlreadyExists,
         Refusal::Store(e) => e,
     })
 }
@@ -112,7 +114,7 @@ pub async fn delete_edge(
         items.push(add_degree(table, key, -(*n as i64))?);
     }
     transact(client, items).await.map_err(|r| match r {
-        Refusal::Condition(i) => {
+        Refusal::Condition(i, _) => {
             let key = write
                 .delete
                 .get(i)
@@ -219,15 +221,9 @@ pub async fn put_vertex(
     table: &str,
     write: VertexWrite,
 ) -> Result<(), StoreError> {
-    let props = write
-        .record
-        .properties
-        .into_iter()
-        .map(|(k, v)| (k, to_attr(v)))
-        .collect();
     let mut item = key_item(write.key);
     item.insert("label".into(), AttributeValue::S(write.record.label));
-    item.insert("props".into(), AttributeValue::M(props));
+    item.insert("props".into(), props_attr(write.record.properties));
     let number = |n: u64| AttributeValue::N(n.to_string());
     item.insert("degree".into(), number(write.record.degree));
     item.insert("revision".into(), number(write.record.revision));
@@ -267,7 +263,69 @@ pub async fn put_vertex(
     }
     // Only the vertex put has a condition.
     transact(client, items).await.map_err(|r| match r {
-        Refusal::Condition(_) => StoreError::AlreadyExists,
+        Refusal::Condition(..) => StoreError::AlreadyExists,
+        Refusal::Store(e) => e,
+    })
+}
+
+fn props_attr(properties: BTreeMap<String, Value>) -> AttributeValue {
+    AttributeValue::M(
+        properties
+            .into_iter()
+            .map(|(k, v)| (k, to_attr(v)))
+            .collect(),
+    )
+}
+
+fn put_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
+    let put = Put::builder()
+        .table_name(table)
+        .set_item(Some(key_item(key)))
+        .build()
+        .map_err(other)?;
+    Ok(TransactWriteItem::builder().put(put).build())
+}
+
+fn delete_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
+    let delete = Delete::builder()
+        .table_name(table)
+        .set_key(Some(key_item(key)))
+        .build()
+        .map_err(other)?;
+    Ok(TransactWriteItem::builder().delete(delete).build())
+}
+
+/// Applies a vertex update in one transaction: properties and revision on the vertex item
+/// (its degree untouched), index items deleted and put. Nothing is written when it is refused:
+/// `Missing` if the vertex is gone, `Conflict` if its revision moved on.
+pub async fn update_vertex(
+    client: &Client,
+    table: &str,
+    write: VertexUpdate,
+) -> Result<(), StoreError> {
+    let number = |n: u64| AttributeValue::N(n.to_string());
+    let update = Update::builder()
+        .table_name(table)
+        .set_key(Some(key_item(write.key.clone())))
+        .update_expression("SET props = :props, revision = :next")
+        .condition_expression("revision = :revision")
+        .expression_attribute_values(":props", props_attr(write.properties))
+        .expression_attribute_values(":next", number(write.revision + 1))
+        .expression_attribute_values(":revision", number(write.revision))
+        .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
+        .build()
+        .map_err(other)?;
+    let mut items = vec![TransactWriteItem::builder().update(update).build()];
+    for key in write.delete {
+        items.push(delete_key(table, key)?);
+    }
+    for key in write.put {
+        items.push(put_key(table, key)?);
+    }
+    // Only the vertex update has a condition; the item it found tells why it failed.
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(_, None) => StoreError::Missing(write.key),
+        Refusal::Condition(_, Some(_)) => StoreError::Conflict,
         Refusal::Store(e) => e,
     })
 }
@@ -333,7 +391,7 @@ mod tests {
             Some(Refusal::Store(StoreError::Conflict))
         );
         let both = reasons(&["TransactionConflict", "ConditionalCheckFailed"]);
-        assert_eq!(refusal(&both), Some(Refusal::Condition(1)));
+        assert_eq!(refusal(&both), Some(Refusal::Condition(1, None)));
         assert_eq!(refusal(&reasons(&["None", "ThrottlingError"])), None);
     }
 }

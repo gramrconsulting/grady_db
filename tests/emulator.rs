@@ -1,5 +1,6 @@
 //! Adapter tests against the AWS Emulator. Run with `emulator/test.sh`.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
@@ -15,10 +16,11 @@ use graph_ddb::domain::{
 };
 use graph_ddb::dynamodb::{
     delete_edge, get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix, query_range,
+    update_vertex as db_update_vertex,
 };
-use graph_ddb::keys::{EdgeWrite, Key, edge_key, range_key, vertex_key};
+use graph_ddb::keys::{EdgeWrite, Key, VertexUpdate, edge_key, range_key, vertex_key};
 use graph_ddb::logic::{
-    GraphError, StoreError, add_edge, add_vertex, edges, get_vertex, remove_edge,
+    GraphError, StoreError, add_edge, add_vertex, edges, get_vertex, remove_edge, update_vertex,
 };
 use graph_ddb::traversal::{Traversal, ids, vertices};
 
@@ -385,6 +387,139 @@ async fn a_removed_edge_is_gone_from_both_ends() {
     };
     assert_eq!([degree("alice").await, degree("bob").await], [0, 0]);
     assert_eq!(remove(&knows).await, Err(GraphError::EdgeMissing(knows)));
+}
+
+/// Sets or removes properties of vertex `id` through the adapter.
+async fn update(
+    client: &Client,
+    table: &str,
+    id: &str,
+    changes: &[(&str, Option<Value>)],
+    indexes: &Indexes,
+) -> Result<(), GraphError> {
+    let changes: BTreeMap<_, _> = changes
+        .iter()
+        .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+        .collect();
+    let get = |k| db_get_vertex(client, table, k);
+    let write = |w| db_update_vertex(client, table, w);
+    update_vertex(&v(id), &changes, indexes, get, write).await
+}
+
+/// Given alice (age 42, name Al, nick A) knows bob in DynamoDB, with age range-indexed, name
+/// both and nick equality, when she becomes 50 and Alice and loses her nick, then index
+/// starts find her by the new values only, and her edge count and revision are kept apart.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn an_update_moves_index_entries() {
+    let (client, table) = fresh_table("update").await;
+    add_v(&client, &table, &vertex("bob", "person", &[]))
+        .await
+        .unwrap();
+    let key = |k: &str| PropertyKey::parse(k).unwrap();
+    let indexes: Indexes = [
+        (key("age"), IndexKind::Range),
+        (key("name"), IndexKind::Both),
+        (key("nick"), IndexKind::Equality),
+    ]
+    .into();
+    let s = |x: &str| Value::Str(x.into());
+    let alice = vertex(
+        "alice",
+        "person",
+        &[("age", Value::Int(42)), ("name", s("Al")), ("nick", s("A"))],
+    );
+    add_vertex(&alice, &indexes, |w| put_vertex(&client, &table, w))
+        .await
+        .unwrap();
+    add(&client, &table, &edge("alice", "knows", "bob"))
+        .await
+        .unwrap();
+
+    let changes = [
+        ("age", Some(Value::Int(50))),
+        ("name", Some(s("Alice"))),
+        ("nick", None),
+    ];
+    update(&client, &table, "alice", &changes, &indexes)
+        .await
+        .unwrap();
+
+    let found =
+        async |t: Result<Traversal, GraphError>| run_ids(&client, &table, &t.unwrap()).await;
+    let named = |n: &str| Traversal::v_has(&indexes, key("name"), s(n));
+    let aged = |p| Traversal::v_has_where(&indexes, key("age"), p);
+    assert_eq!(found(named("Al")).await, vec![]);
+    assert_eq!(found(named("Alice")).await, vec![v("alice")]);
+    assert_eq!(
+        found(Traversal::v_has(&indexes, key("nick"), s("A"))).await,
+        vec![]
+    );
+    assert_eq!(found(aged(Predicate::Eq(Value::Int(42)))).await, vec![]);
+    assert_eq!(
+        found(aged(Predicate::Gte(Value::Int(50)))).await,
+        vec![v("alice")]
+    );
+    let by_name = Traversal::v_has_where(&indexes, key("name"), Predicate::Lte(s("Alice")));
+    assert_eq!(found(by_name).await, vec![v("alice")]);
+    let expected = vertex(
+        "alice",
+        "person",
+        &[("age", Value::Int(50)), ("name", s("Alice"))],
+    );
+    assert_eq!(read_v(&client, &table, "alice").await, Some(expected));
+    let record = db_get_vertex(&client, &table, vertex_key(&v("alice"))).await;
+    let record = record.unwrap().unwrap();
+    assert_eq!((record.degree, record.revision), (1, 1));
+}
+
+/// Given alice at revision 0 has since been updated to age 43, when a write based on revision 0
+/// reaches the adapter, then it is refused as a conflict and nothing of it is written; a write
+/// to a vertex that does not exist is refused as missing.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_stale_update_is_refused_by_the_adapter() {
+    let (client, table) = people("stale-update").await;
+    let none = Indexes::new();
+    update(
+        &client,
+        &table,
+        "alice",
+        &[("age", Some(Value::Int(43)))],
+        &none,
+    )
+    .await
+    .unwrap();
+    let stale = |id: &str| VertexUpdate {
+        key: vertex_key(&v(id)),
+        revision: 0,
+        properties: [("age".to_owned(), Value::Int(50))].into(),
+        delete: vec![],
+        put: vec![Key {
+            pk: "P#age#I#50".into(),
+            sk: format!("V#{id}"),
+        }],
+    };
+
+    assert_eq!(
+        db_update_vertex(&client, &table, stale("alice")).await,
+        Err(StoreError::Conflict)
+    );
+    let expected = vertex("alice", "person", &[("age", Value::Int(43))]);
+    assert_eq!(read_v(&client, &table, "alice").await, Some(expected));
+    let index = Key {
+        pk: "P#age#I#50".into(),
+        sk: "V#".into(),
+    };
+    assert_eq!(
+        query_prefix(&client, &table, index.clone()).await,
+        Ok(vec![])
+    );
+    assert_eq!(
+        db_update_vertex(&client, &table, stale("zed")).await,
+        Err(StoreError::Missing(vertex_key(&v("zed"))))
+    );
+    assert_eq!(query_prefix(&client, &table, index).await, Ok(vec![]));
 }
 
 /// Given a vertex whose out-edges exceed one 1 MB query page, when they are read,
