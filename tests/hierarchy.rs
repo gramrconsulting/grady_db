@@ -685,25 +685,32 @@ async fn imported_counts_match_the_source_per_kind() {
     // Visit once: each vertex is queried once in all; the walk ends when nothing new is reached.
     let once = Repeat::emit_first(50).visit_once();
     let all = Traversal::v_unchecked([vid(company)]).repeat_with(|b| b.both(None), once);
-    let vertices = run!(traversal::vertices, &all, client, &calls);
-    let from = Traversal::v_unchecked(vertices.iter().map(|v| v.id.clone())).out_e(None);
-    let edges = run!(traversal::edges, &from, client, &calls);
-
-    let labels = vertices.iter().map(|v| v.label.as_str().to_owned());
-    assert_eq!(tally(labels), expected_vertices);
-    assert_eq!(
-        tally(edges.iter().map(|e| e.edge.label.as_str().to_owned())),
-        expected_edges
+    let ids = run!(traversal::ids, &all, client, &calls);
+    let walked = Traversal::v_unchecked(ids.clone());
+    let vertices = run!(traversal::group_count_by_label, &walked, client, &calls);
+    let edges = run!(
+        traversal::group_count_by_label,
+        &walked.out_e(None),
+        client,
+        &calls
     );
+
+    let by_kind = |counts: BTreeMap<Label, usize>| {
+        let kinds = counts.into_iter().map(|(l, n)| (l.as_str().to_owned(), n));
+        kinds.collect::<BTreeMap<_, _>>()
+    };
+    let (vertex_count, edge_count) = (vertices.values().sum(), edges.values().sum());
+    assert_eq!(by_kind(vertices), expected_vertices);
+    assert_eq!(by_kind(edges), expected_edges);
     assert_eq!(
-        (vertices.len(), edges.len()),
-        (imported.vertices, imported.edges)
+        (ids.len(), vertex_count, edge_count),
+        (imported.vertices, imported.vertices, imported.edges)
     );
     let current = "per kind: level partitions, sensor, formula and reverse user-edge queries";
     cost(
         "all vertices and edges",
         &calls,
-        vertices.len() + edges.len(),
+        vertex_count + edge_count,
         current,
     );
 }
