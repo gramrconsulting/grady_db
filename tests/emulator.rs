@@ -1308,3 +1308,97 @@ async fn vertices_beyond_one_batch_are_all_read() {
     found.sort_by(|a, b| a.id.cmp(&b.id));
     assert_eq!(found, people);
 }
+
+/// Given alice (42) knows bob (30) since 2019 and carol (no age), bob knows the robot dave,
+/// and alice likes dave, in DynamoDB, when presence filters, where, not, union and the count,
+/// values and group_count terminals run, then each gives the answer worked out by hand.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn filters_unions_and_counts_run_against_dynamodb() {
+    let (client, table) = shared_table("filters-union").await;
+    for person in [
+        vertex("alice", "person", &[("age", Value::Int(42))]),
+        vertex("bob", "person", &[("age", Value::Int(30))]),
+        vertex("carol", "person", &[]),
+        vertex("dave", "robot", &[]),
+    ] {
+        add_v(&client, &table, &person).await.unwrap();
+    }
+    let since = props(&[("since", Value::Int(2019))]);
+    add_with(&client, &table, &edge("alice", "knows", "bob"), &since)
+        .await
+        .unwrap();
+    for (source, label, target) in [
+        ("alice", "knows", "carol"),
+        ("bob", "knows", "dave"),
+        ("alice", "likes", "dave"),
+    ] {
+        add(&client, &table, &edge(source, label, target))
+            .await
+            .unwrap();
+    }
+    let l = |name: &str| Label::parse(name).unwrap();
+    let all = || Traversal::v_unchecked(["alice", "bob", "carol", "dave"].map(v));
+    let alice = || Traversal::v_unchecked([v("alice")]);
+    let run = async |traversal: &Traversal| run_ids(&client, &table, traversal).await;
+
+    assert_eq!(
+        run(&all().has_key(key("age"))).await,
+        vec![v("alice"), v("bob")]
+    );
+    assert_eq!(
+        run(&all().has_not(key("age"))).await,
+        vec![v("carol"), v("dave")]
+    );
+    let robot_friend = |b: traversal::Body| b.out(l("knows")).has_label(l("robot"));
+    assert_eq!(run(&all().where_(robot_friend)).await, vec![v("bob")]);
+    assert_eq!(
+        run(&all().not(robot_friend)).await,
+        vec![v("alice"), v("carol"), v("dave")]
+    );
+    let with_self = alice().union(|u| u.branch(|b| b).branch(|b| b.out(l("knows"))));
+    assert_eq!(
+        run(&with_self).await,
+        vec![v("alice"), v("bob"), v("carol")]
+    );
+
+    let edges = |k| query_edges(&client, &table, k);
+    let get = |keys| get_vertices(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k);
+    let range = |r| query_range(&client, &table, r);
+    let neighbours = alice().out(None);
+    assert_eq!(
+        traversal::count(&neighbours, edges, get, query, range)
+            .await
+            .unwrap(),
+        3
+    );
+    let oldest_first = all().order(key("age"), Order::Desc);
+    assert_eq!(
+        traversal::values(&oldest_first, &key("age"), edges, get, query, range)
+            .await
+            .unwrap(),
+        vec![Value::Int(42), Value::Int(30)]
+    );
+    assert_eq!(
+        traversal::group_count_by_label(&neighbours, edges, get, query, range)
+            .await
+            .unwrap(),
+        BTreeMap::from([(l("person"), 2), (l("robot"), 1)])
+    );
+    let reached = Traversal::v_unchecked([v("alice"), v("bob")]).out(None);
+    let at = |id: &str| Element::Vertex(v(id));
+    assert_eq!(
+        traversal::group_count(&reached, edges, get, query, range)
+            .await
+            .unwrap(),
+        BTreeMap::from([(at("bob"), 1), (at("carol"), 1), (at("dave"), 2)])
+    );
+    let knows = alice().out_e(l("knows"));
+    assert_eq!(
+        traversal::group_count_by(&knows, &key("since"), edges, get, query, range)
+            .await
+            .unwrap(),
+        BTreeMap::from([(Value::Int(2019), 1)])
+    );
+}
