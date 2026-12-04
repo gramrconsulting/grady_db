@@ -165,6 +165,7 @@ enum Stage {
 pub struct Repeat {
     rounds: usize,
     ends: Ends,
+    once: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,8 +231,22 @@ impl Repeat {
         Self::ending(Ends::Until(condition(Until(Vec::new())).0), max_rounds)
     }
 
+    /// Takes each vertex at most once over the whole repeat, start included: a traverser on a
+    /// vertex already taken, in an earlier round or earlier in the same round, is dropped, so
+    /// it is neither expanded nor returned again. A breadth-first search: each reachable vertex
+    /// is queried once per direction in all. Unlike `dedup` in the body (one round) or
+    /// `simple_path` (one traverser's path), it remembers every vertex of every round.
+    pub fn visit_once(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
     fn ending(ends: Ends, rounds: usize) -> Self {
-        Self { rounds, ends }
+        Self {
+            rounds,
+            ends,
+            once: false,
+        }
     }
 }
 
@@ -907,11 +922,18 @@ where
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
+    let mut taken = HashSet::new();
+    let mut fresh = |traversers: Vec<(VertexId, Path)>| match repeat.once {
+        true => (traversers.into_iter())
+            .filter(|(id, _)| taken.insert(id.clone()))
+            .collect(),
+        false => traversers,
+    };
+    let mut current = fresh(start);
     let mut found = match repeat.ends {
-        Ends::EmitFirst => start.clone(),
+        Ends::EmitFirst => current.clone(),
         _ => Vec::new(),
     };
-    let mut current = start;
     for _ in 0..repeat.rounds {
         if current.is_empty() {
             break;
@@ -920,7 +942,7 @@ where
         for step in body {
             frontier = apply(step, frontier, query_edges_fn, get_vertices_fn, cache).await?;
         }
-        current = frontier.vertices();
+        current = fresh(frontier.vertices());
         match &repeat.ends {
             Ends::Last => {}
             Ends::Emit | Ends::EmitFirst => found.extend(current.iter().cloned()),
@@ -2084,6 +2106,102 @@ mod tests {
         assert_eq!((store.gets.get(), store.queries.get()), (1, 0));
         let looped = start(&["eve"]).repeat_with(|b| b.out(knows()), Repeat::emit_first(2));
         assert_eq!(store.ids(looped).await, vec!["eve", "eve", "eve"]);
+    }
+
+    /// Given fay knows gus, gus knows hal and hal knows fay, when out(knows) is repeated with
+    /// emit for 6 rounds, then the plain form goes round twice, a query per round, while visit
+    /// once reaches gus and hal, drops fay's return and stops: each vertex queried once.
+    #[tokio::test]
+    async fn visit_once_expands_each_vertex_of_a_cycle_once() {
+        let walk = |repeat: Repeat| start(&["fay"]).repeat_with(|b| b.out(knows()), repeat);
+        let store = Store::new();
+        assert_eq!(
+            store.ids(walk(Repeat::emit(6))).await,
+            vec!["fay", "fay", "gus", "gus", "hal", "hal"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 6));
+
+        let store = Store::new();
+        assert_eq!(
+            store.ids(walk(Repeat::emit(6).visit_once())).await,
+            vec!["gus", "hal"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 3));
+        assert_eq!(
+            store.paths(walk(Repeat::emit(6).visit_once())).await,
+            vec!["fay > gus", "fay > gus > hal"]
+        );
+        assert_eq!(
+            store.paths(walk(Repeat::emit_first(6).visit_once())).await,
+            vec!["fay", "fay > gus", "fay > gus > hal"]
+        );
+        assert_eq!(
+            store.ids(walk(Repeat::times(2).visit_once())).await,
+            vec!["hal"]
+        );
+        assert_eq!(
+            store.ids(walk(Repeat::times(3).visit_once())).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(store.ids(walk(Repeat::times(3))).await, vec!["fay"]);
+    }
+
+    /// Given alice knows bob and carol, who both know dave, when both(knows) is repeated with
+    /// emit for 3 rounds, then the plain form queries alice, bob, carol, then alice and dave
+    /// again (10 queries), and round 3 brings bob and carol back from both alices and both
+    /// daves: alice and dave twice, bob and carol five times. Visit once drops alice's
+    /// return and dave's second arrival in the same round: 8 queries, each person once.
+    #[tokio::test]
+    async fn visit_once_takes_a_vertex_reached_twice_in_a_round_once() {
+        let walk = |repeat: Repeat| start(&["alice"]).repeat_with(|b| b.both(knows()), repeat);
+        let store = Store::new();
+        assert_eq!(
+            store.ids(walk(Repeat::emit(3))).await,
+            [
+                vec!["alice"; 2],
+                vec!["bob"; 5],
+                vec!["carol"; 5],
+                vec!["dave"; 2]
+            ]
+            .concat()
+        );
+        assert_eq!(store.queries.get(), 10);
+
+        let store = Store::new();
+        assert_eq!(
+            store.ids(walk(Repeat::emit(3).visit_once())).await,
+            vec!["bob", "carol", "dave"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 8));
+        let paths = store.paths(walk(Repeat::emit(3).visit_once())).await;
+        // dave is kept once, through bob or through carol, unspecified which.
+        let through_bob = ["alice > bob", "alice > bob > dave", "alice > carol"];
+        let through_carol = ["alice > bob", "alice > carol", "alice > carol > dave"];
+        assert!(paths == through_bob || paths == through_carol, "{paths:?}");
+    }
+
+    /// Given the cycle fay, gus, hal of people, when out(knows) is repeated until a robot with a
+    /// bound of 10, then the plain form queries each round until the bound and visit once stops
+    /// after the three people; both find no one. Given alice reaches dave by likes in round 1 and
+    /// again through bob and carol in round 2, until with visit once returns him once.
+    #[tokio::test]
+    async fn visit_once_ends_an_until_walk_when_nothing_new_is_reached() {
+        let cycle = |repeat: Repeat| start(&["fay"]).repeat_with(|b| b.out(knows()), repeat);
+        let store = Store::new();
+        assert_eq!(
+            store.ids(cycle(Repeat::until(robot(), 10))).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(store.queries.get(), 10);
+        let store = Store::new();
+        let once = Repeat::until(robot(), 10).visit_once();
+        assert_eq!(store.ids(cycle(once)).await, Vec::<String>::new());
+        assert_eq!(store.queries.get(), 3);
+
+        let store = Store::new();
+        let once = Repeat::until(robot(), 5).visit_once();
+        let walk = start(&["alice"]).repeat_with(|b| b.out(None), once);
+        assert_eq!(store.paths(walk).await, vec!["alice > dave"]);
     }
 
     fn robot() -> impl FnOnce(Until) -> Until {
