@@ -8,7 +8,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 The model is Datomic on DynamoDB: Datomic stores its indices in DynamoDB tables and answers Datalog over them.
 Here, the indices are DynamoDB tables too, but the query language is graph-oriented, Gremlin-like (traversals such as `g.V().has(..).out(..)`), not Datalog.
 
-Index layout, the storage key design and the query language surface are still open design decisions. Record them here once they are made.
+Research and open questions: `reports/Graph index design on DynamoDB.md` (notes in `research_notes/`).
+
+## Design decisions
+
+Record decisions here as they are made. Index layout, key design and the query language surface are still open.
+
+- **Deployment:** the library must work from both short-lived callers (Lambda, no warm cache) and long-lived processes. Nothing may depend on a warm cache or a background process.
+- **No transactor:** no single serial writer as in Datomic. Writers are independent and use DynamoDB's own conditional writes and transactions where atomicity is needed.
+- **Reads:** eventual consistency is acceptable, so GSIs and stream-maintained items are allowed on read paths.
 
 ## Commands
 
