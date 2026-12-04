@@ -4,11 +4,12 @@ use std::collections::HashMap;
 
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
+use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Put, TransactWriteItem};
 
 use crate::domain::Value;
-use crate::keys::{EdgeWrite, Key, Record, VertexWrite};
+use crate::keys::{EdgeWrite, Key, KeyRange, Record, VertexWrite};
 use crate::logic::StoreError;
 
 fn other<E: std::error::Error>(e: E) -> StoreError {
@@ -73,12 +74,44 @@ pub async fn query_prefix(
     table: &str,
     prefix: Key,
 ) -> Result<Vec<Key>, StoreError> {
-    let items = client
+    let query = client
         .query()
         .table_name(table)
         .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
         .expression_attribute_values(":pk", AttributeValue::S(prefix.pk))
-        .expression_attribute_values(":sk", AttributeValue::S(prefix.sk))
+        .expression_attribute_values(":sk", AttributeValue::S(prefix.sk));
+    query_keys(query).await
+}
+
+/// Every key in the partition whose sort key lies in the range, across all pages.
+pub async fn query_range(
+    client: &Client,
+    table: &str,
+    range: KeyRange,
+) -> Result<Vec<Key>, StoreError> {
+    let condition = match (&range.from, &range.to) {
+        (Some(_), Some(_)) => "pk = :pk AND sk BETWEEN :from AND :to",
+        (Some(_), None) => "pk = :pk AND sk >= :from",
+        (None, Some(_)) => "pk = :pk AND sk <= :to",
+        (None, None) => "pk = :pk",
+    };
+    let mut query = client
+        .query()
+        .table_name(table)
+        .key_condition_expression(condition)
+        .expression_attribute_values(":pk", AttributeValue::S(range.pk));
+    if let Some(from) = range.from {
+        query = query.expression_attribute_values(":from", AttributeValue::S(from));
+    }
+    if let Some(to) = range.to {
+        query = query.expression_attribute_values(":to", AttributeValue::S(to));
+    }
+    query_keys(query).await
+}
+
+/// The keys of every item a query matches, following every page.
+async fn query_keys(query: QueryFluentBuilder) -> Result<Vec<Key>, StoreError> {
+    let items = query
         .into_paginator()
         .items()
         .send()

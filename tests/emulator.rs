@@ -13,7 +13,9 @@ use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
 use graph_ddb::domain::{
     Direction, Edge, IndexKind, Indexes, Label, PropertyKey, Value, Vertex, VertexId,
 };
-use graph_ddb::dynamodb::{get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix};
+use graph_ddb::dynamodb::{
+    get_vertex as db_get_vertex, put_edge, put_vertex, query_prefix, query_range,
+};
 use graph_ddb::keys::{EdgeWrite, Key, edge_key};
 use graph_ddb::logic::{GraphError, StoreError, add_edge, add_vertex, edges, get_vertex};
 use graph_ddb::traversal::{Traversal, ids, vertices};
@@ -122,7 +124,8 @@ async fn read(
 async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<VertexId> {
     let query = |k| query_prefix(client, table, k);
     let get = |k| db_get_vertex(client, table, k);
-    let mut found = ids(traversal, query, get).await.unwrap();
+    let range = |r| query_range(client, table, r);
+    let mut found = ids(traversal, query, get, range).await.unwrap();
     found.sort();
     found
 }
@@ -394,6 +397,7 @@ async fn a_traversal_runs_against_dynamodb() {
     let knows = || Label::parse("knows").unwrap();
     let query = |k| query_prefix(&client, &table, k);
     let get = |k| db_get_vertex(&client, &table, k);
+    let range = |r| query_range(&client, &table, r);
 
     let two_hops = Traversal::v([v("alice"), v("ghost")])
         .out(knows())
@@ -410,7 +414,10 @@ async fn a_traversal_runs_against_dynamodb() {
             PropertyKey::parse("model").unwrap(),
             Value::Str("D-1".into()),
         );
-    assert_eq!(vertices(&robots, query, get).await.unwrap(), vec![dave]);
+    assert_eq!(
+        vertices(&robots, query, get, range).await.unwrap(),
+        vec![dave]
+    );
 
     let back = Traversal::v([v("dave")]).in_(None).both(knows()).dedup();
     assert_eq!(
@@ -480,8 +487,9 @@ async fn a_traversal_starts_from_the_value_index() {
     let friends = aged(42).out(Label::parse("knows").unwrap());
     let query = |k| query_prefix(&client, &table, k);
     let get = |k| db_get_vertex(&client, &table, k);
+    let range = |r| query_range(&client, &table, r);
     assert_eq!(
-        vertices(&friends, query, get).await.unwrap(),
+        vertices(&friends, query, get, range).await.unwrap(),
         vec![person("bob", 30, "Bob #1")]
     );
 }

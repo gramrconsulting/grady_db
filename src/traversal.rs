@@ -8,7 +8,9 @@ use std::collections::{HashMap, HashSet};
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use crate::domain::{Direction, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId};
-use crate::keys::{Key, Record, index_prefix, vertex_from_index_key};
+use crate::keys::{
+    Key, KeyRange, Record, index_prefix, range_of, vertex_from_index_key, vertex_from_range_key,
+};
 use crate::logic::{GraphError, StoreError, edges, get_vertex, storage};
 
 /// Storage calls in flight at once while a frontier is expanded or loaded.
@@ -30,6 +32,7 @@ enum Step {
 enum Start {
     Ids(Vec<VertexId>),
     Has(PropertyKey, Value),
+    Range(KeyRange),
 }
 
 /// What a traversal is made of: a plain step, or a bounded repeat of plain steps.
@@ -122,6 +125,27 @@ impl Traversal {
         }
         Ok(Self {
             start: Start::Has(key, value),
+            stages: Vec::new(),
+        })
+    }
+
+    /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
+    /// index with one paged query. Refused unless `indexes` declares a range index on `key`,
+    /// and for a predicate the index cannot answer (`Neq`, a bool, mixed types, text with NUL):
+    /// there is no scan to fall back on.
+    ///
+    /// Finds only vertices added with `key` range-declared; results are not in value order.
+    pub fn v_has_where(
+        indexes: &Indexes,
+        key: PropertyKey,
+        predicate: Predicate,
+    ) -> Result<Self, GraphError> {
+        if !indexes.get(&key).is_some_and(|k| k.range()) {
+            return Err(GraphError::NotIndexed(key));
+        }
+        let range = range_of(&key, &predicate).ok_or(GraphError::NotRangeIndexable(predicate))?;
+        Ok(Self {
+            start: Start::Range(range),
             stages: Vec::new(),
         })
     }
@@ -334,10 +358,11 @@ where
     })
 }
 
-async fn run<Q, QF, G, GF>(
+async fn run<Q, QF, G, GF, R, RF>(
     traversal: &Traversal,
     query_prefix_fn: &Q,
     get_vertex_fn: &G,
+    query_range_fn: R,
     cache: &mut Cache,
 ) -> Result<Vec<VertexId>, GraphError>
 where
@@ -345,6 +370,8 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let mut frontier: Vec<VertexId> = match &traversal.start {
         Start::Ids(ids) => {
@@ -360,6 +387,13 @@ where
             .map_err(storage)?
             .into_iter()
             .map(|k| vertex_from_index_key(&k).ok_or(GraphError::CorruptKey(k)))
+            .collect::<Result<_, _>>()?,
+        Start::Range(range) if range.is_empty() => Vec::new(),
+        Start::Range(range) => query_range_fn(range.clone())
+            .await
+            .map_err(storage)?
+            .into_iter()
+            .map(|k| vertex_from_range_key(&k).ok_or(GraphError::CorruptKey(k)))
             .collect::<Result<_, _>>()?,
     };
     for stage in &traversal.stages {
@@ -392,41 +426,57 @@ where
 
 /// Runs `traversal` and returns the ids of the vertices it ends on. `query_prefix_fn` and
 /// `get_vertex_fn` are the storage closures of `logic::edges` and `logic::get_vertex`;
-/// they are called many times.
-pub async fn ids<Q, QF, G, GF>(
+/// they are called many times. `query_range_fn` returns every key of a [`KeyRange`]; it is
+/// called at most once, for a range start.
+pub async fn ids<Q, QF, G, GF, R, RF>(
     traversal: &Traversal,
     query_prefix_fn: Q,
     get_vertex_fn: G,
+    query_range_fn: R,
 ) -> Result<Vec<VertexId>, GraphError>
 where
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
+    let mut cache = Cache::new();
     run(
         traversal,
         &query_prefix_fn,
         &get_vertex_fn,
-        &mut Cache::new(),
+        query_range_fn,
+        &mut cache,
     )
     .await
 }
 
 /// Like [`ids`], but returns the vertices with their labels and properties.
-pub async fn vertices<Q, QF, G, GF>(
+pub async fn vertices<Q, QF, G, GF, R, RF>(
     traversal: &Traversal,
     query_prefix_fn: Q,
     get_vertex_fn: G,
+    query_range_fn: R,
 ) -> Result<Vec<Vertex>, GraphError>
 where
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     G: Fn(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let mut cache = Cache::new();
-    let found = run(traversal, &query_prefix_fn, &get_vertex_fn, &mut cache).await?;
+    let found = run(
+        traversal,
+        &query_prefix_fn,
+        &get_vertex_fn,
+        query_range_fn,
+        &mut cache,
+    )
+    .await?;
     load(&mut cache, &found, &get_vertex_fn).await?;
     Ok(found.iter().filter_map(|id| cache[id].clone()).collect())
 }
@@ -448,6 +498,7 @@ mod tests {
         items: BTreeMap<Key, Option<Record>>,
         queries: Cell<usize>,
         gets: Cell<usize>,
+        ranges: Cell<usize>,
     }
 
     fn v(id: &str) -> VertexId {
@@ -499,6 +550,7 @@ mod tests {
                 items,
                 queries: Cell::new(0),
                 gets: Cell::new(0),
+                ranges: Cell::new(0),
             }
         }
 
@@ -517,11 +569,28 @@ mod tests {
             Ok(self.items.get(&key).cloned().flatten())
         }
 
+        async fn range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
+            self.ranges.set(self.ranges.get() + 1);
+            Ok(self
+                .items
+                .keys()
+                .filter(|k| k.pk == range.pk)
+                .filter(|k| range.from.as_ref().is_none_or(|from| k.sk >= *from))
+                .filter(|k| range.to.as_ref().is_none_or(|to| k.sk <= *to))
+                .cloned()
+                .collect())
+        }
+
         /// The ids the traversal ends on, sorted: result order is unspecified.
         async fn ids(&self, traversal: Traversal) -> Vec<String> {
-            let found = ids(&traversal, |k| self.query(k), |k| self.get(k))
-                .await
-                .unwrap();
+            let found = ids(
+                &traversal,
+                |k| self.query(k),
+                |k| self.get(k),
+                |r| self.range(r),
+            )
+            .await
+            .unwrap();
             let mut found: Vec<String> = found.iter().map(|id| id.as_str().to_owned()).collect();
             found.sort();
             found
@@ -645,6 +714,7 @@ mod tests {
             &start(&["alice"]).out(None),
             |_| async { Err(StoreError::Other("throttled".into())) },
             |k| store.get(k),
+            |r| store.range(r),
         )
         .await;
         assert_eq!(failed, Err(GraphError::Storage("throttled".into())));
@@ -753,9 +823,14 @@ mod tests {
     async fn vertices_returns_labels_and_properties() {
         let store = Store::new();
         let traversal = start(&["alice"]).out(label("knows"));
-        let mut found = vertices(&traversal, |k| store.query(k), |k| store.get(k))
-            .await
-            .unwrap();
+        let mut found = vertices(
+            &traversal,
+            |k| store.query(k),
+            |k| store.get(k),
+            |r| store.range(r),
+        )
+        .await
+        .unwrap();
         found.sort_by(|a, b| a.id.cmp(&b.id));
 
         let person = |id: &str, years| Vertex {
@@ -1131,5 +1206,97 @@ mod tests {
         };
         let traversal = start(&["alice"]).repeat_emit(grown, 2);
         assert_eq!(store.ids(traversal).await, vec!["bob", "carol"]);
+    }
+    fn ranged(keys: &[&str]) -> Indexes {
+        keys.iter()
+            .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Range))
+            .collect()
+    }
+
+    /// Given the boundary people with age and name range-indexed, when a traversal starts from
+    /// each predicate but neq, then it finds the same hand-worked people as has_where.
+    #[tokio::test]
+    async fn a_range_start_finds_the_vertices_satisfying_the_predicate_at_its_bounds() {
+        let indexes = ranged(&["age", "name"]);
+        let store = boundary_people(&indexes).await;
+        let cases = boundary_cases();
+        let cases = cases
+            .into_iter()
+            .filter(|(_, p, _)| !matches!(p, Predicate::Neq(_)));
+        for (key, predicate, expected) in cases {
+            let traversal = Traversal::v_has_where(&indexes, key, predicate.clone()).unwrap();
+            assert_eq!(store.ids(traversal).await, expected, "{predicate:?}");
+        }
+        let text = Traversal::v_has_where(&indexes, age(), Predicate::Eq(Value::Str("30".into())));
+        assert_eq!(store.ids(text.unwrap()).await, vec!["y"]);
+    }
+
+    /// Given ages range-indexed, when a traversal starts from age >= 30, then x30 and x31 are
+    /// found with one range query, no prefix query and no vertex reads.
+    #[tokio::test]
+    async fn a_range_start_costs_one_range_query_and_no_vertex_reads() {
+        let indexes = ranged(&["age"]);
+        let store = boundary_people(&indexes).await;
+        let traversal = Traversal::v_has_where(&indexes, age(), Predicate::Gte(Value::Int(30)));
+        assert_eq!(store.ids(traversal.unwrap()).await, vec!["x30", "x31"]);
+        let calls = (store.ranges.get(), store.queries.get(), store.gets.get());
+        assert_eq!(calls, (1, 0, 0));
+    }
+
+    /// Given between(31, 30), whose range is empty, then nothing is found and nothing queried.
+    #[tokio::test]
+    async fn a_reversed_between_start_makes_no_query() {
+        let indexes = ranged(&["age"]);
+        let store = boundary_people(&indexes).await;
+        let reversed = Predicate::Between(Value::Int(31), Value::Int(30));
+        let traversal = Traversal::v_has_where(&indexes, age(), reversed).unwrap();
+        assert_eq!(store.ids(traversal).await, Vec::<String>::new());
+        assert_eq!(store.ranges.get(), 0);
+    }
+
+    /// Given age has a range index and name only an equality index, then a range start is
+    /// refused for neq, for a bool, and on name or an undeclared key, instead of scanning.
+    #[tokio::test]
+    async fn a_range_start_the_index_cannot_answer_is_refused() {
+        let mut indexes = ranged(&["age"]);
+        indexes.insert(name_key(), IndexKind::Equality);
+        let neq = Predicate::Neq(Value::Int(30));
+        assert_eq!(
+            Traversal::v_has_where(&indexes, age(), neq.clone()),
+            Err(GraphError::NotRangeIndexable(neq))
+        );
+        let flag = Predicate::Eq(Value::Bool(true));
+        assert_eq!(
+            Traversal::v_has_where(&indexes, age(), flag.clone()),
+            Err(GraphError::NotRangeIndexable(flag))
+        );
+        let named = Predicate::Gt(Value::Str("a".into()));
+        assert_eq!(
+            Traversal::v_has_where(&indexes, name_key(), named.clone()),
+            Err(GraphError::NotIndexed(name_key()))
+        );
+        let shoe = PropertyKey::parse("shoe").unwrap();
+        assert_eq!(
+            Traversal::v_has_where(&indexes, shoe.clone(), named),
+            Err(GraphError::NotIndexed(shoe))
+        );
+    }
+
+    /// Given the fixture graph plus range items for alice (42), bob (30) and carol (42),
+    /// when out(knows) and age < 35 follow a start from age > 35, then alice and carol start,
+    /// reach bob, carol and dave, and only bob (30) is kept.
+    #[tokio::test]
+    async fn steps_follow_a_range_start() {
+        let mut store = Store::new();
+        for (id, years) in [("alice", 42), ("bob", 30), ("carol", 42)] {
+            let item = crate::keys::range_key(&age(), &Value::Int(years), &v(id)).unwrap();
+            store.items.insert(item, None);
+        }
+        let traversal =
+            Traversal::v_has_where(&ranged(&["age"]), age(), Predicate::Gt(Value::Int(35)))
+                .unwrap()
+                .out(knows())
+                .has_where(age(), Predicate::Lt(Value::Int(35)));
+        assert_eq!(store.ids(traversal).await, vec!["bob"]);
     }
 }

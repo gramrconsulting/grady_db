@@ -1,6 +1,8 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
-use crate::domain::{Direction, Edge, Indexes, Label, PropertyKey, Value, Vertex, VertexId};
+use crate::domain::{
+    Direction, Edge, Indexes, Label, Predicate, PropertyKey, Value, Vertex, VertexId,
+};
 
 use crate::keys::{
     END, EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix, index_key,
@@ -28,6 +30,8 @@ pub enum GraphError {
     VertexMissing(VertexId),
     #[error("property key {0:?} is not indexed")]
     NotIndexed(PropertyKey),
+    #[error("predicate {0:?} cannot be answered from the range index")]
+    NotRangeIndexable(Predicate),
     #[error("edge {0:?} already exists")]
     EdgeExists(Edge),
     #[error(
