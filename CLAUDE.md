@@ -12,7 +12,7 @@ Research and open questions: `reports/Graph index design on DynamoDB.md` (notes 
 
 ## Design decisions
 
-Record decisions here as they are made. The query language surface, value indexes, counts, updates and deletes are still open.
+Record decisions here as they are made. Counts, updates and deletes are still open.
 
 - **Deployment:** the library must work from both short-lived callers (Lambda, no warm cache) and long-lived processes. Nothing may depend on a warm cache or a background process.
 - **No transactor:** no single serial writer as in Datomic. Writers are independent and use DynamoDB's own conditional writes and transactions where atomicity is needed.
@@ -22,13 +22,19 @@ Record decisions here as they are made. The query language surface, value indexe
   - Out-edge: `pk = V#<source>`, `sk = O#<label>#<target>`.
   - In-edge: `pk = V#<target>`, `sk = I#<label>#<source>`. Target-first, so `in()` works with or without a label.
   - `#` is not allowed in vertex ids or labels, and a label prefix ends with `#`, so `knows` never matches `knowsx`.
-  - No GSI for the reverse edge. Value indexes and counts are declared, not automatic; their layout is still open.
+  - No GSI for the reverse edge. Counts are still open.
+- **Value index:** base-table items, no GSI. For each property whose key the caller declares, `pk = P#<property key>#<S|I|B>#<value>`, `sk = V#<id>`, written in the same transaction as the vertex.
+  - Equality only: the value is in the partition key, so range lookups (`age > 30`) need a second layout.
+  - Declared by the caller: a `BTreeSet<PropertyKey>` passed to `add_vertex` and to `Traversal::v_has`, which refuses an undeclared key.
+  - No backfill: a vertex added before a key was declared, or by a writer with a different declaration, is missing from the index, and a lookup cannot tell.
+  - A delete must remove the index items in the vertex's transaction; index starts skip the existence read.
+  - All vertices sharing one key and value sit in one partition, and an index start reads all of it.
 - **Duplicate edge:** adding an edge that already exists is refused with `EdgeExists`; it is not an idempotent upsert.
 - **Vertices:** a vertex has an id, a label and properties. `add_edge` requires both vertices to exist, checked in the same transaction as the edge pair.
 - **Table management:** creating the table is not part of the library API; tests create their own.
-- **Open:** `VertexId` and `Label` have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key at 2,048.
+- **Open:** `VertexId`, `Label` and indexed string values have no length limit yet, but DynamoDB caps the sort key (`O#<label>#<id>`) at 1,024 bytes and the partition key (`V#<id>`, `P#<key>#S#<value>`) at 2,048. Over-long keys fail in DynamoDB as a `Storage` error.
 - **Traversal language:** an embedded Rust builder (`Traversal::v(ids).out(label).has(key, value)`) producing a list of steps; no text syntax yet.
-  - A traversal starts from vertex ids only. `V()` without ids and `V().has(..)` need a scan or a value index; never scan.
+  - A traversal starts from vertex ids (`Traversal::v`) or from the value index (`Traversal::v_has`). `V()` without either needs a scan; never scan.
   - Steps: `out`, `in_`, `both` (one label or `None`), `has_label`, `has` (equality), `dedup`, `limit`. Terminals: `ids`, `vertices`.
   - Bag semantics as in Gremlin: two paths to a vertex yield it twice; `both` yields a self-loop vertex twice. Unknown start ids are dropped.
   - Result order is unspecified, for traversals and for `logic::edges`. Tests sort results before comparing; `limit` keeps any `n`.
