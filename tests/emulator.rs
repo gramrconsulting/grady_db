@@ -29,8 +29,34 @@ use graph_ddb::logic::{
 };
 use graph_ddb::traversal::{self, Element, Traversal, ids, vertices};
 
-/// A client that can only reach a local emulator, and a fresh table for one test.
+/// A client and a fresh table for one test. The client can only reach a local emulator,
+/// unless `emulator/test-aws.sh` asked for real DynamoDB.
 async fn fresh_table(test: &str) -> (Client, String) {
+    let client = if std::env::var("GRAPH_DDB_REAL_AWS").as_deref() == Ok("1") {
+        assert!(
+            std::env::var("AWS_ENDPOINT_URL").is_err(),
+            "GRAPH_DDB_REAL_AWS and AWS_ENDPOINT_URL are both set"
+        );
+        // Credentials and region come from AWS_PROFILE and AWS_REGION.
+        Client::new(
+            &aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .load()
+                .await,
+        )
+    } else {
+        emulator_client().await
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    // test-aws.sh deletes tables by this prefix.
+    let table = format!("graph-ddb-test-{test}-{nanos}");
+    create_table(&client, &table).await;
+    (client, table)
+}
+
+async fn emulator_client() -> Client {
     let endpoint = std::env::var("AWS_ENDPOINT_URL")
         .expect("AWS_ENDPOINT_URL is not set: run these tests with emulator/test.sh");
     assert!(
@@ -53,14 +79,7 @@ async fn fresh_table(test: &str) -> (Client, String) {
         .http_client(http_client)
         .load()
         .await;
-    let client = Client::new(&config);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let table = format!("{test}-{nanos}");
-    create_table(&client, &table).await;
-    (client, table)
+    Client::new(&config)
 }
 
 /// The table the library expects: string `pk` and `sk`, on-demand.
