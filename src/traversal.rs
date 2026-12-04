@@ -87,6 +87,8 @@ enum Step {
     HasWhere(PropertyKey, Predicate),
     HasKey(PropertyKey),
     HasNot(PropertyKey),
+    /// Keeps the traversers on one of these vertices, by id alone.
+    HasId(BTreeSet<VertexId>),
     /// Keeps the traversers from whose element the sub-traversal yields something.
     Where(Vec<Step>),
     /// Keeps the traversers from whose element the sub-traversal yields nothing.
@@ -176,6 +178,11 @@ impl Until {
     /// Holds for a vertex that lacks the property `key`.
     pub fn has_not(self, key: PropertyKey) -> Self {
         self.then(Step::HasNot(key))
+    }
+
+    /// Holds for a vertex whose id is one of `ids`; reads nothing.
+    pub fn has_id(self, ids: impl IntoIterator<Item = VertexId>) -> Self {
+        self.then(Step::HasId(ids.into_iter().collect()))
     }
 
     fn then(mut self, step: Step) -> Self {
@@ -344,6 +351,11 @@ impl<At> Body<At> {
 }
 
 impl Body {
+    /// Keeps the traversers whose vertex id is one of `ids` (see [`Traversal::has_id`]).
+    pub fn has_id(self, ids: impl IntoIterator<Item = VertexId>) -> Self {
+        self.then(Step::HasId(ids.into_iter().collect()))
+    }
+
     /// Moves along edges to the vertices at their other end; the path records only the vertex.
     fn hop(self, directions: &'static [Direction], labels: Labels) -> Self {
         let edges: Body<OnEdge> = self.to(Step::Edges(directions, labels, EdgeInPath::Skipped));
@@ -650,6 +662,13 @@ impl Traversal {
         }
         let range = range_of(&key, &predicate).ok_or(GraphError::NotRangeIndexable(predicate))?;
         Ok(Self::starting(Start::Range(range)))
+    }
+
+    /// Keeps the traversers whose vertex id is one of `ids`, as Gremlin's `hasId`. It reads
+    /// nothing, so an unchecked id of no vertex passes if listed. The negative form is
+    /// `not(|b| b.has_id(ids))`; on edges, `where_(|e| e.out_v().has_id(ids))` tests the source.
+    pub fn has_id(self, ids: impl IntoIterator<Item = VertexId>) -> Self {
+        self.then(Step::HasId(ids.into_iter().collect()))
     }
 
     /// Applies the body `times` times, each to the traversers the last round left; the result
@@ -1445,6 +1464,11 @@ where
         (Step::Descendants(tree, label), Vertices(ids)) => {
             Vertices(descend(&ids, tree, label.as_ref(), query_prefix_fn).await?)
         }
+        (Step::HasId(wanted), Vertices(ids)) => Vertices(
+            ids.into_iter()
+                .filter(|(id, _)| wanted.contains(id))
+                .collect(),
+        ),
         (Step::SimplePath, Vertices(ids)) => Vertices(
             ids.into_iter()
                 .filter(|(_, path)| is_simple(path))
@@ -1643,10 +1667,15 @@ where
             Ends::Last => {}
             Ends::Emit | Ends::EmitFirst => found.extend(current.iter().cloned()),
             Ends::Until(condition) => {
-                load(cache, current.iter().map(|(id, _)| id), get_vertices_fn).await?;
+                // An id test needs no read.
+                if condition.iter().any(|step| !matches!(step, Step::HasId(_))) {
+                    load(cache, current.iter().map(|(id, _)| id), get_vertices_fn).await?;
+                }
                 let done = |(id, _): &(VertexId, Path)| {
-                    let vertex = cache.vertices[id].as_ref();
-                    vertex.is_some_and(|v| condition.iter().all(|step| holds(step, v)))
+                    condition.iter().all(|step| match step {
+                        Step::HasId(ids) => ids.contains(id),
+                        step => cache.vertices[id].as_ref().is_some_and(|v| holds(step, v)),
+                    })
                 };
                 let (done, rest) = current.into_iter().partition(done);
                 found.extend(done);
@@ -6094,5 +6123,43 @@ mod tests {
         assert_eq!(cost("ann").await, (vec![1], vec![4, 12]));
         assert_eq!(cost("dan").await, (vec![1], vec![4, 12]));
         assert_eq!(cost("ben").await, (vec![1], vec![4]));
+    }
+
+    /// Given the fixture, when alice, bob, ghost (no vertex) and alice again are kept by id
+    /// among alice, ghost and dave, then alice twice and ghost remain, and its negative form
+    /// keeps bob; neither reads a vertex.
+    #[tokio::test]
+    async fn has_id_keeps_the_listed_vertices_without_a_read() {
+        let store = Store::new();
+        let four = || unchecked(&["alice", "bob", "ghost", "alice"]);
+        let kept = four().has_id(ids_of(&["alice", "ghost", "dave"]));
+        assert_eq!(store.ids(kept).await, vec!["alice", "alice", "ghost"]);
+        let others = four().not(|b| b.has_id(ids_of(&["alice", "ghost"])));
+        assert_eq!(store.ids(others).await, vec!["bob"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (0, 0));
+    }
+
+    /// Given alice knows bob and carol, fay knows gus knows hal, and carol knows dave, when
+    /// has_id runs in a repeat body, an until condition and on an edge's source, then: alice's
+    /// friends among bob and carol are both (1 query); the walk from fay until hal ends on hal
+    /// after 2 rounds (2 queries, no vertex read); dave's knows edges from carol are carol's.
+    #[tokio::test]
+    async fn has_id_runs_in_bodies_until_conditions_and_on_edge_ends() {
+        let store = Store::new();
+        let friends =
+            unchecked(&["alice"]).repeat(|b| b.out(knows()).has_id(ids_of(&["bob", "carol"])), 1);
+        assert_eq!(store.ids(friends).await, vec!["bob", "carol"]);
+        assert_eq!(store.queries.get(), 1);
+        let walk = unchecked(&["fay"]).repeat_with(
+            |b| b.out(knows()),
+            Repeat::until(|c| c.has_id([v("hal")]), 5),
+        );
+        assert_eq!(store.ids(walk).await, vec!["hal"]);
+        assert_eq!(store.queries.get(), 3);
+        let from_carol = unchecked(&["dave"])
+            .in_e(knows())
+            .where_(|e| e.out_v().has_id([v("carol")]));
+        assert_eq!(store.edge_names(from_carol).await, vec!["carol knows dave"]);
+        assert_eq!((store.gets.get(), store.queries.get()), (0, 4));
     }
 }
