@@ -4,7 +4,7 @@
 //! Results are a bag in a fixed order: traversers keep their order, and each expansion lists
 //! neighbours in sort-key order (label, then neighbour id); `both` lists out before in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 
@@ -20,6 +20,8 @@ enum Step {
     Out(Option<Label>),
     In(Option<Label>),
     Both(Option<Label>),
+    Dedup,
+    Limit(usize),
 }
 
 /// A traversal, built step by step and run with [`ids`].
@@ -56,6 +58,16 @@ impl Traversal {
     /// Moves along outgoing, then incoming edges; a self-loop yields its vertex twice.
     pub fn both(self, label: impl Into<Option<Label>>) -> Self {
         self.then(Step::Both(label.into()))
+    }
+
+    /// Keeps the first traverser at each vertex.
+    pub fn dedup(self) -> Self {
+        self.then(Step::Dedup)
+    }
+
+    /// Keeps the first `n` traversers. Steps before it still read everything they match.
+    pub fn limit(self, n: usize) -> Self {
+        self.then(Step::Limit(n))
     }
 }
 
@@ -163,6 +175,17 @@ where
             Step::Both(label) => {
                 let directions = [Direction::Out, Direction::In];
                 expand(frontier, &directions, label.as_ref(), query_prefix_fn).await?
+            }
+            Step::Dedup => {
+                let mut seen = HashSet::new();
+                frontier
+                    .into_iter()
+                    .filter(|id| seen.insert(id.clone()))
+                    .collect()
+            }
+            Step::Limit(n) => {
+                frontier.truncate(*n);
+                frontier
             }
         };
     }
@@ -406,5 +429,34 @@ mod tests {
         )
         .await;
         assert_eq!(failed, Err(GraphError::Storage("throttled".into())));
+    }
+
+    /// Given dave is reached twice, when dedup follows, then he comes back once.
+    #[tokio::test]
+    async fn dedup_keeps_the_first_traverser_at_each_vertex() {
+        let store = Store::new();
+        let reached = start(&["alice"]).out(None).out(None).in_(label("knows"));
+        assert_eq!(
+            store.ids(reached.clone()).await,
+            vec!["bob", "carol", "bob", "carol"]
+        );
+        assert_eq!(store.ids(reached.dedup()).await, vec!["bob", "carol"]);
+    }
+
+    #[tokio::test]
+    async fn limit_keeps_the_first_traversers() {
+        let store = Store::new();
+        assert_eq!(
+            store.ids(start(&["alice"]).out(None).limit(2)).await,
+            vec!["bob", "carol"]
+        );
+        assert_eq!(
+            store.ids(start(&["alice"]).out(None).limit(0)).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store.ids(start(&["alice"]).out(None).limit(9)).await,
+            vec!["bob", "carol", "dave"]
+        );
     }
 }
