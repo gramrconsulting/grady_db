@@ -108,7 +108,7 @@ enum EdgeInPath {
 enum Start {
     Ids(Vec<VertexId>),
     Unchecked(Vec<VertexId>),
-    Has(PropertyKey, Value),
+    Has(Key),
     Range(KeyRange),
 }
 
@@ -541,13 +541,15 @@ impl Traversal {
 
     /// Starts at every vertex whose property `key` equals `value`, read from the value index.
     /// Refused unless `indexes` declares an equality index on `key`: there is no scan to fall back on.
+    /// Refused for a list or a map, which are not indexed ([`GraphError::NotIndexable`]).
     ///
     /// Finds only vertices added with `key` declared; reads the whole index partition.
     pub fn v_has(indexes: &Indexes, key: PropertyKey, value: Value) -> Result<Self, GraphError> {
         if !indexes.get(&key).is_some_and(|k| k.equality()) {
             return Err(GraphError::NotIndexed(key));
         }
-        Ok(Self::starting(Start::Has(key, value)))
+        let prefix = index_prefix(&key, &value).ok_or(GraphError::NotIndexable(value))?;
+        Ok(Self::starting(Start::Has(prefix)))
     }
 
     /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
@@ -1431,7 +1433,7 @@ where
         }
         Start::Unchecked(ids) => ids.clone(),
         // Index items are written with their vertex, so the vertices need no existence read.
-        Start::Has(key, value) => query_prefix_fn(index_prefix(key, value))
+        Start::Has(prefix) => query_prefix_fn(prefix.clone())
             .await
             .map_err(storage)?
             .into_iter()
@@ -2685,7 +2687,7 @@ mod tests {
     async fn steps_follow_an_index_start() {
         let mut store = Store::new();
         store.items.insert(
-            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")),
+            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")).unwrap(),
             Item::Index,
         );
 
@@ -3814,7 +3816,7 @@ mod tests {
     async fn a_path_from_an_index_start_begins_at_the_found_vertex() {
         let mut store = Store::new();
         store.items.insert(
-            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")),
+            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")).unwrap(),
             Item::Index,
         );
         let indexed = declared(&["age"]);
@@ -4230,7 +4232,7 @@ mod tests {
 
         let mut store = Store::new();
         store.items.insert(
-            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")),
+            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")).unwrap(),
             Item::Index,
         );
         let friends = Traversal::v_has(&declared(&["age"]), age(), Value::Int(42))
@@ -4995,7 +4997,7 @@ mod tests {
                 let mut properties = BTreeMap::new();
                 if let Some(years) = years {
                     let value = Value::Int(years);
-                    let index = crate::keys::index_key(&age(), &value, &v(id));
+                    let index = crate::keys::index_key(&age(), &value, &v(id)).unwrap();
                     store.items.insert(index, Item::Index);
                     let range = crate::keys::range_key(&age(), &value, &v(id)).unwrap();
                     store.items.insert(range, Item::Index);
@@ -5128,7 +5130,7 @@ mod tests {
                 ("s", Value::Str("2.5".into())),
             ];
             for (id, value) in meters {
-                let index = crate::keys::index_key(&reading(), &value, &v(id));
+                let index = crate::keys::index_key(&reading(), &value, &v(id)).unwrap();
                 store.items.insert(index, Item::Index);
                 let range = crate::keys::range_key(&reading(), &value, &v(id)).unwrap();
                 store.items.insert(range, Item::Index);
@@ -5207,6 +5209,84 @@ mod tests {
                 .ordered_ids(meters().order(reading(), Order::Desc))
                 .await,
             descending
+        );
+    }
+
+    fn tags() -> PropertyKey {
+        PropertyKey::parse("tags").unwrap()
+    }
+
+    fn list(items: &[Value]) -> Value {
+        Value::List(items.to_vec())
+    }
+
+    impl Store {
+        /// The fixture plus notes whose tags are nested or not: n1 the list [a, b], n2 the list
+        /// [a], n3 the map {a: 1}, n4 the text "a".
+        fn with_nested() -> Self {
+            let mut store = Store::new();
+            let a = || Value::Str("a".into());
+            let notes = [
+                ("n1", list(&[a(), Value::Str("b".into())])),
+                ("n2", list(&[a()])),
+                ("n3", Value::Map([("a".to_owned(), Value::Int(1))].into())),
+                ("n4", a()),
+            ];
+            for (id, value) in notes {
+                let record = Record {
+                    label: "note".into(),
+                    properties: BTreeMap::from([("tags".to_owned(), value)]),
+                    degree: 0,
+                    revision: 0,
+                    trees: BTreeMap::new(),
+                };
+                store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
+            }
+            store
+        }
+    }
+
+    fn notes() -> Traversal {
+        start(&["n1", "n2", "n3", "n4"])
+    }
+
+    /// Given the notes, then `has` and `Eq`/`Neq` compare tags structurally within their type,
+    /// no ordering predicate keeps a list or map, and `order` puts text before lists (by
+    /// element) and maps last.
+    #[tokio::test]
+    async fn nested_values_filter_structurally_and_order_after_text() {
+        let a = || Value::Str("a".into());
+        let pair = list(&[a(), Value::Str("b".into())]);
+        let store = Store::with_nested();
+        assert_eq!(store.ids(notes().has(tags(), pair.clone())).await, ["n1"]);
+        let other = Predicate::Neq(list(&[a()]));
+        assert_eq!(store.ids(notes().has_where(tags(), other)).await, ["n1"]);
+        for predicate in [Predicate::Gt(list(&[])), Predicate::Lte(pair)] {
+            let kept = store
+                .ids(notes().has_where(tags(), predicate.clone()))
+                .await;
+            assert_eq!(kept, Vec::<String>::new(), "{predicate:?}");
+        }
+        assert_eq!(
+            store.ordered_ids(notes().order(tags(), Order::Asc)).await,
+            ["n4", "n2", "n1", "n3"]
+        );
+    }
+
+    /// Given tags declared for both indexes, when a list starts a traversal from either index,
+    /// then it is refused before any storage call: lists and maps are not indexed.
+    #[tokio::test]
+    async fn an_index_start_on_a_nested_value_is_refused() {
+        let indexes = Indexes::from([(tags(), IndexKind::Both)]);
+        let pair = list(&[Value::Int(1)]);
+        assert_eq!(
+            Traversal::v_has(&indexes, tags(), pair.clone()),
+            Err(GraphError::NotIndexable(pair.clone()))
+        );
+        let eq = Predicate::Eq(pair);
+        assert_eq!(
+            Traversal::v_has_where(&indexes, tags(), eq.clone()),
+            Err(GraphError::NotRangeIndexable(eq))
         );
     }
 

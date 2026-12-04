@@ -41,6 +41,8 @@ pub enum GraphError {
     NotIndexed(PropertyKey),
     #[error("predicate {0:?} cannot be answered from the range index")]
     NotRangeIndexable(Predicate),
+    #[error("value {0:?} is a list or a map, which are not indexed")]
+    NotIndexable(Value),
     #[error("the stored item of edge {0:?} has an invalid property key")]
     CorruptEdge(Edge),
     #[error("edge {0:?} already exists")]
@@ -87,7 +89,7 @@ pub(crate) fn storage(e: StoreError) -> GraphError {
 ///
 /// The index only knows vertices added with the key declared: there is no backfill.
 /// A range index covers integer, float and text values; a bool under a range-declared key gets no
-/// range item. Text under a range-declared key may not contain NUL ([`GraphError::NulInRangeText`]).
+/// range item, and a list or map no index item at all. Text under a range-declared key may not contain NUL ([`GraphError::NulInRangeText`]).
 pub async fn add_vertex<F, Fut>(
     vertex: &Vertex,
     indexes: &Indexes,
@@ -302,7 +304,7 @@ fn index_items(indexes: &Indexes, id: &VertexId, key: &PropertyKey, value: &Valu
     let Some(kind) = indexes.get(key) else {
         return Vec::new();
     };
-    let equality = kind.equality().then(|| index_key(key, value, id));
+    let equality = kind.equality().then(|| index_key(key, value, id)).flatten();
     let range = kind.range().then(|| range_key(key, value, id)).flatten();
     equality.into_iter().chain(range).collect()
 }
@@ -1748,7 +1750,8 @@ mod tests {
 
         let get = |k| store.get_vertex(k);
         update_vertex(&v("alice"), &changes, &indexes, get, |write| {
-            let name = |n: &str| index_key(&key("name"), &Value::Str(n.into()), &v("alice"));
+            let name =
+                |n: &str| index_key(&key("name"), &Value::Str(n.into()), &v("alice")).unwrap();
             assert_eq!(
                 (write.delete.clone(), write.put.clone()),
                 (vec![name("Al")], vec![name("Bo")])
@@ -2210,6 +2213,78 @@ mod tests {
             [v("m1")]
         );
         assert_eq!(store.found(from(Predicate::Lt(float(0.0)))).await, []);
+    }
+
+    fn list(items: &[Value]) -> Value {
+        Value::List(items.to_vec())
+    }
+
+    fn map(entries: &[(&str, Value)]) -> Value {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    /// Given site north with a location map and a tags list, under keys declared for both
+    /// indexes, and an edge to hall with a list, when the location becomes a smaller map and the
+    /// edge's list another list, then each reads back whole as last written (nothing merged),
+    /// no index item is ever written for them, and an index start on a list is refused.
+    #[tokio::test]
+    async fn nested_values_are_replaced_whole_and_never_indexed() {
+        let store = Store::default();
+        let indexes = declare(&[("location", IndexKind::Both), ("tags", IndexKind::Both)]);
+        let s = |x: &str| Value::Str(x.into());
+        let place = map(&[("lat", float(52.5)), ("lon", float(13.4)), ("name", s("N"))]);
+        let tags = list(&[s("a"), list(&[s("b")])]);
+        let north = vertex(
+            "north",
+            "site",
+            &[("location", place), ("tags", tags.clone())],
+        );
+        store.add_declared(&north, &indexes).await.unwrap();
+        store
+            .add_vertex(&vertex("hall", "building", &[]))
+            .await
+            .unwrap();
+        let path = list(&[Value::Int(1), Value::Int(2)]);
+        store
+            .add_with("north", "has", "hall", &[("path", path)])
+            .await
+            .unwrap();
+        let indexed = || (store.0.borrow().values()).any(|item| *item == Item::Index);
+        assert!(!indexed());
+
+        let smaller = map(&[("lat", float(1.0))]);
+        let changes = [("location", Some(smaller.clone()))];
+        store.update("north", &changes, &indexes).await.unwrap();
+        let shorter = list(&[Value::Int(3)]);
+        store
+            .update_e("north", "has", "hall", &[("path", Some(shorter.clone()))])
+            .await
+            .unwrap();
+
+        let expected = vertex(
+            "north",
+            "site",
+            &[("location", smaller), ("tags", tags.clone())],
+        );
+        assert_eq!(store.vertex("north").await, Some(expected));
+        let expected = EdgeWithProperties {
+            edge: edge("north", "has", "hall"),
+            properties: props(&[("path", shorter)]),
+        };
+        assert_eq!(
+            store.edges_with(Direction::In, "hall", None).await,
+            [expected]
+        );
+        assert!(!indexed());
+        assert_eq!(
+            Traversal::v_has(&indexes, key("tags"), tags.clone()),
+            Err(GraphError::NotIndexable(tags))
+        );
     }
 
     fn trees() -> Trees {

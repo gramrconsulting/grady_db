@@ -388,6 +388,8 @@ fn to_attr(value: Value) -> AttributeValue {
         // all of f64's range, so a float is its 8 bytes, big-endian.
         Value::Float(f) => AttributeValue::B(Blob::new(f.get().to_be_bytes())),
         Value::Bool(b) => AttributeValue::Bool(b),
+        Value::List(items) => AttributeValue::L(items.into_iter().map(to_attr).collect()),
+        Value::Map(entries) => props_attr(entries),
     }
 }
 
@@ -402,6 +404,12 @@ fn from_attr(attr: &AttributeValue) -> Option<Value> {
                 .map(Value::Float)
         }
         AttributeValue::Bool(b) => Some(Value::Bool(*b)),
+        AttributeValue::L(items) => items
+            .iter()
+            .map(from_attr)
+            .collect::<Option<_>>()
+            .map(Value::List),
+        AttributeValue::M(_) => props_of(attr).map(Value::Map),
         _ => None,
     }
 }
@@ -680,6 +688,31 @@ where
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Given a list holding a map, a float and an empty list, and a map holding a list, then
+    /// they are stored as DynamoDB lists and maps and read back equal.
+    #[test]
+    fn lists_and_maps_are_stored_as_lists_and_maps_and_read_back() {
+        let float = Value::Float(Float::parse(0.5).unwrap());
+        let point = Value::Map([("x".to_owned(), float.clone())].into());
+        let nested = Value::List(vec![point.clone(), Value::List(vec![]), Value::Bool(true)]);
+        let outer = Value::Map(
+            [
+                ("in".to_owned(), nested.clone()),
+                ("e".to_owned(), Value::Map([].into())),
+            ]
+            .into(),
+        );
+        let stored = to_attr(nested.clone());
+        let AttributeValue::L(items) = &stored else {
+            panic!("not a list: {stored:?}");
+        };
+        assert!(matches!(&items[0], AttributeValue::M(m) if m.len() == 1));
+        assert_eq!(from_attr(&stored), Some(nested));
+        assert_eq!(from_attr(&to_attr(outer.clone())), Some(outer));
+        let bad = AttributeValue::L(vec![AttributeValue::Ns(vec!["1".into()])]);
+        assert_eq!(from_attr(&bad), None);
+    }
 
     /// Given 1 as an integer and as a float, and the extremes of both, then an integer is
     /// stored as a number and a float as its 8 bytes, and each reads back as the same value;

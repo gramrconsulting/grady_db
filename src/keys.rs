@@ -181,7 +181,7 @@ pub fn vertex_key(vertex: &VertexId) -> Key {
 }
 
 // shortcut: all vertices sharing one key and value are in one partition; bucket it when a value gets hot.
-fn index_partition(key: &PropertyKey, value: &Value) -> String {
+fn index_partition(key: &PropertyKey, value: &Value) -> Option<String> {
     // The type tag keeps Int(42) and Str("42") apart; the value comes last, so it may contain `#`.
     let value = match value {
         Value::Str(s) => format!("S{SEP}{s}"),
@@ -189,24 +189,27 @@ fn index_partition(key: &PropertyKey, value: &Value) -> String {
         // Shortest text that reads back as the same float: one text per value.
         Value::Float(f) => format!("F{SEP}{:e}", f.get()),
         Value::Bool(b) => format!("B{SEP}{b}"),
+        Value::List(_) | Value::Map(_) => return None,
     };
-    format!("P{SEP}{}{SEP}{value}", key.as_str())
+    Some(format!("P{SEP}{}{SEP}{value}", key.as_str()))
 }
 
-/// The key of the item that makes `vertex` findable by `key = value`.
-pub fn index_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Key {
-    Key {
-        pk: index_partition(key, value),
+/// The key of the item that makes `vertex` findable by `key = value`; `None` for a list or
+/// a map, which are not indexed.
+pub fn index_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Option<Key> {
+    Some(Key {
+        pk: index_partition(key, value)?,
         sk: partition(vertex),
-    }
+    })
 }
 
-/// Partition and sort-key prefix matching every vertex with `key = value`.
-pub fn index_prefix(key: &PropertyKey, value: &Value) -> Key {
-    Key {
-        pk: index_partition(key, value),
+/// Partition and sort-key prefix matching every vertex with `key = value`; `None` for a list
+/// or a map.
+pub fn index_prefix(key: &PropertyKey, value: &Value) -> Option<Key> {
+    Some(Key {
+        pk: index_partition(key, value)?,
         sk: format!("V{SEP}"),
-    }
+    })
 }
 
 /// The vertex an index item points at; `None` if the key is not an index key.
@@ -225,7 +228,7 @@ fn range_partition(key: &PropertyKey, tag: char) -> String {
 }
 
 /// Type tag and order-preserving text of `value`: byte-wise order of the text is value order.
-/// `None` for a bool, which has no range index.
+/// `None` for a bool, a list or a map, which have no range index.
 fn ordered(value: &Value) -> Option<(char, String)> {
     match value {
         // Flipping the sign bit maps i64 order onto u64 order; fixed-width hex keeps it.
@@ -242,11 +245,11 @@ fn ordered(value: &Value) -> Option<(char, String)> {
             Some(('F', format!("{ordered:016x}")))
         }
         Value::Str(s) => Some(('S', s.clone())),
-        Value::Bool(_) => None,
+        Value::Bool(_) | Value::List(_) | Value::Map(_) => None,
     }
 }
 
-/// The item that makes `vertex` findable by a range over `key`; `None` for a bool value.
+/// The item that makes `vertex` findable by a range over `key`; `None` for a bool, list or map.
 /// A text value must not contain [`END`].
 pub fn range_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Option<Key> {
     let (tag, text) = ordered(value)?;
@@ -273,7 +276,7 @@ impl KeyRange {
 }
 
 /// The range index items of `key` whose value satisfies `predicate`. `None` if the range
-/// index cannot answer it: `Neq`, a bool, mixed types, or text containing [`END`].
+/// index cannot answer it: `Neq`, a bool, list or map, mixed types, or text containing [`END`].
 pub fn range_of(key: &PropertyKey, predicate: &Predicate) -> Option<KeyRange> {
     // Every item of value v sorts strictly between "v\0" and "v\u{1}": its id is non-empty
     // and its value has no NUL, so neither bound is ever an item.
@@ -535,9 +538,9 @@ mod tests {
     #[test]
     fn an_index_item_is_keyed_by_property_and_value_then_vertex() {
         let alice = VertexId::parse("alice").unwrap();
-        let item = index_key(&age(), &Value::Int(42), &alice);
+        let item = index_key(&age(), &Value::Int(42), &alice).unwrap();
         assert_eq!(item, key("P#age#I#42", "V#alice"));
-        let prefix = index_prefix(&age(), &Value::Int(42));
+        let prefix = index_prefix(&age(), &Value::Int(42)).unwrap();
         assert_eq!(prefix.pk, item.pk);
         assert!(item.sk.starts_with(&prefix.sk));
         assert!(!prefix.sk.is_empty());
@@ -548,14 +551,14 @@ mod tests {
     fn values_of_different_types_or_keys_have_different_index_partitions() {
         let name = PropertyKey::parse("name").unwrap();
         let partitions = [
-            index_prefix(&age(), &Value::Int(42)).pk,
-            index_prefix(&age(), &Value::Str("42".into())).pk,
-            index_prefix(&age(), &Value::Int(-42)).pk,
-            index_prefix(&age(), &Value::Bool(true)).pk,
-            index_prefix(&age(), &Value::Str("true".into())).pk,
-            index_prefix(&name, &Value::Int(42)).pk,
-            index_prefix(&name, &Value::Str("a#b".into())).pk,
-            index_prefix(&name, &Value::Str("a".into())).pk,
+            index_prefix(&age(), &Value::Int(42)).unwrap().pk,
+            index_prefix(&age(), &Value::Str("42".into())).unwrap().pk,
+            index_prefix(&age(), &Value::Int(-42)).unwrap().pk,
+            index_prefix(&age(), &Value::Bool(true)).unwrap().pk,
+            index_prefix(&age(), &Value::Str("true".into())).unwrap().pk,
+            index_prefix(&name, &Value::Int(42)).unwrap().pk,
+            index_prefix(&name, &Value::Str("a#b".into())).unwrap().pk,
+            index_prefix(&name, &Value::Str("a".into())).unwrap().pk,
         ];
         let distinct: std::collections::BTreeSet<_> = partitions.iter().collect();
         assert_eq!(distinct.len(), partitions.len());
@@ -959,7 +962,7 @@ mod tests {
                 assert_eq!(descendant_from_closure_key(&closure), Some(b.clone()));
             }
             for value in [Value::Int(-1), Value::Str("a#b".into())] {
-                let index = index_key(&age(), &value, a);
+                let index = index_key(&age(), &value, a).unwrap();
                 assert_eq!(vertex_from_index_key(&index).as_ref(), Some(a));
                 let range = range_key(&age(), &value, a).unwrap();
                 assert_eq!(vertex_from_range_key(&range).as_ref(), Some(a));
@@ -1053,14 +1056,20 @@ mod tests {
     fn a_float_is_indexed_apart_from_the_integer_of_the_same_value() {
         let alice = VertexId::parse("alice").unwrap();
         assert_eq!(
-            index_key(&age(), &float(1.0), &alice),
+            index_key(&age(), &float(1.0), &alice).unwrap(),
             key("P#age#F#1e0", "V#alice")
         );
-        assert_eq!(index_key(&age(), &Value::Int(1), &alice).pk, "P#age#I#1");
-        assert_eq!(index_prefix(&age(), &float(0.1)).pk, "P#age#F#1e-1");
         assert_eq!(
-            index_key(&age(), &float(-0.0), &alice),
-            index_key(&age(), &float(0.0), &alice)
+            index_key(&age(), &Value::Int(1), &alice).unwrap().pk,
+            "P#age#I#1"
+        );
+        assert_eq!(
+            index_prefix(&age(), &float(0.1)).unwrap().pk,
+            "P#age#F#1e-1"
+        );
+        assert_eq!(
+            index_key(&age(), &float(-0.0), &alice).unwrap(),
+            index_key(&age(), &float(0.0), &alice).unwrap()
         );
         assert_eq!(
             range_key(&age(), &float(1.0), &alice),
@@ -1103,6 +1112,25 @@ mod tests {
         assert_eq!(range_of(&age(), &between), None);
         let both = Predicate::Between(float(0.0), float(1.0));
         assert_eq!(range_of(&age(), &both).unwrap().pk, "R#age#F");
+    }
+
+    /// Given a list and a map, then neither has an equality or range index item, and the range
+    /// index answers no predicate on them.
+    #[test]
+    fn lists_and_maps_are_not_indexed() {
+        let alice = VertexId::parse("alice").unwrap();
+        let nested = [
+            Value::List(vec![Value::Int(1)]),
+            Value::Map([("a".to_owned(), Value::Int(1))].into()),
+        ];
+        for value in nested {
+            assert_eq!(index_key(&age(), &value, &alice), None);
+            assert_eq!(index_prefix(&age(), &value), None);
+            assert_eq!(range_key(&age(), &value, &alice), None);
+            for predicate in [Predicate::Eq(value.clone()), Predicate::Gte(value.clone())] {
+                assert_eq!(range_of(&age(), &predicate), None);
+            }
+        }
     }
 
     #[test]

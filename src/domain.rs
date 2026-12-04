@@ -130,15 +130,20 @@ impl Ord for Float {
 }
 
 /// Ordered totally, for sorting values of mixed types: by type first (bool, integer, float,
-/// string), then by value: false before true, numbers numerically, strings byte-wise. The
-/// variant order defines the type order. Integers and floats are separate types: `Int(1)` and
-/// `Float(1.0)` are different values and never compare in a predicate.
+/// string, list, map), then by value: false before true, numbers numerically, strings
+/// byte-wise, lists and maps element by element. The variant order defines the type order.
+/// Integers and floats are separate types: `Int(1)` and `Float(1.0)` are different values and
+/// never compare in a predicate. Lists and maps are payload: equal when equal throughout, never
+/// ordered by a predicate, never indexed.
+// shortcut: no depth limit, DynamoDB refuses more than 32 levels as a storage error; check it in add_vertex when data nests that deep.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Value {
     Bool(bool),
     Int(i64),
     Float(Float),
     Str(String),
+    List(Vec<Value>),
+    Map(BTreeMap<String, Value>),
 }
 
 pub type Properties = BTreeMap<PropertyKey, Value>;
@@ -172,8 +177,8 @@ pub struct Vertex {
 }
 
 /// Gremlin's comparison predicates. Only values of one type compare (int with int, float with
-/// float, string with string, bool with bool for `Eq` and `Neq` only); any other pairing,
-/// int with float included, does not match.
+/// float, string with string; bool, list and map with their own type for `Eq` and `Neq` only);
+/// any other pairing, int with float included, does not match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Predicate {
     Eq(Value),
@@ -529,6 +534,101 @@ mod tests {
         }
         for p in [Eq(float(1.0)), Neq(float(2.0)), Lt(float(9.0))] {
             assert!(!p.test(&Value::Int(1)), "{p:?}");
+        }
+    }
+
+    fn list(items: &[Value]) -> Value {
+        Value::List(items.to_vec())
+    }
+
+    fn map(entries: &[(&str, Value)]) -> Value {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    /// Given lists and maps, nested, then they are equal when equal throughout: order matters
+    /// in a list, not in a map, and an integer inside never equals a float inside.
+    #[test]
+    fn nested_values_are_equal_when_equal_throughout() {
+        let inner = || {
+            map(&[
+                ("lat", float(52.5)),
+                ("tags", list(&[Value::Str("a".into())])),
+            ])
+        };
+        assert_eq!(
+            list(&[inner(), Value::Int(1)]),
+            list(&[inner(), Value::Int(1)])
+        );
+        assert_ne!(
+            list(&[Value::Int(1), inner()]),
+            list(&[inner(), Value::Int(1)])
+        );
+        assert_eq!(
+            map(&[("a", Value::Int(1)), ("b", Value::Bool(true))]),
+            map(&[("b", Value::Bool(true)), ("a", Value::Int(1))])
+        );
+        assert_ne!(list(&[Value::Int(1)]), list(&[float(1.0)]));
+        assert_ne!(
+            map(&[("a", Value::Int(1))]),
+            map(&[("a", Value::Int(1)), ("b", Value::Int(1))])
+        );
+    }
+
+    /// Given values of every type, when sorted, then lists come after strings and maps last;
+    /// lists compare element by element (a prefix first), maps entry by entry.
+    #[test]
+    fn lists_and_maps_sort_after_strings() {
+        let mut values = vec![
+            map(&[("a", Value::Int(2))]),
+            list(&[Value::Int(1), Value::Int(2)]),
+            Value::Str("z".into()),
+            map(&[("a", Value::Int(1))]),
+            list(&[]),
+            list(&[Value::Int(1)]),
+            Value::Bool(false),
+            list(&[Value::Int(2)]),
+        ];
+        values.sort();
+        let expected = vec![
+            Value::Bool(false),
+            Value::Str("z".into()),
+            list(&[]),
+            list(&[Value::Int(1)]),
+            list(&[Value::Int(1), Value::Int(2)]),
+            list(&[Value::Int(2)]),
+            map(&[("a", Value::Int(1))]),
+            map(&[("a", Value::Int(2))]),
+        ];
+        assert_eq!(values, expected);
+    }
+
+    /// Given a list and a map, then `Eq` and `Neq` compare them structurally with values of
+    /// their own type, and no ordering predicate ever matches them.
+    #[test]
+    fn only_eq_and_neq_match_nested_values() {
+        use Predicate::*;
+        let pair = || list(&[Value::Int(1), Value::Int(2)]);
+        let point = || map(&[("x", Value::Int(1))]);
+        assert!(Eq(pair()).test(&pair()));
+        assert!(Neq(list(&[Value::Int(1)])).test(&pair()));
+        assert!(!Neq(pair()).test(&pair()));
+        assert!(!Neq(point()).test(&pair()));
+        assert!(Eq(point()).test(&point()));
+        for p in [
+            Gt(list(&[])),
+            Gte(pair()),
+            Lte(pair()),
+            Lt(list(&[Value::Int(9)])),
+            Between(list(&[]), list(&[Value::Int(9)])),
+            Gte(point()),
+        ] {
+            assert!(!p.test(&pair()), "{p:?}");
+            assert!(!p.test(&point()), "{p:?}");
         }
     }
 
