@@ -108,6 +108,9 @@ emulator/start.sh               # AWS Emulator in Docker on 127.0.0.1:9297 (fore
 emulator/test.sh                # all tests incl. the emulator ones; extra args go to cargo test
 emulator/test.sh --test emulator an_existing_edge   # one emulator test
 emulator/test-aws.sh <profile> <region>   # the adapter tests against real DynamoDB; creates and deletes the table graph-ddb-test
+emulator/export-hierarchy.sh <profile> <region>   # read-only Scan of GramrEMS's hierarchy table to data/hierarchy/table.json
+emulator/test.sh --test hierarchy               # one company of that snapshot as a graph; HIERARCHY_COMPANY=<n> picks HN2#<n> (default 2)
+RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost rows (test.sh's own -- swallows --nocapture)
 ```
 
 The check for a step to count as "ready": `cargo test` and `cargo clippy --all-targets -- -D warnings` both pass, plus `emulator/test.sh` when `dynamodb` or `keys` changed.
@@ -124,7 +127,17 @@ The check for a step to count as "ready": `cargo test` and `cargo clippy --all-t
 - Isolation: the namespace (`<test name>-<nanoseconds>`, a thread-local, as each test runs on its own thread) prefixes every vertex id (`v`) and property key (`key`), so vertex, edge, value-index and range-index partitions differ between tests and runs. Raw keys written or queried with the SDK, and expected values, must go through `v`/`key` too; a missed spot shows only as rare cross-test interference. Labels need no namespace: they appear only in edge sort keys under a namespaced `V#<id>` partition and in the vertex's `label` attribute. Breaking the namespace makes most tests fail, so the isolation is not incidental.
 - The namespace makes ids longer: `edges_beyond_one_query_page_are_all_read` pads targets to 950 characters (was 990) to stay under the 1,024-byte sort key; `a_range_beyond_one_query_page_is_all_read` is at 1,023 bytes, so a longer test name there needs shorter padding.
 - Provisional (Claude's choice): the table name constant `TABLE`, the helper names `shared_table`, `ensure_table`, `ns`, `key`, the thread-local rather than a context value, namespacing every property key (also non-indexed and edge ones), and the `-` separator.
+- `tests/common/mod.rs` holds what both emulator targets share: `TABLE`, `emulator_client` (refuses any endpoint but `https://127.0.0.1:`) and `ensure_table`. `shared_table` and the thread-local namespace stay in `tests/emulator.rs`.
 - The emulator implements BatchGetItem's 16 MB response limit: 50 vertices of 390 KB come back 43 in the first response and 7 in `UnprocessedKeys`, so `a_batch_read_over_16_mb_returns_every_vertex` exercises the retry for real.
+
+### Hierarchy import test
+
+- `tests/hierarchy.rs` imports one company of a snapshot of the GramrEMS `hierarchy` table (layout: `research_notes/Graph index design on DynamoDB/hierarchy_adjacency_list_baseline.md`) and checks traversals against the current design's answers. Findings: `reports/Hierarchy import findings.md`.
+- The snapshot `data/hierarchy/table.json` is real customer data (names, e-mail addresses): `/data/` is git-ignored and must never be committed, nor may real names, addresses or ids other than the company number appear in code, test names or reports. The only real-AWS access allowed is the export script's read-only Scan; GramrEMS itself is read-only.
+- The import runs once per test-binary run (`OnceLock`, on a thread with its own runtime, since each test's runtime ends with it), only through `add_vertex`/`add_edge`, under one namespace per run (`hierarchy-<nanos>`) on every vertex id and property key; each test makes its own client.
+- Expected answers come from the snapshot through the current design's access patterns (`query`, `query_gsi`, `get_item`, the segment-aware `below` filter), or brute force for queries it has no index for. The import walks the source's edge rows instead, so the two share only id translation. Subjects are picked by structure at run time (`most`), never by name. Tests whose subject needs data a company lacks (sensors, formulas, sub-meters) print a note and stop.
+- Mapping: node row -> vertex labelled with its `label` (or `node`), properties its scalar attributes, `metadata.<key>` flattened, and `level` from the id; tree edge -> `has_<type>` with `name`; `has_sensor` with `slot`; active sensor row -> `sensor`; formula -> `formula` vertex (energy type, purpose), `has_formula` and one `references` per term; `sub_meter_of` attribute -> edge when the main meter is in the company; users with an access edge onto a company node -> `user` plus the access edge. Layout attributes (`pk`, `sk`, `gsi1pk`, `gsi1sk`, `type`) are left out; other lists and maps are dropped.
+- Provisional (Claude's choice): ids escape `%` as `%25` and `#` as `%23` (injective; the spec's `#` -> `.` example is not, as e-mail addresses contain dots); the formula vertex id is the escaped `<node>#formula#<energy>#<purpose>`; a non-integer number becomes its text; `references` edges carry no coefficient; `blocked` does not count as reaching a sensor; the env var `HIERARCHY_COMPANY`; aws-smithy-json and aws-smithy-types (already in the tree) as dev-dependencies to parse the snapshot; edge writes retried on `Conflict` with 16 writes in flight; cost rows printed per test (`cost | query | calls | items | current design`) rather than one table.
 
 ## Tests are the spec
 
