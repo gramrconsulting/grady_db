@@ -1,6 +1,7 @@
 //! Adapter tests against the AWS Emulator. Run with `emulator/test.sh`.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
@@ -80,6 +81,25 @@ async fn emulator_client() -> Client {
         .load()
         .await;
     Client::new(&config)
+}
+
+/// Writes raw items in one batch. Real DynamoDB throttles a new table and hands part of a
+/// batch back, so the unprocessed part is sent again until none is left.
+async fn write_all(client: &Client, table: &str, writes: Vec<WriteRequest>) {
+    let mut pending = HashMap::from([(table.to_owned(), writes)]);
+    while !pending.is_empty() {
+        let out = client
+            .batch_write_item()
+            .set_request_items(Some(pending))
+            .send()
+            .await
+            .unwrap();
+        pending = out.unprocessed_items().cloned().unwrap_or_default();
+        pending.retain(|_, writes| !writes.is_empty());
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 /// The table the library expects: string `pk` and `sk`, on-demand.
@@ -780,13 +800,7 @@ async fn edges_beyond_one_query_page_are_all_read() {
                 .unwrap();
             WriteRequest::builder().put_request(put).build()
         });
-        let out = client
-            .batch_write_item()
-            .request_items(&table, writes.collect())
-            .send()
-            .await
-            .unwrap();
-        assert!(out.unprocessed_items().is_none_or(|u| u.is_empty()));
+        write_all(&client, &table, writes.collect()).await;
     }
     let first_page = client
         .query()
@@ -1190,13 +1204,7 @@ async fn a_range_beyond_one_query_page_is_all_read() {
                 .unwrap();
             WriteRequest::builder().put_request(put).build()
         });
-        let out = client
-            .batch_write_item()
-            .request_items(&table, writes.collect())
-            .send()
-            .await
-            .unwrap();
-        assert!(out.unprocessed_items().is_none_or(|u| u.is_empty()));
+        write_all(&client, &table, writes.collect()).await;
     }
     let first_page = client
         .query()
