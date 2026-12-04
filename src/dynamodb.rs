@@ -1,6 +1,7 @@
 //! DynamoDB adapter: the only module that names the AWS SDK. Wrap these in closures for `logic`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aws_sdk_dynamodb::Client;
@@ -15,6 +16,7 @@ use aws_sdk_dynamodb::types::{
 };
 
 use crate::domain::{Float, Value};
+use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Record,
     VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
@@ -29,6 +31,35 @@ const THROTTLING: [&str; 5] = [
     "RequestLimitExceeded",
     "ThroughputExceeded",
 ];
+
+/// This adapter as the storage of a graph handle: each operation calls the function of the
+/// same name here, on `table`.
+pub fn storage(client: Client, table: impl Into<String>) -> Storage {
+    let table: Arc<str> = table.into().into();
+    macro_rules! port {
+        ($operation:ident) => {{
+            let (client, table) = (client.clone(), table.clone());
+            move |input| -> Stored<_> {
+                let (client, table) = (client.clone(), table.clone());
+                Box::pin(async move { $operation(&client, &table, input).await })
+            }
+        }};
+    }
+    Storage::builder()
+        .query_edges(port!(query_edges))
+        .get_vertices(port!(get_vertices))
+        .get_edges(port!(get_edges))
+        .query_prefix(port!(query_prefix))
+        .query_range(port!(query_range))
+        .get_vertex(port!(get_vertex))
+        .put_vertex(port!(put_vertex))
+        .update_vertex(port!(update_vertex))
+        .delete_vertex(port!(delete_vertex))
+        .put_edge(port!(put_edge))
+        .update_edge(port!(update_edge))
+        .delete_edge(port!(delete_edge))
+        .build()
+}
 
 fn is_throttling(text: &str) -> bool {
     THROTTLING.iter().any(|code| text.contains(code))

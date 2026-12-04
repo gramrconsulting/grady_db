@@ -13,10 +13,11 @@ use graph_ddb::domain::{
     Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
 use graph_ddb::dynamodb::{
-    delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
+    self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
     get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
     update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
+use graph_ddb::graph::{Graph, gte};
 use graph_ddb::keys::{
     EdgeItem, EdgeWrite, Key, Place, VertexDelete, VertexUpdate, closure_prefix, edge_key,
     range_key, vertex_key,
@@ -2150,4 +2151,77 @@ async fn nested_values_round_trip_and_are_replaced_whole() {
         read_props(&client, &table, Direction::Out, "north", None).await,
         vec![expected]
     );
+}
+
+/// Given a graph handle over the table declaring "name" for equality, "level" for ranges and
+/// the tree "org" over "has" edges, when hub, room and the sensors s1 and s2 are written through
+/// it (room and s2 under hub, s1 under room), then the name index finds room, the level range
+/// from 2 three vertices, the tree step and a repeat down until a sensor both find s1 and s2;
+/// after s1 is renamed and s2 removed, the index and the tree follow.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn the_graph_handle_runs_over_the_table() {
+    let (client, table) = shared_table("handle").await;
+    let has = Labels::from(Label::parse("has").unwrap());
+    let org = TreeName::parse("org").unwrap();
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client, table))
+        .indexes(Indexes::from([
+            (key("name"), IndexKind::Equality),
+            (key("level"), IndexKind::Range),
+        ]))
+        .trees(Trees::from([(
+            org,
+            Tree {
+                edges: has,
+                parent: Parent::Source,
+            },
+        )]))
+        .build();
+    let things = [
+        ("hub", "node", "Hub", 1),
+        ("room", "node", "Room", 2),
+        ("s1", "sensor", "S1", 3),
+        ("s2", "sensor", "S2", 2),
+    ];
+    for (id, label, name, level) in things {
+        let properties = [(key("name"), name.into()), (key("level"), level.into())];
+        g.add_vertex(v(id), label, properties).await.unwrap();
+    }
+    let none: [(PropertyKey, Value); 0] = [];
+    for (source, target) in [("hub", "room"), ("room", "s1"), ("hub", "s2")] {
+        g.add_edge(v(source), "has", v(target), none.clone())
+            .await
+            .unwrap();
+    }
+    let sorted = |mut ids: Vec<VertexId>| {
+        ids.sort();
+        ids
+    };
+
+    let room = g.v_has(key("name"), "Room").ids().await.unwrap();
+    assert_eq!(room, [v("room")]);
+    let deep = g.v_has_where(key("level"), gte(2)).count().await;
+    assert_eq!(deep, Ok(3));
+    let sensors = g
+        .v([v("hub")])
+        .descendants("org", "sensor")
+        .values(key("name"));
+    let mut names = sensors.await.unwrap();
+    names.sort();
+    assert_eq!(names, [Value::from("S1"), Value::from("S2")]);
+    let down = g.v([v("hub")]).repeat(|b| b.out("has"));
+    let down = down.until(|c| c.has_label("sensor")).times(5).ids().await;
+    assert_eq!(sorted(down.unwrap()), [v("s1"), v("s2")]);
+
+    g.update_vertex(v("s1"), [(key("name"), Some("T1".into()))])
+        .await
+        .unwrap();
+    g.remove_edge(v("hub"), "has", v("s2")).await.unwrap();
+    g.delete_vertex(v("s2")).await.unwrap();
+    assert_eq!(g.v_has(key("name"), "T1").ids().await, Ok(vec![v("s1")]));
+    assert_eq!(g.v_has(key("name"), "S2").count().await, Ok(0));
+    let below = g.v([v("hub")]).descendants("org", None).ids().await;
+    assert_eq!(sorted(below.unwrap()), [v("room"), v("s1")]);
+    assert_eq!(g.get_vertex(v("s2")).await, Ok(None));
 }
