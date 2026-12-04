@@ -791,6 +791,8 @@ dependencies = [
  "aws-config",
  "aws-sdk-dynamodb",
  "aws-smithy-http-client",
+ "aws-smithy-json",
+ "aws-smithy-types",
  "futures-util",
  "thiserror",
  "tokio",

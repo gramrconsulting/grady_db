@@ -1,0 +1,615 @@
+//! One company of the GramrEMS hierarchy table, imported as a graph into the AWS Emulator.
+//! Each test checks a traversal against the answer the current single-table design gives,
+//! computed from the snapshot's items with that design's access pattern, or by brute force.
+//! Export the snapshot first with emulator/export-hierarchy.sh, then run
+//! emulator/test.sh --test hierarchy; RUST_TEST_NOCAPTURE=1 in front shows the cost table.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{LazyLock, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::types::AttributeValue;
+use aws_smithy_json::deserialize::{json_token_iter, token::expect_document};
+use aws_smithy_types::Document;
+use futures_util::{StreamExt, stream};
+use graph_ddb::domain::{
+    Edge, IndexKind, Indexes, Label, Properties, PropertyKey, Value, Vertex, VertexId,
+};
+use graph_ddb::dynamodb::{
+    get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
+};
+use graph_ddb::logic::{GraphError, add_edge, add_vertex};
+use graph_ddb::traversal::{self, Traversal};
+
+mod common;
+use common::{TABLE, emulator_client, ensure_table};
+
+type Item = HashMap<String, AttributeValue>;
+
+const SNAPSHOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/hierarchy/table.json");
+
+/// The company under test, `HN2#<HIERARCHY_COMPANY>` (default 2).
+static COMPANY: LazyLock<String> = LazyLock::new(|| {
+    let number = std::env::var("HIERARCHY_COMPANY").unwrap_or_else(|_| "2".into());
+    format!("HN2#{number}")
+});
+
+/// One namespace per test-binary run: the import is shared by all tests and the table is kept
+/// between runs, so every vertex id and property key carries it.
+static NAMESPACE: LazyLock<String> = LazyLock::new(|| {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!("hierarchy-{nanos}")
+});
+
+static ITEMS: LazyLock<Vec<Item>> = LazyLock::new(|| {
+    let json = std::fs::read(SNAPSHOT).unwrap_or_else(|e| {
+        panic!("cannot read {SNAPSHOT} ({e}): run emulator/export-hierarchy.sh <profile> <region>")
+    });
+    let document = expect_document(&mut json_token_iter(&json).peekable()).unwrap();
+    let Document::Object(mut top) = document else {
+        panic!("{SNAPSHOT} is not a JSON object")
+    };
+    let Some(Document::Array(items)) = top.remove("Items") else {
+        panic!("{SNAPSHOT} has no Items list")
+    };
+    let item = |document: &Document| match document {
+        Document::Object(item) => item
+            .iter()
+            .map(|(k, v)| (k.clone(), attribute(v)))
+            .collect(),
+        other => panic!("an item is not an object: {other:?}"),
+    };
+    items.iter().map(item).collect()
+});
+
+/// An attribute in DynamoDB JSON (`{"S": "x"}`, `{"M": {..}}`, ...) as the SDK's value.
+fn attribute(document: &Document) -> AttributeValue {
+    let Document::Object(object) = document else {
+        panic!("not an attribute: {document:?}")
+    };
+    let (Some((kind, value)), 1) = (object.iter().next(), object.len()) else {
+        panic!("not an attribute: {object:?}")
+    };
+    match (kind.as_str(), value) {
+        ("S", Document::String(s)) => AttributeValue::S(s.clone()),
+        ("N", Document::String(n)) => AttributeValue::N(n.clone()),
+        ("BOOL", Document::Bool(b)) => AttributeValue::Bool(*b),
+        ("NULL", _) => AttributeValue::Null(true),
+        ("L", Document::Array(l)) => AttributeValue::L(l.iter().map(attribute).collect()),
+        ("M", Document::Object(m)) => {
+            AttributeValue::M(m.iter().map(|(k, v)| (k.clone(), attribute(v))).collect())
+        }
+        _ => panic!("unsupported attribute: {object:?}"),
+    }
+}
+
+fn items() -> &'static [Item] {
+    &ITEMS
+}
+
+fn text<'a>(item: &'a Item, attribute: &str) -> Option<&'a str> {
+    item.get(attribute)?.as_s().ok().map(String::as_str)
+}
+
+/// The part of a source sort key after its verb: `has_site#HN3#1` -> `HN3#1`.
+fn target(sk: &str) -> &str {
+    sk.split_once('#').map_or("", |(_, rest)| rest)
+}
+
+/// A source id as a vertex id in this run's namespace. The library refuses '#' in ids, so it
+/// becomes %23 (and % becomes %25, which keeps the mapping injective).
+fn vid(source: &str) -> VertexId {
+    let escaped = source.replace('%', "%25").replace('#', "%23");
+    VertexId::parse(&format!("{}-{escaped}", *NAMESPACE)).unwrap()
+}
+
+fn key(k: &str) -> PropertyKey {
+    PropertyKey::parse(&format!("{}-{k}", *NAMESPACE)).unwrap()
+}
+
+fn label(l: &str) -> Label {
+    Label::parse(l).unwrap()
+}
+
+/// `name` for lookups by equality, `level` for level ranges.
+fn indexes() -> Indexes {
+    Indexes::from([
+        (key("name"), IndexKind::Equality),
+        (key("level"), IndexKind::Range),
+    ])
+}
+
+/// The level in a node id: `HN3#1` -> 3.
+fn level(node: &str) -> i64 {
+    node[2..node.find('#').unwrap()].parse().unwrap()
+}
+
+// ---- The import: source items to vertices and edges ----
+
+/// What the company becomes: its vertices and edges, and the snapshot items left out, by kind.
+struct Graph {
+    vertices: Vec<Vertex>,
+    edges: Vec<(Edge, Properties)>,
+    skipped: BTreeMap<String, usize>,
+}
+
+/// A scalar attribute as a value. The library has no float, so a non-integer number is kept as
+/// its text.
+fn scalar(value: &AttributeValue) -> Option<Value> {
+    match value {
+        AttributeValue::S(s) => Some(Value::Str(s.clone())),
+        AttributeValue::N(n) => Some(n.parse().map_or_else(|_| Value::Str(n.clone()), Value::Int)),
+        AttributeValue::Bool(b) => Some(Value::Bool(*b)),
+        _ => None,
+    }
+}
+
+/// The item's scalar attributes, the `metadata` map flattened as `metadata.<key>`; storage keys
+/// and `type` are layout, not data. Other lists and maps are left out.
+fn properties(item: &Item, leave_out: &[&str]) -> Properties {
+    let layout = ["pk", "sk", "gsi1pk", "gsi1sk", "type"];
+    let mut found = Properties::new();
+    for (k, v) in item {
+        if layout.contains(&k.as_str()) || leave_out.contains(&k.as_str()) {
+            continue;
+        }
+        if let (AttributeValue::M(metadata), "metadata") = (v, k.as_str()) {
+            for (mk, mv) in metadata {
+                if let Some(value) = scalar(mv) {
+                    found.insert(key(&format!("metadata.{mk}")), value);
+                }
+            }
+        } else if let Some(value) = scalar(v) {
+            found.insert(key(k), value);
+        }
+    }
+    found
+}
+
+fn edge(source: &str, verb: &str, target: &str) -> Edge {
+    Edge {
+        source: vid(source),
+        label: label(verb),
+        target: vid(target),
+    }
+}
+
+const ACCESS: [&str; 4] = ["administrates", "reads", "writes", "blocked"];
+
+/// Maps the company: walks the source's own edge rows down from the company node, so it shares
+/// no logic with the path-based answers the tests compare against.
+fn mapped(items: &[Item], company: &str) -> Graph {
+    let mut partitions: HashMap<&str, Vec<&Item>> = HashMap::new();
+    for item in items {
+        partitions
+            .entry(text(item, "pk").unwrap())
+            .or_default()
+            .push(item);
+    }
+    let partition = |pk: &str| partitions.get(pk).cloned().unwrap_or_default();
+    let sk = |item: &Item| text(item, "sk").unwrap().to_owned();
+    let mut used: HashSet<(String, String)> = HashSet::new();
+    let mut use_item = |item: &Item| used.insert((text(item, "pk").unwrap().into(), sk(item)));
+    let mut graph = Graph {
+        vertices: Vec::new(),
+        edges: Vec::new(),
+        skipped: BTreeMap::new(),
+    };
+
+    let mut nodes = vec![company.to_owned()];
+    let mut sensors = Vec::new();
+    let mut next = 0;
+    while next < nodes.len() {
+        let node = nodes[next].clone();
+        next += 1;
+        for item in partition(&node) {
+            let item_sk = sk(item);
+            let (verb, _) = item_sk.split_once('#').unwrap_or((&item_sk, ""));
+            let child = target(&item_sk).to_owned();
+            if item_sk == node {
+                let mut props = properties(item, &["label"]);
+                props.insert(key("level"), Value::Int(level(&node)));
+                graph.vertices.push(Vertex {
+                    id: vid(&node),
+                    label: label(text(item, "label").unwrap_or("node")),
+                    properties: props,
+                });
+            } else if verb == "has_sensor" {
+                let slot = item.get("slot").and_then(scalar);
+                let props = slot.map(|s| (key("slot"), s)).into_iter().collect();
+                graph.edges.push((edge(&node, verb, &child), props));
+                sensors.push(child);
+            } else if verb.starts_with("has_") {
+                let name = item.get("name").and_then(scalar);
+                let props = name.map(|n| (key("name"), n)).into_iter().collect();
+                graph.edges.push((edge(&node, verb, &child), props));
+                nodes.push(child);
+            } else if verb == "formula" {
+                let formula = format!("{node}#{item_sk}");
+                let props = ["energy_type", "purpose"]
+                    .map(|k| (key(k), item.get(k).and_then(scalar).unwrap()));
+                graph.vertices.push(Vertex {
+                    id: vid(&formula),
+                    label: label("formula"),
+                    properties: props.into_iter().collect(),
+                });
+                graph
+                    .edges
+                    .push((edge(&node, "has_formula", &formula), Properties::new()));
+                for term in item["terms"].as_l().unwrap() {
+                    let reference = term.as_m().unwrap()["ref"].as_s().unwrap();
+                    graph
+                        .edges
+                        .push((edge(&formula, "references", reference), Properties::new()));
+                }
+            } else {
+                continue;
+            }
+            use_item(item);
+        }
+    }
+
+    let in_company: HashSet<&str> = sensors.iter().map(String::as_str).collect();
+    for sensor in &sensors {
+        let active = partition(sensor);
+        let active: Vec<_> = active
+            .iter()
+            .filter(|i| sk(i).starts_with("active#"))
+            .collect();
+        let [row] = active[..] else {
+            panic!("sensor {sensor} has {} active rows", active.len())
+        };
+        use_item(row);
+        graph.vertices.push(Vertex {
+            id: vid(sensor),
+            label: label("sensor"),
+            properties: properties(row, &[]),
+        });
+        if let Some(main) = text(row, "sub_meter_of").filter(|m| in_company.contains(m)) {
+            graph
+                .edges
+                .push((edge(sensor, "sub_meter_of", main), Properties::new()));
+        }
+    }
+
+    let nodes: HashSet<&str> = nodes.iter().map(String::as_str).collect();
+    let mut users = BTreeSet::new();
+    for item in items
+        .iter()
+        .filter(|i| text(i, "pk").unwrap().starts_with("U#"))
+    {
+        let item_sk = sk(item);
+        let verb = item_sk.split('#').next().unwrap();
+        if ACCESS.contains(&verb) && nodes.contains(target(&item_sk)) {
+            let user = text(item, "pk").unwrap();
+            graph
+                .edges
+                .push((edge(user, verb, target(&item_sk)), Properties::new()));
+            users.insert(user.to_owned());
+            use_item(item);
+        }
+    }
+    for user in &users {
+        let row = partition(user)
+            .into_iter()
+            .find(|i| sk(i) == *user)
+            .unwrap();
+        use_item(row);
+        graph.vertices.push(Vertex {
+            id: vid(user),
+            label: label("user"),
+            properties: properties(row, &[]),
+        });
+    }
+
+    for item in items {
+        if !used.contains(&(text(item, "pk").unwrap().into(), sk(item))) {
+            let kind = text(item, "type").map_or_else(|| sk(item), str::to_owned);
+            let kind = kind.split('#').next().unwrap().to_owned();
+            *graph.skipped.entry(kind).or_default() += 1;
+        }
+    }
+    graph
+}
+
+// ---- The import, once per test-binary run ----
+
+/// What the import wrote, for the cost table.
+struct Imported {
+    vertices: usize,
+    edges: usize,
+}
+
+static IMPORTED: OnceLock<Imported> = OnceLock::new();
+
+/// Imports the company once; the first test to ask does it and the others wait. It runs on a
+/// thread and runtime of its own, since each test's runtime ends with its test.
+fn imported() -> &'static Imported {
+    IMPORTED.get_or_init(|| {
+        let import = std::thread::spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(import())
+        });
+        import
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e))
+    })
+}
+
+/// Writes the company through the library's public API only, 16 writes in flight.
+async fn import() -> Imported {
+    let client = &emulator_client().await;
+    ensure_table(client).await;
+    let graph = mapped(items(), &COMPANY);
+    let (calls, conflicts, indexes) = (&Cell::new(0), &Cell::new(0), &indexes());
+    let added: Vec<_> = stream::iter(&graph.vertices)
+        .map(|vertex| {
+            bump(calls);
+            add_vertex(vertex, indexes, |w| put_vertex(client, TABLE, w))
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    added.into_iter().collect::<Result<(), _>>().unwrap();
+    // Edges on one vertex all update its degree item, so concurrent ones get cancelled.
+    let added: Vec<_> = stream::iter(&graph.edges)
+        .map(|(edge, props)| async move {
+            loop {
+                bump(calls);
+                match add_edge(edge, props, |w| put_edge(client, TABLE, w)).await {
+                    Err(GraphError::Conflict) => bump(conflicts),
+                    result => return result,
+                }
+            }
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    added.into_iter().collect::<Result<(), _>>().unwrap();
+    println!(
+        "import of {}: {} vertices, {} edges, {} storage calls of which {} were edge writes \
+         cancelled by a conflict and retried; skipped items by kind: {:?}",
+        *COMPANY,
+        graph.vertices.len(),
+        graph.edges.len(),
+        calls.get(),
+        conflicts.get(),
+        graph.skipped
+    );
+    Imported {
+        vertices: graph.vertices.len(),
+        edges: graph.edges.len(),
+    }
+}
+
+// ---- Running traversals, counting storage calls ----
+
+#[derive(Default)]
+struct Calls {
+    edges: Cell<usize>,
+    gets: Cell<usize>,
+    starts: Cell<usize>,
+}
+
+fn bump(count: &Cell<usize>) {
+    count.set(count.get() + 1);
+}
+
+/// Runs a traversal terminal against the emulator, counting its storage calls in `calls`.
+macro_rules! run {
+    ($terminal:path, $traversal:expr, $client:expr, $calls:expr) => {{
+        let (client, calls): (&Client, &Calls) = ($client, $calls);
+        $terminal(
+            $traversal,
+            |k| {
+                bump(&calls.edges);
+                query_edges(client, TABLE, k)
+            },
+            |keys| {
+                bump(&calls.gets);
+                get_vertices(client, TABLE, keys)
+            },
+            |k| {
+                bump(&calls.starts);
+                query_prefix(client, TABLE, k)
+            },
+            |r| {
+                bump(&calls.starts);
+                query_range(client, TABLE, r)
+            },
+        )
+        .await
+        .unwrap()
+    }};
+}
+
+/// One row of the cost table (shown with --nocapture): the query, the library's storage calls,
+/// the items it returned, and the DynamoDB requests the current design needs.
+fn cost(query: &str, calls: &Calls, items: usize, current: &str) {
+    let (e, g, s) = (calls.edges.get(), calls.gets.get(), calls.starts.get());
+    let total = e + g + s;
+    println!(
+        "cost | {query} | {total} ({e} edge queries, {g} vertex batches, {s} index starts) \
+         | {items} | {current}"
+    );
+}
+
+fn tally(kinds: impl IntoIterator<Item = String>) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for kind in kinds {
+        *counts.entry(kind).or_default() += 1;
+    }
+    counts
+}
+
+// ---- The current design's access patterns, over the snapshot's items ----
+
+/// `Query pk = :pk AND begins_with(sk, :prefix)` on the base table.
+fn query(pk: &str, prefix: &str) -> Vec<&'static Item> {
+    let matches = |i: &&Item| text(i, "pk") == Some(pk) && sk(i).starts_with(prefix);
+    items().iter().filter(matches).collect()
+}
+
+/// `Query gsi1 gsi1pk = :pk AND begins_with(gsi1sk, :prefix)`.
+fn query_gsi(pk: &str, prefix: &str) -> Vec<&'static Item> {
+    let matches = |i: &&Item| {
+        text(i, "gsi1pk") == Some(pk) && text(i, "gsi1sk").is_some_and(|s| s.starts_with(prefix))
+    };
+    items().iter().filter(matches).collect()
+}
+
+/// `GetItem pk = sk = id`.
+fn get_item(id: &str) -> &'static Item {
+    let matches = |i: &&Item| text(i, "pk") == Some(id) && sk(i) == id;
+    items().iter().find(matches).unwrap()
+}
+
+fn sk(item: &Item) -> &str {
+    text(item, "sk").unwrap()
+}
+
+fn pk(item: &Item) -> String {
+    text(item, "pk").unwrap().to_owned()
+}
+
+/// The materialized path the current design keeps in a node's or active sensor's gsi1sk.
+fn path(item: &Item) -> &str {
+    text(item, "gsi1sk").unwrap()
+}
+
+/// Whether `path` lies strictly below `ancestor`: the segment-aware filter the current design
+/// applies after `begins_with`, which alone lets `HN3#9` match `HN3#90`.
+fn below(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor)
+        .is_some_and(|rest| rest.starts_with('|'))
+}
+
+/// The nodes below `node`: one GSI query per deeper level, keeping node rows (tree edges share
+/// the partition and the path).
+fn subtree(node: &str) -> Vec<String> {
+    let top = path(get_item(node));
+    let rows = (level(node) + 1..=9).flat_map(|d| query_gsi(&format!("HN{d}"), top));
+    let rows = rows.filter(|i| text(i, "type") == Some("node") && below(path(i), top));
+    rows.map(pk).collect()
+}
+
+/// The company's active sensors below `node`, from the company's sensor partition.
+fn sensors_under(node: &str) -> Vec<&'static Item> {
+    let top = path(get_item(node));
+    let rows = query_gsi(&format!("S#{}", *COMPANY), top);
+    rows.into_iter().filter(|i| below(path(i), top)).collect()
+}
+
+/// The company's formulas, from its formula partition.
+fn formulas() -> Vec<&'static Item> {
+    query_gsi(&format!("F#{}", *COMPANY), "")
+}
+
+/// The source ids a formula's terms reference.
+fn references(formula: &Item) -> Vec<String> {
+    let terms = formula["terms"].as_l().unwrap();
+    let reference = |t: &AttributeValue| t.as_m().unwrap()["ref"].as_s().unwrap().clone();
+    terms.iter().map(reference).collect()
+}
+
+/// Each access verb with the reverse verb its GSI sort key starts with.
+const REVERSE: [(&str, &str); 4] = [
+    ("administrates", "administrators"),
+    ("reads", "readers"),
+    ("writes", "writers"),
+    ("blocked", "blocks"),
+];
+
+/// The users with one kind of access to `node`, from the reverse user-edge keys.
+fn with_access(node: &str, reverse: &str) -> Vec<String> {
+    let rows = query_gsi(node, &format!("{reverse}#"));
+    rows.iter()
+        .map(|i| path(i)[reverse.len() + 1..].to_owned())
+        .collect()
+}
+
+// ---- Comparison with the current design ----
+
+/// Given the company imported, when everything connected to it is walked, then every vertex label
+/// and edge label occurs as often as the current design's queries find that kind in the source.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
+async fn imported_counts_match_the_source_per_kind() {
+    let imported = imported();
+    let client = &emulator_client().await;
+    let company = COMPANY.as_str();
+    let nodes: Vec<String> = [company.to_owned()]
+        .into_iter()
+        .chain(subtree(company))
+        .collect();
+    let node_label = |n: &String| text(get_item(n), "label").unwrap_or("node").to_owned();
+    let mut expected_vertices = tally(nodes.iter().map(node_label));
+    let mut expected_edges = BTreeMap::new();
+    let mut users = BTreeSet::new();
+    for node in &nodes {
+        for row in query(node, "has_") {
+            *expected_edges
+                .entry(sk(row).split('#').next().unwrap().to_owned())
+                .or_default() += 1;
+        }
+        for (verb, reverse) in REVERSE {
+            for user in with_access(node, reverse) {
+                *expected_edges.entry(verb.to_owned()).or_default() += 1;
+                users.insert(user);
+            }
+        }
+    }
+    let sensors = sensors_under(company);
+    let sensor_ids: HashSet<String> = sensors.iter().map(|s| pk(s)).collect();
+    let sub_meters = sensors.iter().filter_map(|s| text(s, "sub_meter_of"));
+    let sub_meters = sub_meters.filter(|m| sensor_ids.contains(*m)).count();
+    let formulas = formulas();
+    let terms = formulas.iter().map(|f| references(f).len()).sum();
+    for (kind, count) in [
+        ("sensor", sensors.len()),
+        ("formula", formulas.len()),
+        ("user", users.len()),
+    ] {
+        expected_vertices.extend((count > 0).then(|| (kind.to_owned(), count)));
+    }
+    for (kind, count) in [
+        ("has_formula", formulas.len()),
+        ("references", terms),
+        ("sub_meter_of", sub_meters),
+    ] {
+        expected_edges.extend((count > 0).then(|| (kind.to_owned(), count)));
+    }
+
+    let calls = Calls::default();
+    // Every round re-reads the whole component: dedup does not carry over between rounds.
+    let all = Traversal::v([vid(company)]).repeat_emit(|b| b.both(None).dedup(), 8);
+    let vertices = run!(traversal::vertices, &all.dedup(), client, &calls);
+    let from = Traversal::v(vertices.iter().map(|v| v.id.clone())).out_e(None);
+    let edges = run!(traversal::edges, &from, client, &calls);
+
+    let labels = vertices.iter().map(|v| v.label.as_str().to_owned());
+    assert_eq!(tally(labels), expected_vertices);
+    assert_eq!(
+        tally(edges.iter().map(|e| e.edge.label.as_str().to_owned())),
+        expected_edges
+    );
+    assert_eq!(
+        (vertices.len(), edges.len()),
+        (imported.vertices, imported.edges)
+    );
+    let current = "per kind: level partitions, sensor, formula and reverse user-edge queries";
+    cost(
+        "all vertices and edges",
+        &calls,
+        vertices.len() + edges.len(),
+        current,
+    );
+}
