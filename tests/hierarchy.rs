@@ -682,10 +682,11 @@ async fn imported_counts_match_the_source_per_kind() {
     }
 
     let calls = Calls::default();
-    // Every round re-reads the whole component: dedup does not carry over between rounds.
-    let all = Traversal::v([vid(company)]).repeat_emit(|b| b.both(None).dedup(), 8);
-    let vertices = run!(traversal::vertices, &all.dedup(), client, &calls);
-    let from = Traversal::v(vertices.iter().map(|v| v.id.clone())).out_e(None);
+    // Visit once: each vertex is queried once in all; the walk ends when nothing new is reached.
+    let once = Repeat::emit_first(50).visit_once();
+    let all = Traversal::v_unchecked([vid(company)]).repeat_with(|b| b.both(None), once);
+    let vertices = run!(traversal::vertices, &all, client, &calls);
+    let from = Traversal::v_unchecked(vertices.iter().map(|v| v.id.clone())).out_e(None);
     let edges = run!(traversal::edges, &from, client, &calls);
 
     let labels = vertices.iter().map(|v| v.label.as_str().to_owned());
