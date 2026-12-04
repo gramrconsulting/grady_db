@@ -605,7 +605,7 @@ fn cost(query: &str, calls: &Calls, items: usize, current: &str) {
     let (e, g, s) = (calls.edges.get(), calls.gets.get(), calls.starts.get());
     let total = e + g + s;
     println!(
-        "cost | {query} | {total} ({e} edge queries, {g} vertex batches, {s} index starts) \
+        "cost | {query} | {total} ({e} edge queries, {g} vertex batches, {s} index or closure queries) \
          | {items} | {current}"
     );
 }
@@ -892,14 +892,16 @@ async fn children_match_the_edge_prefix_query() {
 }
 
 /// Given the company, when the subtree of the company and of the inner node with the most
-/// descendants are walked down the tree edges, then they hold the nodes the current design's
-/// per-level GSI queries on the path prefix find; with emit-first, the inner node comes too.
+/// descendants are taken from the node tree, sensors left out, then they hold the nodes the
+/// current design's per-level GSI queries on the path prefix find; with the node itself in a
+/// union, the inner node comes too.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn subtrees_match_the_level_partition_queries() {
     imported();
     let client = &emulator_client().await;
     let company = COMPANY.clone();
+    let sensor = |b: traversal::Body| b.has_label(label("sensor"));
     let inner: Vec<String> = subtree(&company);
     let inner = most(&inner, |n| subtree(n).len());
     for (what, node) in [
@@ -907,17 +909,20 @@ async fn subtrees_match_the_level_partition_queries() {
         ("subtree of an inner node", inner.clone()),
     ] {
         let calls = Calls::default();
-        let walk = Traversal::v_unchecked([vid(&node)]).repeat_emit(|b| b.out(tree()), 9);
+        let walk = Traversal::v_unchecked([vid(&node)])
+            .descendants(nodes(), None)
+            .not(sensor);
         let found = sorted(run!(traversal::ids, &walk, client, &calls));
         assert_eq!(found, vids(subtree(&node)), "{what}");
         let current = format!("{} GSI Queries, one per level below", 9 - level(&node));
         cost(what, &calls, found.len(), &current);
     }
 
-    // Emit-first returns the start too: the node and its subtree in one traversal.
+    // The identity branch returns the start too: the node and its subtree in one traversal.
     let calls = Calls::default();
-    let walk =
-        Traversal::v_unchecked([vid(&inner)]).repeat_with(|b| b.out(tree()), Repeat::emit_first(9));
+    let walk = Traversal::v_unchecked([vid(&inner)])
+        .union(|u| u.branch(|b| b).branch(|b| b.descendants(nodes(), None)))
+        .not(sensor);
     let found = sorted(run!(traversal::ids, &walk, client, &calls));
     let with_itself = [inner.clone()].into_iter().chain(subtree(&inner));
     assert_eq!(found, vids(with_itself));
@@ -930,8 +935,8 @@ async fn subtrees_match_the_level_partition_queries() {
     );
 }
 
-/// Given the company and its ancestor chain, when the deepest node is walked up the tree edges
-/// until level 0, then its one path holds the ancestors the current design reads off the node's
+/// Given the company and its ancestor chain imported with the node tree, when the deepest node's
+/// ancestors in it are taken, then they are the nodes the current design reads off the node's
 /// materialized path, from its parent up to the root.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
@@ -939,31 +944,25 @@ async fn ancestors_match_the_materialized_path() {
     imported();
     let client = &emulator_client().await;
     let deepest = most(&company_nodes(), level);
-    let above = ancestors(&deepest).into_iter().rev();
-    let expected: Vec<Element> = [deepest.clone()]
-        .into_iter()
-        .chain(above)
-        .map(|n| Element::Vertex(vid(&n)))
-        .collect();
+    let expected = vids(ancestors(&deepest));
 
     let calls = Calls::default();
-    let root = Repeat::until(|c| c.has(key("level"), Value::Int(0)), 9);
-    let walk = Traversal::v_unchecked([vid(&deepest)]).repeat_with(up, root);
-    let found = run!(traversal::paths, &walk, client, &calls);
+    let walk = Traversal::v_unchecked([vid(&deepest)]).ancestors(nodes());
+    let found = sorted(run!(traversal::ids, &walk, client, &calls));
 
-    assert_eq!(found, vec![expected]);
-    assert!(found[0].len() > 1);
+    assert_eq!(found, expected);
+    assert!(!found.is_empty());
     cost(
         "ancestors of the deepest node",
         &calls,
-        found[0].len() - 1,
+        found.len(),
         "1 GetItem (path on the row)",
     );
 }
 
 /// Given the company, when the active sensors under the inner node with the most of them are
-/// gathered through the tree, then they are those the current design's company sensor
-/// partition holds under the node's path.
+/// taken as its sensor descendants in the node tree, then they are those the current design's
+/// company sensor partition holds under the node's path.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn sensors_under_a_subtree_match_the_sensor_partition() {
@@ -977,9 +976,7 @@ async fn sensors_under_a_subtree_match_the_sensor_partition() {
     let expected = vids(sensors_under(&node).into_iter().map(pk));
 
     let calls = Calls::default();
-    let below = Traversal::v_unchecked([vid(&node)])
-        .repeat_with(|b| b.out(tree()), Repeat::emit_first(9))
-        .out(label("has_sensor"));
+    let below = Traversal::v_unchecked([vid(&node)]).descendants(nodes(), Some(label("sensor")));
     let found = sorted(run!(traversal::ids, &below, client, &calls));
 
     assert_eq!(found, expected);
@@ -994,9 +991,9 @@ async fn sensors_under_a_subtree_match_the_sensor_partition() {
 }
 
 /// Given the access edges onto the company and its ancestors, when the incoming access edges of
-/// the company and of every node above it are gathered in one walk and told apart by kind, then they come from the users
-/// the current design's reverse user-edge keys list for a node on the company's path, as a grant
-/// on an ancestor applies to everything below it.
+/// the company and of its ancestors in the node tree are gathered and told apart by kind, then
+/// they come from the users the current design's reverse user-edge keys list for a node on the
+/// company's path, as a grant on an ancestor applies to everything below it.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn users_per_access_kind_match_the_reverse_keys() {
@@ -1009,7 +1006,7 @@ async fn users_per_access_kind_match_the_reverse_keys() {
         .collect();
     let calls = Calls::default();
     let grants = Traversal::v_unchecked([vid(company)])
-        .repeat_with(up, Repeat::emit_first(9))
+        .union(|u| u.branch(|b| b).branch(|b| b.ancestors(nodes())))
         .in_e(Labels::any_of(ACCESS.map(label)));
     let grants = run!(traversal::edges, &grants, client, &calls);
     let mut users = 0;
@@ -1077,12 +1074,6 @@ async fn index_lookups_match_the_level_partitions() {
 
 // ---- Queries the current design has no index for, against brute force ----
 
-/// The node walk up from a vertex: its owning node (for a sensor) and every ancestor. Only the
-/// parent's edge into a node or sensor starts with `has_`, so no vertex is read to tell.
-fn up(b: traversal::Body) -> traversal::Body {
-    b.in_(Labels::prefix(label("has_")))
-}
-
 /// Given the company's formulas, when the sensor referenced by the most formulas is walked back
 /// along references and on to the formulas' nodes, then it finds the formulas whose terms name it
 /// and the nodes that own them.
@@ -1139,7 +1130,7 @@ async fn formulas_referencing_a_sensor_are_found() {
 const GRANTS: [&str; 3] = ["administrates", "reads", "writes"];
 
 /// Given the access edges onto the company and its ancestors, when the sensor reachable by the
-/// most users is walked up to its node and every ancestor, then the incoming grants there come
+/// most users moves to its ancestors in the node tree, then the incoming grants there come
 /// from exactly the users whose administrates, reads or writes edge targets a node on the
 /// sensor's path up to the root, as a grant on an ancestor applies to everything below it.
 #[tokio::test]
@@ -1168,7 +1159,7 @@ async fn users_who_reach_a_sensor_are_found() {
 
     let calls = Calls::default();
     let users = Traversal::v_unchecked([vid(&sensor)])
-        .repeat_emit(up, 9)
+        .ancestors(nodes())
         .in_(Labels::any_of(GRANTS.map(label)));
     let found = run!(traversal::ids, &users, client, &calls);
     let found: Vec<VertexId> = found
@@ -1188,9 +1179,9 @@ async fn users_who_reach_a_sensor_are_found() {
     cost("users who reach a sensor", &calls, found.len(), current);
 }
 
-/// Given the deepest sensor, when it is walked up until the company's level, then its one path
-/// lists the sensor, its node and each ancestor up to the company, as its materialized path does
-/// in reverse.
+/// Given the deepest sensor, when its ancestors in the node tree from the company's level down
+/// are ordered by level, deepest first, then they are its node and each ancestor up to the
+/// company, as its materialized path lists them in reverse.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn the_path_from_a_sensor_to_the_company_is_found() {
@@ -1215,30 +1206,31 @@ async fn the_path_from_a_sensor_to_the_company_is_found() {
         .iter()
         .position(|s| *s == COMPANY.as_str())
         .unwrap();
-    let expected: Vec<Element> = segments[from..]
-        .iter()
-        .rev()
-        .map(|s| Element::Vertex(vid(s)))
-        .collect();
+    // The last segment is the sensor itself.
+    let above = &segments[from..segments.len() - 1];
+    let expected: Vec<VertexId> = above.iter().rev().map(|s| vid(s)).collect();
 
     let calls = Calls::default();
-    let company_level = Value::Int(level(&COMPANY));
-    let to_company = Repeat::until(|c| c.has(key("level"), company_level), 9);
-    let walk = Traversal::v_unchecked([vid(&sensor)]).repeat_with(up, to_company);
-    let found = run!(traversal::paths, &walk, client, &calls);
+    let company_level = Predicate::Gte(Value::Int(level(&COMPANY)));
+    let walk = Traversal::v_unchecked([vid(&sensor)])
+        .ancestors(nodes())
+        .has_where(key("level"), company_level)
+        .order(key("level"), Order::Desc);
+    let found = run!(traversal::ids, &walk, client, &calls);
 
-    assert_eq!(found, vec![expected]);
+    // After order, the result order is specified: no sorting here.
+    assert_eq!(found, expected);
     cost(
         "path from a sensor to the company",
         &calls,
-        found[0].len(),
+        found.len() + 1,
         "1 Query (path on the sensor row)",
     );
 }
 
-/// Given the company's sub-meter links, when the main meter with the most direct sub-meters is
-/// walked back along sub_meter_of, then it reaches every sensor whose chain of sub_meter_of leads
-/// to it.
+/// Given the company's sub-meter links, when the main meter with the most direct sub-meters
+/// takes its descendants in the meters tree, then they are every sensor whose chain of
+/// sub_meter_of leads to it.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn sub_meter_chains_are_followed() {
@@ -1268,8 +1260,7 @@ async fn sub_meter_chains_are_followed() {
     let expected = vids(under);
 
     let calls = Calls::default();
-    let walk =
-        Traversal::v_unchecked([vid(&main)]).repeat_emit(|b| b.in_(label("sub_meter_of")), 9);
+    let walk = Traversal::v_unchecked([vid(&main)]).descendants(meters(), None);
     let found = sorted(run!(traversal::ids, &walk, client, &calls));
 
     assert_eq!(found, expected);
@@ -1328,9 +1319,10 @@ async fn sensors_of_a_node_ordered_by_name_are_limited() {
     );
 }
 
-/// Given the company, when every node's sensor edges lead back to the node and the arrivals are
-/// counted per node, then the 3 nodes with the most sensors (ties to the smaller id) are those
-/// owning the most of the company's sensor partition by their materialized paths.
+/// Given the company, when each of its sensors in the node tree moves to its nearest ancestor
+/// that is no sensor, its node, and the arrivals are counted per node, then the 3 nodes with the
+/// most sensors (ties to the smaller id) are those owning the most of the company's sensor
+/// partition by their materialized paths.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn nodes_with_the_most_sensors_are_counted() {
@@ -1356,10 +1348,10 @@ async fn nodes_with_the_most_sensors_are_counted() {
         .collect());
 
     let calls = Calls::default();
+    let node = |b: traversal::Body| b.not(|b| b.has_label(label("sensor")));
     let arrivals = Traversal::v_unchecked([vid(&COMPANY)])
-        .repeat_with(|b| b.out(tree()), Repeat::emit_first(9))
-        .out_e(label("has_sensor"))
-        .out_v();
+        .descendants(nodes(), Some(label("sensor")))
+        .nearest(nodes(), node);
     let counts = run!(traversal::group_count, &arrivals, client, &calls);
     let counts = counts.into_iter().map(|(element, n)| match element {
         Element::Vertex(id) => (id, n),
@@ -1402,21 +1394,18 @@ fn effective_access(user: &str, node: &str) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// Levels run from the root (0) to at most 9.
-const DEEPEST: usize = 9;
-
 /// Given the users with access edges onto the company or its ancestors, when for each of them
-/// and each company node a block from the user on the node or above it is ruled out by not over
-/// a union of every walk up of 0..=9 hops, and the user's grants on the node and above it are
-/// gathered with their paths, then the grants on the shortest path, picked here, are the access
-/// kinds the current design's effective-permission rule gives.
+/// and each company node a block from the user on the node or an ancestor is ruled out by not
+/// over the node and its ancestors in the node tree, and the user's grants are taken on the
+/// nearest of the node and its ancestors holding any, then their kinds are the access kinds the
+/// current design's effective-permission rule gives, with no choice left to the client.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn effective_permissions_match_the_nearest_grant_rule() {
     imported();
     let client = &emulator_client().await;
-    let nodes = ancestors(&COMPANY).into_iter().chain(company_nodes());
-    let users: BTreeSet<String> = nodes
+    let nodes_above = ancestors(&COMPANY).into_iter().chain(company_nodes());
+    let users: BTreeSet<String> = nodes_above
         .flat_map(|n| REVERSE.map(|(_, r)| with_access(&n, r)).concat())
         .collect();
     let name = |u: &str| text(get_item(u), "name").unwrap_or_default().to_owned();
@@ -1427,27 +1416,18 @@ async fn effective_permissions_match_the_nearest_grant_rule() {
     for user in users.iter().filter(|u| named[&name(u)] == 1) {
         let who = Value::Str(name(user));
         let theirs = |e: traversal::Body<OnEdge>| e.out_v().has(key("name"), who.clone());
-        let chain = |u: Union<OnVertex, OnVertex>| {
-            (0..=DEEPEST).fold(u, |u, hops| {
-                u.branch(move |b| (0..hops).fold(b, |b, _| up(b)))
-            })
-        };
+        let chain = |u: Union<OnVertex, OnVertex>| u.branch(|b| b).branch(|b| b.ancestors(nodes()));
+        let grants = || Labels::any_of(GRANTS.map(label));
         for node in company_nodes() {
             let calls = Calls::default();
             let access = Traversal::v_unchecked([vid(&node)])
                 .not(|b| b.union(chain).in_e(label("blocked")).where_(theirs))
-                .repeat_with(up, Repeat::emit_first(DEEPEST))
-                .in_e(Labels::any_of(GRANTS.map(label)))
+                .nearest(nodes(), |b| b.in_e(grants()).where_(theirs))
+                .in_e(grants())
                 .where_(theirs);
-            let found = run!(traversal::paths, &access, client, &calls);
-            // The nearest grant: the language cannot pick the shortest path itself.
-            let nearest = found.iter().map(Vec::len).min();
-            let kinds = found.iter().filter(|p| Some(p.len()) == nearest);
-            let kinds: BTreeSet<String> = kinds
-                .map(|p| match p.last() {
-                    Some(Element::Edge(edge)) => edge.label.as_str().to_owned(),
-                    other => panic!("a grant path ends on its edge, not {other:?}"),
-                })
+            let found = run!(traversal::edges, &access, client, &calls);
+            let kinds: BTreeSet<String> = (found.iter())
+                .map(|grant| grant.edge.label.as_str().to_owned())
                 .collect();
 
             assert_eq!(kinds, effective_access(user, &node), "{user} on {node}");
