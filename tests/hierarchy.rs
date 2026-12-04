@@ -841,31 +841,45 @@ async fn sensors_under_a_subtree_match_the_sensor_partition() {
     );
 }
 
-/// Given the company, when its incoming access edges are followed per kind, then they come from
-/// the users the current design's reverse user-edge keys list for the company.
+/// Given the access edges onto the company and its ancestors, when the incoming access edges of
+/// the company and of every node above it are followed per kind, then they come from the users
+/// the current design's reverse user-edge keys list for a node on the company's path, as a grant
+/// on an ancestor applies to everything below it.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator and the snapshot: run emulator/test.sh --test hierarchy"]
 async fn users_per_access_kind_match_the_reverse_keys() {
     imported();
     let client = &emulator_client().await;
     let company = COMPANY.as_str();
+    let on_path: Vec<String> = ancestors(company)
+        .into_iter()
+        .chain([company.into()])
+        .collect();
     let calls = Calls::default();
     let mut users = 0;
     for (verb, reverse) in REVERSE {
-        let found = Traversal::v([vid(company)]).in_(label(verb));
-        let found = sorted(run!(traversal::ids, &found, client, &calls));
-        assert_eq!(found, vids(with_access(company, reverse)), "{verb}");
+        let expected = on_path.iter().flat_map(|n| with_access(n, reverse));
+        let expected = vids(expected.collect::<BTreeSet<_>>());
+        // No emit-first repeat or union: the company's own grants take a second traversal.
+        let own = Traversal::v([vid(company)]).in_(label(verb));
+        let mut found = run!(traversal::ids, &own, client, &calls);
+        let above = Traversal::v([vid(company)])
+            .repeat_emit(up, 9)
+            .in_(label(verb));
+        found.extend(run!(traversal::ids, &above, client, &calls));
+        let found: Vec<VertexId> = found
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(found, expected, "{verb}");
+        if found.is_empty() {
+            println!("note: no {verb} edge onto {company} or a node above it");
+        }
         users += found.len();
     }
-    if users == 0 {
-        println!("note: no user has an access edge onto {company} itself");
-    }
-    cost(
-        "users per access kind",
-        &calls,
-        users,
-        "1 GSI Query per kind",
-    );
+    let current = "1 GetItem (path) + 1 GSI Query per kind per node on the path";
+    cost("users per access kind", &calls, users, current);
 }
 
 /// Given name equality-indexed and level range-indexed, when the deepest node's name is looked
