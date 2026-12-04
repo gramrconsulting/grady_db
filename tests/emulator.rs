@@ -99,6 +99,20 @@ async fn unthrottled<T>(write: impl AsyncFn() -> Result<T, GraphError>) -> Resul
     }
 }
 
+/// Asserts that `read` comes to return `expected`, read at most 10 times 200 ms apart: the
+/// handle's queries read eventually consistently, so on real DynamoDB they may lag a write.
+async fn assert_eventually<T: PartialEq + std::fmt::Debug>(read: impl AsyncFn() -> T, expected: T) {
+    let mut found = read().await;
+    for _ in 1..10 {
+        if found == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        found = read().await;
+    }
+    assert_eq!(found, expected);
+}
+
 thread_local! {
     // Each test runs on its own thread, so the namespace set at its start stays its own.
     static NAMESPACE: RefCell<String> = const { RefCell::new(String::new()) };
@@ -175,7 +189,7 @@ async fn read_props(
 ) -> Vec<EdgeWithProperties> {
     let label = label.map(|l| Label::parse(l).unwrap());
     let mut found = edges(direction, &v(vertex), label.as_ref(), |p| {
-        query_edges(client, table, p)
+        query_edges(client, table, p, Read::Strong)
     })
     .await
     .unwrap();
@@ -192,11 +206,11 @@ fn props(properties: &[(&str, Value)]) -> Properties {
 
 /// The ids a traversal ends on, sorted: result order is unspecified.
 async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<VertexId> {
-    let edges = |k| query_edges(client, table, k);
+    let edges = |k| query_edges(client, table, k, Read::Strong);
     let get = |keys| get_vertices(client, table, keys, Read::Strong);
-    let query = |k| query_prefix(client, table, k);
-    let range = |r| query_range(client, table, r);
-    let edge_items = |keys| get_edges(client, table, keys);
+    let query = |k| query_prefix(client, table, k, Read::Strong);
+    let range = |r| query_range(client, table, r, Read::Strong);
+    let edge_items = |keys| get_edges(client, table, keys, Read::Strong);
     let mut found = ids(traversal, edges, get, edge_items, query, range)
         .await
         .unwrap();
@@ -690,14 +704,17 @@ async fn a_stale_update_is_refused_by_the_adapter() {
         sk: "V#".into(),
     };
     assert_eq!(
-        query_prefix(&client, &table, index.clone()).await,
+        query_prefix(&client, &table, index.clone(), Read::Strong).await,
         Ok(vec![])
     );
     assert_eq!(
         db_update_vertex(&client, &table, stale("zed")).await,
         Err(StoreError::Missing(vertex_key(&v("zed"))))
     );
-    assert_eq!(query_prefix(&client, &table, index).await, Ok(vec![]));
+    assert_eq!(
+        query_prefix(&client, &table, index, Read::Strong).await,
+        Ok(vec![])
+    );
 }
 
 /// Given alice (age 42, name Al, both indexed) knows bob in DynamoDB, when she is deleted,
@@ -811,6 +828,7 @@ async fn edges_beyond_one_query_page_are_all_read() {
     let first_page = client
         .query()
         .table_name(&table)
+        .consistent_read(true)
         .key_condition_expression("pk = :pk")
         .expression_attribute_values(":pk", AttributeValue::S(format!("V#{}", v("hub").as_str())))
         .send()
@@ -851,11 +869,11 @@ async fn a_traversal_runs_against_dynamodb() {
             .unwrap();
     }
     let knows = || Label::parse("knows").unwrap();
-    let edges = |k| query_edges(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
-    let edge_items = |keys| get_edges(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
+    let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
 
     let two_hops = Traversal::v([v("alice"), v("ghost")])
         .out(knows())
@@ -910,11 +928,11 @@ async fn an_edge_traversal_runs_against_dynamodb() {
         .await
         .unwrap();
     let knows = || Label::parse("knows").unwrap();
-    let edges = |k| query_edges(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
-    let edge_items = |keys| get_edges(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
+    let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
 
     let recent = Traversal::v([v("alice")])
         .out_e(knows())
@@ -997,11 +1015,11 @@ async fn a_traversal_starts_from_the_value_index() {
     assert_eq!(run_ids(&client, &table, &named("Imposter")).await, vec![]);
 
     let friends = aged(42).out(Label::parse("knows").unwrap());
-    let edges = |k| query_edges(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
-    let edge_items = |keys| get_edges(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
+    let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
     assert_eq!(
         vertices(&friends, edges, get, edge_items, query, range)
             .await
@@ -1087,11 +1105,11 @@ async fn label_prefixes_and_bounded_walks_run_against_dynamodb() {
         vec![v("a"), v("b"), v("c"), v("root")]
     );
 
-    let edges = |k| query_edges(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
-    let edge_items = |keys| get_edges(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
+    let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
     let top = Repeat::until(|c| c.has(key("level"), Value::Int(0)), 5);
     let up = Traversal::v_unchecked([v("c")]).repeat_with(|b| b.in_(has()), top);
     assert_eq!(
@@ -1140,11 +1158,11 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
             .unwrap();
     }
     let knows = || Label::parse("knows").unwrap();
-    let edges = |k| query_edges(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
-    let edge_items = |keys| get_edges(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
+    let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
     let vertex_at = |id: &str| Element::Vertex(v(id));
 
     let mixed = Traversal::v([v("alice")])
@@ -1294,6 +1312,7 @@ async fn a_range_beyond_one_query_page_is_all_read() {
     let first_page = client
         .query()
         .table_name(&table)
+        .consistent_read(true)
         .key_condition_expression("pk = :pk")
         .expression_attribute_values(":pk", AttributeValue::S(format!("R#{}#S", bulk.as_str())))
         .send()
@@ -1363,7 +1382,9 @@ async fn edge_items_are_read_by_key_in_one_batch() {
     let missing =
         (0..97).map(|i| edge_key(Direction::Out, &edge("alice", "knows", &format!("x{i:02}"))));
     keys.extend(missing);
-    let mut found = get_edges(&client, &table, keys.clone()).await.unwrap();
+    let mut found = get_edges(&client, &table, keys.clone(), Read::Strong)
+        .await
+        .unwrap();
     found.sort_by(|a, b| a.key.cmp(&b.key));
 
     let with = |key: &Key, properties: &[(&str, Value)]| EdgeItem {
@@ -1408,15 +1429,15 @@ async fn edge_hops_by_key_run_against_dynamodb() {
     let (batches, queries) = (Cell::new(0), Cell::new(0));
     let edges = |k| {
         queries.set(queries.get() + 1);
-        query_edges(&client, &table, k)
+        query_edges(&client, &table, k, Read::Strong)
     };
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
     let edge_items = |keys| {
         batches.set(batches.get() + 1);
-        get_edges(&client, &table, keys)
+        get_edges(&client, &table, keys, Read::Strong)
     };
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
     let hop = Traversal::v_unchecked([v("alice")]).out_e_to([knows(), likes], targets);
     let mut found = traversal::edges(&hop, edges, get, edge_items, query, range)
         .await
@@ -1453,11 +1474,11 @@ async fn vertices_beyond_one_batch_are_all_read() {
     }
 
     let all = Traversal::v(people.iter().map(|p| p.id.clone()));
-    let edges = |k| query_edges(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
-    let edge_items = |keys| get_edges(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
+    let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
     let mut found = vertices(&all, edges, get, edge_items, query, range)
         .await
         .unwrap();
@@ -1518,11 +1539,11 @@ async fn filters_unions_and_counts_run_against_dynamodb() {
         vec![v("alice"), v("bob"), v("carol")]
     );
 
-    let edges = |k| query_edges(&client, &table, k);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let query = |k| query_prefix(&client, &table, k);
-    let range = |r| query_range(&client, &table, r);
-    let edge_items = |keys| get_edges(&client, &table, keys);
+    let query = |k| query_prefix(&client, &table, k, Read::Strong);
+    let range = |r| query_range(&client, &table, r, Read::Strong);
+    let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
     let neighbours = alice().out(None);
     assert_eq!(
         traversal::count(&neighbours, edges, get, edge_items, query, range)
@@ -1628,7 +1649,9 @@ async fn place(client: &Client, table: &str, id: &str) -> Place {
 async fn closure(client: &Client, table: &str, ancestor: &str, label: Option<&str>) -> Vec<String> {
     let label = label.map(|l| Label::parse(l).unwrap());
     let prefix = closure_prefix(&org(), &v(ancestor), label.as_ref());
-    let found = query_prefix(client, table, prefix).await.unwrap();
+    let found = query_prefix(client, table, prefix, Read::Strong)
+        .await
+        .unwrap();
     found.into_iter().map(|k| k.sk).collect()
 }
 
@@ -1882,6 +1905,7 @@ async fn descendants_beyond_one_query_page_are_all_read() {
     let first_page = client
         .query()
         .table_name(&table)
+        .consistent_read(true)
         .key_condition_expression("pk = :pk")
         .expression_attribute_values(":pk", AttributeValue::S(partition))
         .send()
@@ -2228,20 +2252,23 @@ async fn the_graph_handle_runs_over_the_table() {
         ids
     };
 
-    let room = g.v_has(key("name"), "Room").ids().await.unwrap();
-    assert_eq!(room, [v("room")]);
-    let deep = g.v_has_where(key("level"), gte(2)).count().await;
-    assert_eq!(deep, Ok(3));
-    let sensors = g
-        .v([v("hub")])
-        .descendants("org", "sensor")
-        .values(key("name"));
-    let mut names = sensors.await.unwrap();
-    names.sort();
-    assert_eq!(names, [Value::from("S1"), Value::from("S2")]);
-    let down = g.v([v("hub")]).repeat(|b| b.out("has"));
-    let down = down.until(|c| c.has_label("sensor")).times(5).ids().await;
-    assert_eq!(sorted(down.unwrap()), [v("s1"), v("s2")]);
+    let room = async || g.v_has(key("name"), "Room").ids().await.unwrap();
+    assert_eventually(room, vec![v("room")]).await;
+    let deep = async || g.v_has_where(key("level"), gte(2)).count().await;
+    assert_eventually(deep, Ok(3)).await;
+    let sensors = async || {
+        let sensors = g.v([v("hub")]).descendants("org", "sensor");
+        let mut names = sensors.values(key("name")).await.unwrap();
+        names.sort();
+        names
+    };
+    assert_eventually(sensors, vec![Value::from("S1"), Value::from("S2")]).await;
+    let down = async || {
+        let down = g.v([v("hub")]).repeat(|b| b.out("has"));
+        let down = down.until(|c| c.has_label("sensor")).times(5).ids().await;
+        sorted(down.unwrap())
+    };
+    assert_eventually(down, vec![v("s1"), v("s2")]).await;
 
     let rename = async || {
         g.update_vertex(v("s1"), [(key("name"), Some("T1".into()))])
@@ -2254,11 +2281,20 @@ async fn the_graph_handle_runs_over_the_table() {
     unthrottled(async || g.delete_vertex(v("s2")).await)
         .await
         .unwrap();
-    assert_eq!(g.v_has(key("name"), "T1").ids().await, Ok(vec![v("s1")]));
-    assert_eq!(g.v_has(key("name"), "S2").count().await, Ok(0));
-    let below = g.v([v("hub")]).descendants("org", None).ids().await;
-    assert_eq!(sorted(below.unwrap()), [v("room"), v("s1")]);
-    assert_eq!(g.get_vertex(v("s2")).await, Ok(None));
+    let renamed = async || g.v_has(key("name"), "T1").ids().await;
+    assert_eventually(renamed, Ok(vec![v("s1")])).await;
+    assert_eventually(async || g.v_has(key("name"), "S2").count().await, Ok(0)).await;
+    let below = async || {
+        sorted(
+            g.v([v("hub")])
+                .descendants("org", None)
+                .ids()
+                .await
+                .unwrap(),
+        )
+    };
+    assert_eventually(below, vec![v("room"), v("s1")]).await;
+    assert_eventually(async || g.get_vertex(v("s2")).await, Ok(None)).await;
 }
 
 /// Given a graph handle over the table shared as an `Arc<Graph>`, with the tree "org" over
@@ -2294,23 +2330,26 @@ async fn queries_run_in_spawned_tasks_over_the_table() {
         let (g, start) = (g.clone(), v(start));
         tokio::spawn(async move { query(g.v([start])).ids().await })
     };
-    let tasks = [
-        spawn("hub", |q| q.out("has")),
-        spawn("s1", |q| q.in_("has")),
-        spawn("hub", |q| q.descendants("org", None)),
-        spawn("hub", |q| q.repeat(|b| b.out("has")).times(2)),
-    ];
-    let mut found = Vec::new();
-    for task in tasks {
-        let mut ids = task.await.unwrap().unwrap();
-        ids.sort();
-        found.push(ids);
-    }
-    let expected = [
+    let found = async || {
+        let tasks = [
+            spawn("hub", |q| q.out("has")),
+            spawn("s1", |q| q.in_("has")),
+            spawn("hub", |q| q.descendants("org", None)),
+            spawn("hub", |q| q.repeat(|b| b.out("has")).times(2)),
+        ];
+        let mut found = Vec::new();
+        for task in tasks {
+            let mut ids = task.await.unwrap().unwrap();
+            ids.sort();
+            found.push(ids);
+        }
+        found
+    };
+    let expected = vec![
         vec![v("room"), v("s2")],
         vec![v("room")],
         vec![v("room"), v("s1"), v("s2")],
         vec![v("s1")],
     ];
-    assert_eq!(found, expected);
+    assert_eventually(found, expected).await;
 }

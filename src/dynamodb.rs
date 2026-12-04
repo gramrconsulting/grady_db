@@ -33,15 +33,15 @@ const THROTTLING: [&str; 5] = [
 ];
 
 /// This adapter as the storage of a graph handle: each operation calls the function of the
-/// same name here, on `table`; vertex reads read as the handle asks.
+/// same name here, on `table`; vertex reads read as the handle asks, the other reads eventually.
 pub fn storage(client: Client, table: impl Into<String>) -> Storage {
     let table: Arc<str> = table.into().into();
     macro_rules! port {
-        ($operation:ident) => {{
+        ($operation:ident $(, $read:expr)?) => {{
             let (client, table) = (client.clone(), table.clone());
             move |input| -> Stored<_> {
                 let (client, table) = (client.clone(), table.clone());
-                Box::pin(async move { $operation(&client, &table, input).await })
+                Box::pin(async move { $operation(&client, &table, input $(, $read)?).await })
             }
         }};
         (read $operation:ident) => {{
@@ -53,11 +53,11 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         }};
     }
     Storage::builder()
-        .query_edges(port!(query_edges))
+        .query_edges(port!(query_edges, Read::Eventual))
         .get_vertices(port!(read get_vertices))
-        .get_edges(port!(get_edges))
-        .query_prefix(port!(query_prefix))
-        .query_range(port!(query_range))
+        .get_edges(port!(get_edges, Read::Eventual))
+        .query_prefix(port!(query_prefix, Read::Eventual))
+        .query_range(port!(query_range, Read::Eventual))
         .get_vertex(port!(read get_vertex))
         .put_vertex(port!(put_vertex))
         .update_vertex(port!(update_vertex))
@@ -336,10 +336,11 @@ pub async fn delete_edge(
     })
 }
 
-fn prefix_query(client: &Client, table: &str, prefix: Key) -> QueryFluentBuilder {
+fn prefix_query(client: &Client, table: &str, prefix: Key, read: Read) -> QueryFluentBuilder {
     let query = client
         .query()
         .table_name(table)
+        .consistent_read(read == Read::Strong)
         .expression_attribute_values(":pk", AttributeValue::S(prefix.pk));
     // DynamoDB refuses an empty key value, so an empty prefix is the whole partition.
     if prefix.sk.is_empty() {
@@ -350,23 +351,26 @@ fn prefix_query(client: &Client, table: &str, prefix: Key) -> QueryFluentBuilder
         .expression_attribute_values(":sk", AttributeValue::S(prefix.sk))
 }
 
-/// Every key in the partition whose sort key starts with the prefix, across all pages.
+/// Every key in the partition whose sort key starts with the prefix, across all pages, as fresh
+/// as `read` asks.
 pub async fn query_prefix(
     client: &Client,
     table: &str,
     prefix: Key,
+    read: Read,
 ) -> Result<Vec<Key>, StoreError> {
-    query_keys(prefix_query(client, table, prefix)).await
+    query_keys(prefix_query(client, table, prefix, read)).await
 }
 
 /// Every edge item in the partition whose sort key starts with the prefix, with its
-/// properties, across all pages.
+/// properties, across all pages, as fresh as `read` asks.
 pub async fn query_edges(
     client: &Client,
     table: &str,
     prefix: Key,
+    read: Read,
 ) -> Result<Vec<EdgeItem>, StoreError> {
-    let items = query_items(prefix_query(client, table, prefix)).await?;
+    let items = query_items(prefix_query(client, table, prefix, read)).await?;
     items.iter().map(edge_item_of).collect()
 }
 
@@ -380,11 +384,13 @@ fn edge_item_of(item: &Item) -> Result<EdgeItem, StoreError> {
     })
 }
 
-/// Every key in the partition whose sort key lies in the range, across all pages.
+/// Every key in the partition whose sort key lies in the range, across all pages, as fresh as
+/// `read` asks.
 pub async fn query_range(
     client: &Client,
     table: &str,
     range: KeyRange,
+    read: Read,
 ) -> Result<Vec<Key>, StoreError> {
     let condition = match (&range.from, &range.to) {
         (Some(_), Some(_)) => "pk = :pk AND sk BETWEEN :from AND :to",
@@ -396,6 +402,7 @@ pub async fn query_range(
         .query()
         .table_name(table)
         .key_condition_expression(condition)
+        .consistent_read(read == Read::Strong)
         .expression_attribute_values(":pk", AttributeValue::S(range.pk));
     if let Some(from) = range.from {
         query = query.expression_attribute_values(":from", AttributeValue::S(from));
@@ -699,13 +706,14 @@ pub async fn get_vertices(
 }
 
 /// The edge items at `keys` that exist, with their properties: one BatchGetItem (at most 100
-/// distinct keys), eventually consistent, with unprocessed keys requested again.
+/// distinct keys), as fresh as `read` asks, with unprocessed keys requested again.
 pub async fn get_edges(
     client: &Client,
     table: &str,
     keys: Vec<Key>,
+    read: Read,
 ) -> Result<Vec<EdgeItem>, StoreError> {
-    let items = batch_get(client, table, keys, Read::Eventual).await?;
+    let items = batch_get(client, table, keys, read).await?;
     items.iter().map(edge_item_of).collect()
 }
 
