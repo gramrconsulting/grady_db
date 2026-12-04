@@ -1,10 +1,10 @@
 //! Graph operations. Pure: storage is passed in as closures, so tests run on an in-memory set.
 
-use crate::domain::{Direction, Edge, Indexes, Label, PropertyKey, Vertex, VertexId};
+use crate::domain::{Direction, Edge, Indexes, Label, PropertyKey, Value, Vertex, VertexId};
 
 use crate::keys::{
-    EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix, index_key,
-    vertex_key,
+    END, EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix, index_key,
+    range_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -30,6 +30,10 @@ pub enum GraphError {
     NotIndexed(PropertyKey),
     #[error("edge {0:?} already exists")]
     EdgeExists(Edge),
+    #[error(
+        "the text of range-indexed property {0:?} contains NUL, which ends a range index value"
+    )]
+    NulInRangeText(PropertyKey),
     #[error("item {0:?} is not a valid key of its kind")]
     CorruptKey(Key),
     #[error("storage: {0}")]
@@ -48,6 +52,8 @@ pub(crate) fn storage(e: StoreError) -> GraphError {
 /// writing nothing, if the vertex key exists.
 ///
 /// The index only knows vertices added with the key declared: there is no backfill.
+/// A range index covers integer and text values; a bool under a range-declared key gets no
+/// range item. Text under a range-declared key may not contain NUL ([`GraphError::NulInRangeText`]).
 pub async fn add_vertex<F, Fut>(
     vertex: &Vertex,
     indexes: &Indexes,
@@ -57,12 +63,21 @@ where
     F: FnOnce(VertexWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
-    let index = vertex
-        .properties
-        .iter()
-        .filter(|(key, _)| indexes.get(*key).is_some_and(|k| k.equality()))
-        .map(|(key, value)| index_key(key, value, &vertex.id))
-        .collect();
+    let mut index = Vec::new();
+    for (key, value) in &vertex.properties {
+        let Some(kind) = indexes.get(key) else {
+            continue;
+        };
+        if kind.equality() {
+            index.push(index_key(key, value, &vertex.id));
+        }
+        if kind.range() {
+            if matches!(value, Value::Str(s) if s.contains(END)) {
+                return Err(GraphError::NulInRangeText(key.clone()));
+            }
+            index.extend(range_key(key, value, &vertex.id));
+        }
+    }
     let record = Record {
         label: vertex.label.as_str().to_owned(),
         properties: vertex
@@ -163,7 +178,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
-    use crate::domain::{IndexKind, Value};
+    use crate::domain::IndexKind;
 
     /// Items by key; only vertex items carry a record.
     #[derive(Default)]
@@ -214,7 +229,11 @@ mod tests {
                 .iter()
                 .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Equality))
                 .collect();
-            add_vertex(vertex, &indexed, |write| self.put_vertex(write)).await
+            self.add_declared(vertex, &indexed).await
+        }
+
+        async fn add_declared(&self, vertex: &Vertex, indexes: &Indexes) -> Result<(), GraphError> {
+            add_vertex(vertex, indexes, |write| self.put_vertex(write)).await
         }
 
         fn has_item(&self, pk: &str, sk: &str) -> bool {
@@ -338,6 +357,78 @@ mod tests {
         );
         assert!(!store.has_item("P#age#I#30", "V#alice"));
         assert!(store.has_item("P#age#I#42", "V#alice"));
+    }
+
+    fn declare(keys: &[(&str, IndexKind)]) -> Indexes {
+        keys.iter()
+            .map(|(k, kind)| (PropertyKey::parse(k).unwrap(), *kind))
+            .collect()
+    }
+
+    /// Given age has a range index, name both indexes, height an equality index and admin a
+    /// range index, when alice (age 42, name Al, admin true, no height) is added, then she has
+    /// an equality item for her name and range items for her age and name; her bool gets none.
+    #[tokio::test]
+    async fn a_vertex_writes_the_index_items_its_declaration_asks_for() {
+        let store = Store::default();
+        let alice = vertex(
+            "alice",
+            "person",
+            &[
+                ("age", Value::Int(42)),
+                ("name", Value::Str("Al".into())),
+                ("admin", Value::Bool(true)),
+            ],
+        );
+        let indexes = declare(&[
+            ("age", IndexKind::Range),
+            ("name", IndexKind::Both),
+            ("height", IndexKind::Equality),
+            ("admin", IndexKind::Range),
+        ]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+
+        assert!(store.has_item("P#name#S#Al", "V#alice"));
+        assert!(store.has_item("R#age#I", "800000000000002a\0alice"));
+        assert!(store.has_item("R#name#S", "Al\0alice"));
+        assert_eq!(store.0.borrow().len(), 4);
+    }
+
+    /// Given alice exists at age 42 with a range index on age, when another alice aged 30
+    /// is refused, then no range item for 30 is left behind.
+    #[tokio::test]
+    async fn a_refused_vertex_leaves_no_range_item() {
+        let store = Store::default();
+        let indexes = declare(&[("age", IndexKind::Range)]);
+        let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+
+        let other = vertex("alice", "person", &[("age", Value::Int(30))]);
+        assert_eq!(
+            store.add_declared(&other, &indexes).await,
+            Err(GraphError::VertexExists(v("alice")))
+        );
+        assert!(!store.has_item("R#age#I", "800000000000001e\0alice"));
+        assert!(store.has_item("R#age#I", "800000000000002a\0alice"));
+    }
+
+    /// Given name has a range index, when a vertex whose name contains NUL is added,
+    /// then it is refused and nothing is written; with an equality index only, it is accepted.
+    #[tokio::test]
+    async fn range_indexed_text_may_not_contain_nul() {
+        let store = Store::default();
+        let odd = vertex("odd", "person", &[("name", Value::Str("a\0b".into()))]);
+        for kind in [IndexKind::Range, IndexKind::Both] {
+            assert_eq!(
+                store.add_declared(&odd, &declare(&[("name", kind)])).await,
+                Err(GraphError::NulInRangeText(
+                    PropertyKey::parse("name").unwrap()
+                ))
+            );
+            assert!(store.0.borrow().is_empty());
+        }
+        store.add_indexed(&odd, &["name"]).await.unwrap();
+        assert_eq!(store.vertex("odd").await, Some(odd));
     }
 
     /// Given alice exists with no edges, when her edges are read, then there are none.
