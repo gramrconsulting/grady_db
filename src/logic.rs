@@ -7,8 +7,8 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    END, EdgeDelete, EdgeWrite, Key, Record, VertexWrite, edge_from_key, edge_key, edge_prefix,
-    index_key, range_key, vertex_key,
+    END, EdgeDelete, EdgeWrite, Key, Record, VertexUpdate, VertexWrite, edge_from_key, edge_key,
+    edge_prefix, index_key, range_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -50,9 +50,14 @@ pub enum GraphError {
     /// Another writer changed an item this write depends on; nothing was written. Retry.
     #[error("a concurrent write conflicted; read again and retry")]
     Conflict,
+    #[error("the write may need {0} operations; a DynamoDB transaction holds at most 100")]
+    TransactionTooLarge(usize),
     #[error("storage: {0}")]
     Storage(String),
 }
+
+/// The most operations DynamoDB allows in one transaction.
+const MAX_TRANSACTION: usize = 100;
 
 pub(crate) fn storage(e: StoreError) -> GraphError {
     match e {
@@ -96,6 +101,72 @@ where
     };
     put_vertex_fn(write).await.map_err(|e| match e {
         StoreError::AlreadyExists => GraphError::VertexExists(vertex.id.clone()),
+        e => storage(e),
+    })
+}
+
+/// Sets (`Some`) or removes (`None`) properties of vertex `id`; its label stays. Reads the vertex
+/// with `get_vertex_fn`, then `update_vertex_fn` must apply the write atomically, writing nothing
+/// and failing with `StoreError::Missing` if the vertex is gone or `StoreError::Conflict` if its
+/// revision moved on since the read. Only properties whose value changes get new index items.
+///
+/// Index items follow `indexes` as passed now: one that differs from the declaration the vertex
+/// was written with leaves items orphaned or missing.
+pub async fn update_vertex<G, GF, W, WF>(
+    id: &VertexId,
+    changes: &BTreeMap<PropertyKey, Option<Value>>,
+    indexes: &Indexes,
+    get_vertex_fn: G,
+    update_vertex_fn: W,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    W: FnOnce(VertexUpdate) -> WF,
+    WF: Future<Output = Result<(), StoreError>>,
+{
+    // An upper bound, known before the read: each changed key may delete and write one item
+    // per index kind declared, plus the vertex update.
+    let kinds = |key| {
+        indexes
+            .get(key)
+            .map_or(0, |k| k.equality() as usize + k.range() as usize)
+    };
+    let operations = 1 + changes.keys().map(|key| 2 * kinds(key)).sum::<usize>();
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
+    for (key, value) in changes {
+        if let Some(value) = value {
+            check_range_text(indexes, key, value)?;
+        }
+    }
+    let key = vertex_key(id);
+    let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
+        return Err(GraphError::VertexMissing(id.clone()));
+    };
+    let revision = record.revision;
+    let mut properties = parse_vertex(id, record)?.properties;
+    let (mut delete, mut put) = (Vec::new(), Vec::new());
+    for (k, new) in changes {
+        let old = match new {
+            Some(value) => properties.insert(k.clone(), value.clone()),
+            None => properties.remove(k),
+        };
+        if old.as_ref() != new.as_ref() {
+            delete.extend(old.iter().flat_map(|v| index_items(indexes, id, k, v)));
+            put.extend(new.iter().flat_map(|v| index_items(indexes, id, k, v)));
+        }
+    }
+    let write = VertexUpdate {
+        key,
+        revision,
+        properties: stored(&properties),
+        delete,
+        put,
+    };
+    update_vertex_fn(write).await.map_err(|e| match e {
+        StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
         e => storage(e),
     })
 }
@@ -237,6 +308,19 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::domain::IndexKind;
+    use crate::keys::KeyRange;
+    use crate::traversal::{Traversal, ids};
+
+    fn changes_of(changes: &[(&str, Option<Value>)]) -> BTreeMap<PropertyKey, Option<Value>> {
+        changes
+            .iter()
+            .map(|(k, v)| (PropertyKey::parse(k).unwrap(), v.clone()))
+            .collect()
+    }
+
+    fn key(k: &str) -> PropertyKey {
+        PropertyKey::parse(k).unwrap()
+    }
 
     /// Items by key; only vertex items carry a record.
     #[derive(Default)]
@@ -250,6 +334,23 @@ mod tests {
             }
             items.insert(write.key, Some(write.record));
             items.extend(write.index.into_iter().map(|k| (k, None)));
+            Ok(())
+        }
+
+        async fn update_vertex(&self, write: VertexUpdate) -> Result<(), StoreError> {
+            let mut items = self.0.borrow_mut();
+            let Some(Some(record)) = items.get_mut(&write.key) else {
+                return Err(StoreError::Missing(write.key));
+            };
+            if record.revision != write.revision {
+                return Err(StoreError::Conflict);
+            }
+            record.properties = write.properties;
+            record.revision += 1;
+            for k in write.delete {
+                items.remove(&k);
+            }
+            items.extend(write.put.into_iter().map(|k| (k, None)));
             Ok(())
         }
 
@@ -298,6 +399,43 @@ mod tests {
                 .filter(|k| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
                 .cloned()
                 .collect())
+        }
+
+        async fn query_range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
+            let items = self.0.borrow();
+            Ok(items
+                .keys()
+                .filter(|k| k.pk == range.pk)
+                .filter(|k| range.from.as_ref().is_none_or(|from| k.sk >= *from))
+                .filter(|k| range.to.as_ref().is_none_or(|to| k.sk <= *to))
+                .cloned()
+                .collect())
+        }
+
+        /// The ids a traversal ends on, sorted: result order is unspecified.
+        async fn found(&self, traversal: Result<Traversal, GraphError>) -> Vec<VertexId> {
+            let query = |k| self.query_prefix(k);
+            let get = |k| self.get_vertex(k);
+            let range = |r| self.query_range(r);
+            let mut found = ids(&traversal.unwrap(), query, get, range).await.unwrap();
+            found.sort();
+            found
+        }
+
+        async fn update(
+            &self,
+            id: &str,
+            changes: &[(&str, Option<Value>)],
+            indexes: &Indexes,
+        ) -> Result<(), GraphError> {
+            update_vertex(
+                &v(id),
+                &changes_of(changes),
+                indexes,
+                |k| self.get_vertex(k),
+                |w| self.update_vertex(w),
+            )
+            .await
         }
 
         async fn add_vertex(&self, vertex: &Vertex) -> Result<(), GraphError> {
@@ -753,6 +891,232 @@ mod tests {
             );
         }
         assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given alice (age 42, name Al) and bob (age 30), with name equality-indexed and age
+    /// range-indexed, when alice becomes 50 and Alice, then the index finds her by the new
+    /// values only, and bob is still found by his.
+    #[tokio::test]
+    async fn an_update_moves_equality_and_range_index_entries() {
+        let store = Store::default();
+        let indexes = declare(&[("name", IndexKind::Equality), ("age", IndexKind::Range)]);
+        let alice = vertex(
+            "alice",
+            "person",
+            &[("age", Value::Int(42)), ("name", Value::Str("Al".into()))],
+        );
+        store.add_declared(&alice, &indexes).await.unwrap();
+        let bob = vertex("bob", "person", &[("age", Value::Int(30))]);
+        store.add_declared(&bob, &indexes).await.unwrap();
+
+        let changes = [
+            ("age", Some(Value::Int(50))),
+            ("name", Some(Value::Str("Alice".into()))),
+        ];
+        store.update("alice", &changes, &indexes).await.unwrap();
+
+        let named = |n: &str| Traversal::v_has(&indexes, key("name"), Value::Str(n.into()));
+        let aged = |p| Traversal::v_has_where(&indexes, key("age"), p);
+        assert_eq!(store.found(named("Al")).await, []);
+        assert_eq!(store.found(named("Alice")).await, [v("alice")]);
+        assert_eq!(store.found(aged(Predicate::Eq(Value::Int(42)))).await, []);
+        assert_eq!(
+            store.found(aged(Predicate::Gte(Value::Int(50)))).await,
+            [v("alice")]
+        );
+        assert_eq!(
+            store.found(aged(Predicate::Lt(Value::Int(50)))).await,
+            [v("bob")]
+        );
+        let expected = vertex("alice", "person", &changes.map(|(k, v)| (k, v.unwrap())));
+        assert_eq!(store.vertex("alice").await, Some(expected));
+    }
+
+    /// Given alice named Al, with name both-indexed, when her name is removed, then her vertex
+    /// has no name and no index item for it is left.
+    #[tokio::test]
+    async fn removing_a_property_removes_its_index_items() {
+        let store = Store::default();
+        let indexes = declare(&[("name", IndexKind::Both)]);
+        let alice = vertex("alice", "person", &[("name", Value::Str("Al".into()))]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+
+        store
+            .update("alice", &[("name", None)], &indexes)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.vertex("alice").await,
+            Some(vertex("alice", "person", &[]))
+        );
+        assert_eq!(store.0.borrow().len(), 1);
+    }
+
+    /// Given alice (age 42, name Al), both equality-indexed, when age is set to 42 again and
+    /// name to Bo, then the write replaces the name items only and keeps her age.
+    #[tokio::test]
+    async fn an_unchanged_property_keeps_its_index_items() {
+        let store = Store::default();
+        let indexes = declare(&[("name", IndexKind::Equality), ("age", IndexKind::Equality)]);
+        let alice = vertex(
+            "alice",
+            "person",
+            &[("age", Value::Int(42)), ("name", Value::Str("Al".into()))],
+        );
+        store.add_declared(&alice, &indexes).await.unwrap();
+        let changes = changes_of(&[
+            ("age", Some(Value::Int(42))),
+            ("name", Some(Value::Str("Bo".into()))),
+        ]);
+
+        let get = |k| store.get_vertex(k);
+        update_vertex(&v("alice"), &changes, &indexes, get, |write| {
+            let name = |n: &str| index_key(&key("name"), &Value::Str(n.into()), &v("alice"));
+            assert_eq!(
+                (write.delete.clone(), write.put.clone()),
+                (vec![name("Al")], vec![name("Bo")])
+            );
+            let age = write.properties.get("age");
+            assert_eq!(age, Some(&Value::Int(42)));
+            store.update_vertex(write)
+        })
+        .await
+        .unwrap();
+        assert!(store.has_item("P#age#I#42", "V#alice"));
+    }
+
+    /// Given alice is read for an update, when someone else sets her age before the write,
+    /// then the write is refused as a conflict and nothing of it is written.
+    #[tokio::test]
+    async fn an_update_based_on_a_stale_read_is_refused() {
+        let store = Store::default();
+        let indexes = declare(&[("age", IndexKind::Equality)]);
+        let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+        let mine = changes_of(&[("age", Some(Value::Int(50)))]);
+        let theirs = [("age", Some(Value::Int(43)))];
+        let before = RefCell::new(BTreeMap::new());
+
+        let got = update_vertex(
+            &v("alice"),
+            &mine,
+            &indexes,
+            |k| store.get_vertex(k),
+            |write| async {
+                store.update("alice", &theirs, &indexes).await.unwrap();
+                *before.borrow_mut() = store.0.borrow().clone();
+                store.update_vertex(write).await
+            },
+        )
+        .await;
+
+        assert_eq!(got, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.into_inner());
+        assert!(store.has_item("P#age#I#43", "V#alice"));
+    }
+
+    /// Given alice knows bob, when an edge is added between the read and the write of an
+    /// update, then the update still applies and both edges stay counted.
+    #[tokio::test]
+    async fn an_edge_write_does_not_conflict_with_an_update() {
+        let store = people();
+        store.add("alice", "knows", "bob").await.unwrap();
+        let changes = changes_of(&[("age", Some(Value::Int(42)))]);
+
+        update_vertex(
+            &v("alice"),
+            &changes,
+            &Indexes::new(),
+            |k| store.get_vertex(k),
+            |write| async {
+                store.add("alice", "likes", "bob").await.unwrap();
+                store.update_vertex(write).await
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(store.degree("alice"), 2);
+        let expected = vertex("alice", "person", &[("age", Value::Int(42))]);
+        assert_eq!(store.vertex("alice").await, Some(expected));
+    }
+
+    /// Given no vertex zed, when zed is updated, then it is refused as missing.
+    #[tokio::test]
+    async fn updating_a_missing_vertex_is_refused() {
+        let store = people();
+        let before = store.0.borrow().clone();
+        assert_eq!(
+            store
+                .update("zed", &[("age", Some(Value::Int(1)))], &Indexes::new())
+                .await,
+            Err(GraphError::VertexMissing(v("zed")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given name has a range index, when alice's name is set to text containing NUL,
+    /// then it is refused and nothing is written.
+    #[tokio::test]
+    async fn an_update_may_not_put_nul_in_range_indexed_text() {
+        let store = people();
+        let before = store.0.borrow().clone();
+        let indexes = declare(&[("name", IndexKind::Range)]);
+        assert_eq!(
+            store
+                .update(
+                    "alice",
+                    &[("name", Some(Value::Str("a\0b".into())))],
+                    &indexes
+                )
+                .await,
+            Err(GraphError::NulInRangeText(key("name")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given 25 both-indexed keys, when all are changed, then the update may need
+    /// 1 + 25 * 4 = 101 operations and is refused with no storage call; 49 equality-indexed
+    /// keys (1 + 49 * 2 = 99 operations) are allowed.
+    #[tokio::test]
+    async fn an_update_that_may_exceed_one_transaction_is_refused() {
+        let store = people();
+        let keys: Vec<String> = (0..49).map(|i| format!("k{i}")).collect();
+        let all = |kind, n| {
+            keys[..n]
+                .iter()
+                .map(|k| (key(k), kind))
+                .collect::<Indexes>()
+        };
+        let set = |n| -> Vec<(&str, Option<Value>)> {
+            keys[..n]
+                .iter()
+                .map(|k| (k.as_str(), Some(Value::Int(1))))
+                .collect()
+        };
+        let calls = std::cell::Cell::new(0);
+        let count = |_| {
+            calls.set(calls.get() + 1);
+            async { Ok(None) }
+        };
+
+        let got = update_vertex(
+            &v("alice"),
+            &changes_of(&set(25)),
+            &all(IndexKind::Both, 25),
+            count,
+            |_| async { Ok(()) },
+        )
+        .await;
+
+        assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(calls.get(), 0);
+        store
+            .update("alice", &set(49), &all(IndexKind::Equality, 49))
+            .await
+            .unwrap();
+        assert!(store.has_item("P#k48#I#1", "V#alice"));
     }
 
     #[tokio::test]

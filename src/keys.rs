@@ -45,6 +45,17 @@ pub struct EdgeDelete {
     pub degree: Vec<(Key, u64)>,
 }
 
+/// One atomic write: the vertex item at `key` is still at `revision`; its properties become
+/// `properties` and its revision moves on, the `delete` index items go and the `put` ones come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexUpdate {
+    pub key: Key,
+    pub revision: u64,
+    pub properties: BTreeMap<String, Value>,
+    pub delete: Vec<Key>,
+    pub put: Vec<Key>,
+}
+
 /// One atomic write: the vertex item is new, and its index items go in with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexWrite {
