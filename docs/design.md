@@ -94,7 +94,7 @@
 
 ### Repeats and label sets
 
-- the names `repeat` / `repeat_emit`, the bound as a second argument (not a `.times(n)` call, so a missing bound is a compile error), the body as a closure over `Body` (not a `Traversal`, so no runtime check is needed), and an empty body allowed (identity).
+- in the core, the names `repeat` / `repeat_emit`, the bound as a second argument (not a `.times(n)` call, so a missing bound is a compile error; the handle gets the same guarantee from its typed-state `times(n)`), the body as a closure over `Body` (not a `Traversal`, so no runtime check is needed), and an empty body allowed (identity).
 - the names `Labels`, `any_of`, `prefix`, `except`, `v_unchecked`, `Repeat`, `repeat_with`, `emit_first`, `until`, `Until`, `visit_once`, `edge_label_prefix`, `edges_under`; a label prefix is a `Label` (non-empty, no `#`); `except` combines with every form (the hierarchy's "children" needs prefix minus `has_sensor`/`has_formula`); visit-once as a modifier of `Repeat` and taking a vertex when it is first reached (also one that leaves through `until`), not only when expanded; `until` and emit-first not combinable (one ending per `Repeat`); `Until` holds vertex filters only.
 
 ### Filters, sub-traversals and terminals
