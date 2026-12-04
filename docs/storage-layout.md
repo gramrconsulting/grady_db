@@ -20,7 +20,7 @@ Every `<id>`, `<source>`, `<target>`, `<ancestor>` and `<descendant>` is escaped
 - `label` (S): the vertex label.
 - `props` (M): the properties, one map entry per property key.
 - `degree` (N): the number of edge items in the vertex's partition. An edge a->b counts 1 on each vertex, a self-loop 2. Maintained with `ADD` in the edge's transaction, so `delete_vertex` can require 0 atomically.
-- `revision` (N): starts at 0 and grows by 1 with every property write. `update_vertex` and `delete_vertex` are conditioned on it. Edge writes leave it alone.
+- `revision` (N): starts at 0 and grows by 1 with every property write. `update_vertex` and `delete_vertex` are conditioned on it and on `props` as read: a re-added vertex restarts at 0, and its properties tell it apart where they matter. Edge writes leave it alone.
 - `up#<tree>` (S): the vertex's ancestors in that tree, root-most first, each escaped, joined by `#`. Absent when it has no parent.
 - `kids#<tree>` (N): its child count in that tree. Absent until it first has a child, then left at 0 when the last one goes.
 
@@ -80,8 +80,8 @@ Every write is one request. A transaction holds at most 100 operations.
 |---|---|---|
 | `add_vertex` without index items | PutItem | the vertex item, condition `attribute_not_exists(pk)` |
 | `add_vertex` with index items | TransactWriteItems | Put of the vertex (same condition), Put of each equality and range item |
-| `update_vertex` | TransactWriteItems | Update of the vertex (`SET props, revision`, condition `revision = <read>`), Delete of the old index items and Put of the new ones, for changed properties only |
-| `delete_vertex` | TransactWriteItems | Delete of the vertex (condition `revision = <read> AND degree = 0`), Delete of its index items |
+| `update_vertex` | TransactWriteItems | Update of the vertex (`SET props, revision`, condition `revision = <read> AND props = <read>`), Delete of the old index items and Put of the new ones, for changed properties only |
+| `delete_vertex` | TransactWriteItems | Delete of the vertex (condition `revision = <read> AND props = <read> AND degree = 0`), Delete of its index items |
 | `add_edge` | TransactWriteItems | one Update per vertex (`ADD degree`, condition `attribute_exists(pk)`, plus the tree changes below), Put of both edge items (condition `attribute_not_exists(pk)`, each with `props`), Put of each new closure item |
 | `update_edge` | TransactWriteItems | Update of both edge items: one `SET props.#pN` or `REMOVE props.#pN` per changed key, condition `attribute_exists(pk)`; no changes is `SET props = props` (still checks the edge exists) |
 | `remove_edge` | TransactWriteItems | Delete of both edge items (condition `attribute_exists(pk)`), one Update per vertex (`ADD degree -n`, plus the tree changes below), Delete of the child's closure items |
@@ -97,7 +97,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 
 ### How refusals are told apart
 
-- The adapter puts the conditioned vertex operation where it can identify it, and asks for the old item (`ReturnValuesOnConditionCheckFailure::ALL_OLD`) on vertex operations. No old item means the vertex is missing; an old item means its revision (or tree state) moved on.
+- The adapter puts the conditioned vertex operation where it can identify it, and asks for the old item (`ReturnValuesOnConditionCheckFailure::ALL_OLD`) on vertex operations. No old item means the vertex is missing; an old item means its revision, properties, label or tree state changed (or, for a delete with all of those as read, that it has edges).
 - `transact` reports the first failed condition in request order; only without one does a `TransactionConflict` cancellation become `StoreError::Conflict`, and a throttling cancellation `StoreError::Throttled`.
 
 ## Reads

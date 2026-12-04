@@ -1383,6 +1383,41 @@ mod tests {
         assert_eq!(sensors, Ok(vec![v("s1")]));
     }
 
+    /// Given s1 named A, when s1 is updated through the handle while another writer deletes it
+    /// and adds it again named B between the read and the write, then the update is refused as
+    /// a conflict and s1 stays named B; when it is deleted while another writer does the same
+    /// with C, then the delete is refused too and s1 stays named C.
+    #[tokio::test]
+    async fn a_write_to_a_vertex_added_again_since_the_read_conflicts() {
+        let memory = Memory::new();
+        let plain = org_over(memory.storage());
+        plain
+            .add_vertex("s1", "node", [("name", "A".into())])
+            .await
+            .unwrap();
+        let g = org_over(interleaved(&memory, |other| {
+            Box::pin(async move {
+                other.delete_vertex("s1").await.unwrap();
+                let named = [("name", "B".into())];
+                other.add_vertex("s1", "node", named).await.unwrap();
+            })
+        }));
+        let update = g.update_vertex("s1", [("name", Some("D".into()))]).await;
+        assert_eq!(update, Err(GraphError::Conflict));
+        let name = async || plain.v(["s1"]).values("name").await;
+        assert_eq!(name().await, Ok(vec!["B".into()]));
+
+        let g = org_over(interleaved(&memory, |other| {
+            Box::pin(async move {
+                other.delete_vertex("s1").await.unwrap();
+                let named = [("name", "C".into())];
+                other.add_vertex("s1", "node", named).await.unwrap();
+            })
+        }));
+        assert_eq!(g.delete_vertex("s1").await, Err(GraphError::Conflict));
+        assert_eq!(name().await, Ok(vec!["C".into()]));
+    }
+
     /// Given a handle over counted storage, when writes get an empty id, a label or property
     /// key with '#', then each is refused naming the argument, and storage is never called.
     #[tokio::test]

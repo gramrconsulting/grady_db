@@ -137,7 +137,7 @@ impl Memory {
         let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
             return Err(StoreError::Missing(write.key));
         };
-        if record.revision != write.revision {
+        if record.revision != write.revision || record.properties != write.old_properties {
             return Err(StoreError::Conflict);
         }
         record.properties = write.properties;
@@ -154,7 +154,7 @@ impl Memory {
         let Some(Item::Vertex(record)) = items.get(&write.key) else {
             return Err(StoreError::Missing(write.key));
         };
-        if record.revision != write.revision {
+        if record.revision != write.revision || record.properties != write.old_properties {
             return Err(StoreError::Conflict);
         }
         if record.degree != 0 {

@@ -117,8 +117,7 @@ where
     let record = Record {
         label: vertex.label.as_str().to_owned(),
         degree: 0,
-        // shortcut: a re-added vertex restarts at 0, so a write read before a delete and re-add
-        // can pass; start from a unique token if that race matters.
+        // A re-added vertex starts at 0 again: writes check its properties too.
         revision: 0,
         properties: stored(&vertex.properties),
         trees: BTreeMap::new(),
@@ -138,7 +137,7 @@ where
 /// with `get_vertex_fn`, strongly consistent (a stale read refuses a vertex just added as
 /// missing), then `update_vertex_fn` must apply the write atomically, writing nothing
 /// and failing with `StoreError::Missing` if the vertex is gone or `StoreError::Conflict` if its
-/// revision moved on since the read. Only properties whose value changes get new index items.
+/// revision or properties differ from the read. Only properties whose value changes get new index items.
 ///
 /// Index items follow `indexes` as passed now: one that differs from the declaration the vertex
 /// was written with leaves items orphaned or missing.
@@ -175,7 +174,7 @@ where
     let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
         return Err(GraphError::VertexMissing(id.clone()));
     };
-    let revision = record.revision;
+    let (revision, old_properties) = (record.revision, record.properties.clone());
     let mut properties = parse_vertex(id, record)?.properties;
     let (mut delete, mut put) = (Vec::new(), Vec::new());
     for (k, new) in changes {
@@ -191,6 +190,7 @@ where
     let write = VertexUpdate {
         key,
         revision,
+        old_properties,
         properties: stored(&properties),
         delete,
         put,
@@ -204,7 +204,8 @@ where
 /// Deletes vertex `id` and its index items. Reads the vertex with `get_vertex_fn`, strongly
 /// consistent as in [`update_vertex`], then
 /// `delete_vertex_fn` must apply the delete atomically, writing nothing and failing with
-/// `StoreError::Missing` if the vertex is gone, `StoreError::Conflict` if its revision moved on,
+/// `StoreError::Missing` if the vertex is gone, `StoreError::Conflict` if its revision or
+/// properties differ from the read,
 /// else `StoreError::HasEdges` if it counts edge items. Edges are not removed with it: more than
 /// 100 items cannot go in one transaction.
 ///
@@ -225,7 +226,7 @@ where
     let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
         return Err(GraphError::VertexMissing(id.clone()));
     };
-    let revision = record.revision;
+    let (revision, old_properties) = (record.revision, record.properties.clone());
     let vertex = parse_vertex(id, record)?;
     let index = (vertex.properties.iter())
         .flat_map(|(k, value)| index_items(indexes, id, k, value))
@@ -233,6 +234,7 @@ where
     let write = VertexDelete {
         key,
         revision,
+        old_properties,
         index,
     };
     delete_vertex_fn(write).await.map_err(|e| match e {
@@ -727,7 +729,7 @@ mod tests {
             let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
                 return Err(StoreError::Missing(write.key));
             };
-            if record.revision != write.revision {
+            if record.revision != write.revision || record.properties != write.old_properties {
                 return Err(StoreError::Conflict);
             }
             record.properties = write.properties;
@@ -744,7 +746,7 @@ mod tests {
             let Some(Item::Vertex(record)) = items.get(&write.key) else {
                 return Err(StoreError::Missing(write.key));
             };
-            if record.revision != write.revision {
+            if record.revision != write.revision || record.properties != write.old_properties {
                 return Err(StoreError::Conflict);
             }
             if record.degree != 0 {
@@ -1855,6 +1857,68 @@ mod tests {
         assert_eq!(got, Err(GraphError::Conflict));
         assert_eq!(*store.0.borrow(), before.into_inner());
         assert!(store.has_item("P#age#I#43", "V#alice"));
+    }
+
+    /// Given alice aged 42 (indexed) read for an update to 50, when she is deleted and added
+    /// again aged 30 before the write (revision 0 again), then the write is refused as a
+    /// conflict and writes nothing: she is found by 30 only.
+    #[tokio::test]
+    async fn an_update_of_a_vertex_added_again_since_the_read_is_refused() {
+        let store = Store::default();
+        let indexes = declare(&[("age", IndexKind::Equality)]);
+        let aged = |age| vertex("alice", "person", &[("age", Value::Int(age))]);
+        store.add_declared(&aged(42), &indexes).await.unwrap();
+        let mine = changes_of(&[("age", Some(Value::Int(50)))]);
+        let before = RefCell::new(BTreeMap::new());
+
+        let got = update_vertex(
+            &v("alice"),
+            &mine,
+            &indexes,
+            |k| store.get_vertex(k),
+            |write| async {
+                store.delete("alice", &indexes).await.unwrap();
+                store.add_declared(&aged(30), &indexes).await.unwrap();
+                *before.borrow_mut() = store.0.borrow().clone();
+                store.update_vertex(write).await
+            },
+        )
+        .await;
+
+        assert_eq!(got, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.into_inner());
+        let found = |age| Traversal::v_has(&indexes, key("age"), Value::Int(age));
+        assert_eq!(store.found(found(30)).await, [v("alice")]);
+        assert_eq!(store.found(found(50)).await, []);
+    }
+
+    /// Given alice aged 42 (indexed) read for a delete, when she is deleted and added again
+    /// aged 30 before the write, then the delete is refused as a conflict and writes nothing:
+    /// she stays, found by 30.
+    #[tokio::test]
+    async fn a_delete_of_a_vertex_added_again_since_the_read_is_refused() {
+        let store = Store::default();
+        let indexes = declare(&[("age", IndexKind::Equality)]);
+        let aged = |age| vertex("alice", "person", &[("age", Value::Int(age))]);
+        store.add_declared(&aged(42), &indexes).await.unwrap();
+        let before = RefCell::new(BTreeMap::new());
+
+        let got = delete_vertex(
+            &v("alice"),
+            &indexes,
+            |k| store.get_vertex(k),
+            |write| async {
+                store.delete("alice", &indexes).await.unwrap();
+                store.add_declared(&aged(30), &indexes).await.unwrap();
+                *before.borrow_mut() = store.0.borrow().clone();
+                store.delete_vertex(write).await
+            },
+        )
+        .await;
+
+        assert_eq!(got, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.into_inner());
+        assert!(store.has_item("P#age#I#30", "V#alice"));
     }
 
     /// Given alice knows bob, when an edge is added between the read and the write of an

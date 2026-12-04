@@ -45,7 +45,6 @@
 
 - Counts other than a vertex's degree.
 - Length limits on ids, labels and indexed strings. DynamoDB caps the sort key at 1,024 bytes and the partition key at 2,048; over-long keys fail as `GraphError::Storage`.
-- Re-added vertices restart at revision 0, so a write read before a delete and re-add can pass (a `shortcut:` in `add_vertex`).
 - Hot partitions: all vertices sharing an indexed value, and all descendants of an ancestor, are one partition (`shortcut:` comments in `keys`).
 
 ## Provisional choices (Claude's)

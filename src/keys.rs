@@ -132,23 +132,27 @@ pub struct Stay {
     pub ancestors: Vec<String>,
 }
 
-/// One atomic write: the vertex item at `key` is still at `revision`; its properties become
-/// `properties` and its revision moves on, the `delete` index items go and the `put` ones come.
+/// One atomic write: the vertex item at `key` is still at `revision` with `old_properties`
+/// (a re-added vertex restarts its revision, so the revision alone does not tell it apart); its
+/// properties become `properties` and its revision moves on, the `delete` index items go and
+/// the `put` ones come.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexUpdate {
     pub key: Key,
     pub revision: u64,
+    pub old_properties: BTreeMap<String, Value>,
     pub properties: BTreeMap<String, Value>,
     pub delete: Vec<Key>,
     pub put: Vec<Key>,
 }
 
-/// One atomic write: the vertex item at `key` is still at `revision` and counts no edge items;
-/// it goes with its `index` items.
+/// One atomic write: the vertex item at `key` is still at `revision` with `old_properties`, as
+/// in [`VertexUpdate`], and counts no edge items; it goes with its `index` items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexDelete {
     pub key: Key,
     pub revision: u64,
+    pub old_properties: BTreeMap<String, Value>,
     pub index: Vec<Key>,
 }
 

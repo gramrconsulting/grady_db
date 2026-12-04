@@ -173,7 +173,7 @@ async fn main() -> Result<(), GraphError> {
 }
 ```
 
-- `update_vertex` and `delete_vertex` are optimistic: they read the vertex's revision and write only if it has not moved on. If another writer got there first, the result is `GraphError::Conflict` and nothing was written; call again (it reads again).
+- `update_vertex` and `delete_vertex` are optimistic: they read the vertex and write only if its revision and properties are still as read (so a vertex deleted and added again since is told apart). If another writer got there first, the result is `GraphError::Conflict` and nothing was written; call again (it reads again).
 - Degree rule: each vertex counts its edges in the same transaction as the edge write, and `delete_vertex` requires that count to be 0. There is no cascade, because a cascade over more than 100 items cannot be atomic.
 - Refusals for missing or existing things: `VertexMissing`, `EdgeMissing`, `VertexExists`, `EdgeExists`.
 
@@ -502,7 +502,6 @@ Write amplification:
 - **No backfill.** Indexes and trees know only what was written while they were declared. Pass the same declarations everywhere.
 - **Int vs float.** Integers and floats are separate types: predicates and indexes never match one against the other.
 - **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
-- **Re-added vertices** restart at revision 0, so a write based on a read made before a delete and re-add can still succeed.
 - **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
 
 ## Development

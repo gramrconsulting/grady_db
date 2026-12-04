@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::operation::batch_write_item::BatchWriteItemError;
+use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
 use graph_ddb::domain::{
@@ -685,6 +686,7 @@ async fn a_stale_update_is_refused_by_the_adapter() {
     let stale = |id: &str| VertexUpdate {
         key: vertex_key(&v(id)),
         revision: 0,
+        old_properties: BTreeMap::new(),
         properties: [(key("age").as_str().to_owned(), Value::Int(50))].into(),
         delete: vec![],
         put: vec![Key {
@@ -715,6 +717,133 @@ async fn a_stale_update_is_refused_by_the_adapter() {
         query_prefix(&client, &table, index, Read::Strong).await,
         Ok(vec![])
     );
+}
+
+/// Given alice aged 42 (indexed) in DynamoDB, read for an update to 50 and for a delete, when
+/// she is deleted and added again before each write reaches the adapter (revision 0 again,
+/// aged 30 and then 31), then each is refused as a conflict and writes nothing: she is found
+/// by her last age only.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_write_to_a_vertex_added_again_since_the_read_is_refused() {
+    let (client, table) = shared_table("added-again").await;
+    let indexes: Indexes = [(key("age"), IndexKind::Equality)].into();
+    let aged = |age| vertex("alice", "person", &[("age", Value::Int(age))]);
+    add_indexed(&client, &table, &aged(42), &["age"])
+        .await
+        .unwrap();
+    let again = async |age| {
+        let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+        let delete = |w| db_delete_vertex(&client, &table, w);
+        unthrottled(async || delete_vertex(&v("alice"), &indexes, get, delete).await)
+            .await
+            .unwrap();
+        add_indexed(&client, &table, &aged(age), &["age"])
+            .await
+            .unwrap();
+    };
+    let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+    let found = async |age| {
+        run_ids(
+            &client,
+            &table,
+            &Traversal::v_has(&indexes, key("age"), Value::Int(age)).unwrap(),
+        )
+        .await
+    };
+
+    let changes = [(key("age"), Some(Value::Int(50)))].into();
+    let write = |w| async {
+        again(30).await;
+        db_update_vertex(&client, &table, w).await
+    };
+    let got = update_vertex(&v("alice"), &changes, &indexes, get, write).await;
+    assert_eq!(got, Err(GraphError::Conflict));
+    assert_eq!(read_v(&client, &table, "alice").await, Some(aged(30)));
+    assert_eq!(found(50).await, vec![]);
+
+    let write = |w| async {
+        again(31).await;
+        db_delete_vertex(&client, &table, w).await
+    };
+    let got = delete_vertex(&v("alice"), &indexes, get, write).await;
+    assert_eq!(got, Err(GraphError::Conflict));
+    assert_eq!(read_v(&client, &table, "alice").await, Some(aged(31)));
+    assert_eq!(found(31).await, vec![v("alice")]);
+}
+
+/// Given a vertex item written as earlier versions wrote it (no tree attributes, revision 3,
+/// a float, a list and a map among its properties), when it is updated, attached under acme,
+/// detached and deleted, then each write holds: the conditions compare only attributes every
+/// vertex item has.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_item_written_before_these_conditions_is_written_as_any() {
+    let (client, table) = plant("old-item").await;
+    let float = Value::Float(Float::parse(0.5).unwrap());
+    let nested = Value::Map([("in".to_owned(), Value::List(vec![float.clone()]))].into());
+    let key_attr = |k: Key| {
+        HashMap::from([
+            ("pk".to_owned(), AttributeValue::S(k.pk)),
+            ("sk".to_owned(), AttributeValue::S(k.sk)),
+        ])
+    };
+    let mut item = key_attr(vertex_key(&v("old")));
+    let props = HashMap::from([
+        (
+            key("score").as_str().to_owned(),
+            AttributeValue::B(Blob::new(0.5f64.to_be_bytes())),
+        ),
+        (
+            key("meta").as_str().to_owned(),
+            AttributeValue::M(HashMap::from([(
+                "in".to_owned(),
+                AttributeValue::L(vec![AttributeValue::B(Blob::new(0.5f64.to_be_bytes()))]),
+            )])),
+        ),
+    ]);
+    item.extend([
+        ("label".to_owned(), AttributeValue::S("sensor".into())),
+        ("props".to_owned(), AttributeValue::M(props)),
+        ("degree".to_owned(), AttributeValue::N("0".into())),
+        ("revision".to_owned(), AttributeValue::N("3".into())),
+    ]);
+    let put = PutRequest::builder().set_item(Some(item)).build().unwrap();
+    write_all(
+        &client,
+        &table,
+        vec![WriteRequest::builder().put_request(put).build()],
+    )
+    .await;
+
+    update(
+        &client,
+        &table,
+        "old",
+        &[("age", Some(Value::Int(1)))],
+        &Indexes::new(),
+    )
+    .await
+    .unwrap();
+    let expected = vertex(
+        "old",
+        "sensor",
+        &[("score", float), ("meta", nested), ("age", Value::Int(1))],
+    );
+    assert_eq!(read_v(&client, &table, "old").await, Some(expected));
+    let sensor = edge("acme", "has_sensor", "old");
+    attach(&client, &table, &sensor).await.unwrap();
+    assert_eq!(
+        closure(&client, &table, "acme", None).await,
+        [format!("sensor#001#{}", ns("old"))]
+    );
+    detach(&client, &table, &sensor).await.unwrap();
+    let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+    let delete = |w| db_delete_vertex(&client, &table, w);
+    delete_vertex(&v("old"), &Indexes::new(), get, delete)
+        .await
+        .unwrap();
+    assert_eq!(read_v(&client, &table, "old").await, None);
 }
 
 /// Given alice (age 42, name Al, both indexed) knows bob in DynamoDB, when she is deleted,
@@ -756,6 +885,11 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
     let stale = VertexDelete {
         key: vertex_key(&v("alice")),
         revision: 7,
+        old_properties: [
+            (key("age").as_str().to_owned(), Value::Int(42)),
+            (key("name").as_str().to_owned(), s("Al")),
+        ]
+        .into(),
         index: vec![],
     };
     assert_eq!(

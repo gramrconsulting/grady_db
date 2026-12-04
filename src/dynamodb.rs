@@ -602,7 +602,8 @@ fn delete_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
 
 /// Applies a vertex update in one transaction: properties and revision on the vertex item
 /// (its degree untouched), index items deleted and put. Nothing is written when it is refused:
-/// `Missing` if the vertex is gone, `Conflict` if its revision moved on.
+/// `Missing` if the vertex is gone, `Conflict` if its revision or properties differ from the
+/// write's.
 pub async fn update_vertex(
     client: &Client,
     table: &str,
@@ -613,8 +614,9 @@ pub async fn update_vertex(
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
         .update_expression("SET props = :props, revision = :next")
-        .condition_expression("revision = :revision")
+        .condition_expression("revision = :revision AND props = :old")
         .expression_attribute_values(":props", props_attr(write.properties))
+        .expression_attribute_values(":old", props_attr(write.old_properties))
         .expression_attribute_values(":next", number(write.revision + 1))
         .expression_attribute_values(":revision", number(write.revision))
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
@@ -636,8 +638,8 @@ pub async fn update_vertex(
 }
 
 /// Deletes a vertex item and its index items in one transaction. Nothing is written when it is
-/// refused: `Missing` if the vertex is gone, `Conflict` if its revision moved on, else
-/// `HasEdges` if it counts edge items.
+/// refused: `Missing` if the vertex is gone, `Conflict` if its revision or properties differ
+/// from the write's, else `HasEdges` if it counts edge items.
 pub async fn delete_vertex(
     client: &Client,
     table: &str,
@@ -647,8 +649,9 @@ pub async fn delete_vertex(
     let delete = Delete::builder()
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
-        .condition_expression("revision = :revision AND degree = :zero")
+        .condition_expression("revision = :revision AND props = :old AND degree = :zero")
         .expression_attribute_values(":revision", revision.clone())
+        .expression_attribute_values(":old", props_attr(write.old_properties.clone()))
         .expression_attribute_values(":zero", AttributeValue::N("0".into()))
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
         .build()
@@ -660,7 +663,10 @@ pub async fn delete_vertex(
     // Only the vertex delete has a condition; the item it found tells which part failed.
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(_, None) => StoreError::Missing(write.key),
-        Refusal::Condition(_, Some(old)) if old.get("revision") != Some(&revision) => {
+        Refusal::Condition(_, Some(old))
+            if old.get("revision") != Some(&revision)
+                || old.get("props").and_then(props_of) != Some(write.old_properties) =>
+        {
             StoreError::Conflict
         }
         Refusal::Condition(..) => StoreError::HasEdges,
