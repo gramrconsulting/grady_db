@@ -261,6 +261,15 @@ pub fn edge_prefix(direction: Direction, vertex: &VertexId, label: Option<&Label
     }
 }
 
+/// Partition and sort-key prefix matching `vertex`'s edges in `direction` whose label starts
+/// with `prefix`: as labels hold no separator, exactly those, `prefix` itself included.
+pub fn edge_label_prefix(direction: Direction, vertex: &VertexId, prefix: &Label) -> Key {
+    Key {
+        pk: partition(vertex),
+        sk: format!("{}{SEP}{}", tag(direction), prefix.as_str()),
+    }
+}
+
 /// The edge an item key stands for; `None` if the key is not an edge key of `direction`.
 pub fn edge_from_key(direction: Direction, key: &Key) -> Option<Edge> {
     let own = VertexId::parse(key.pk.strip_prefix("V#")?).ok()?;
@@ -327,6 +336,28 @@ mod tests {
         assert_eq!(prefix, key("V#alice", "O#knows#"));
         let longer_label = edge_key(Direction::Out, &edge("alice", "knowsx", "bob"));
         assert!(!longer_label.sk.starts_with(&prefix.sk));
+    }
+
+    /// Given labels sharing the text `has_` in different places, when the label prefix `has_`
+    /// is built, then it matches exactly the labels starting with `has_`, `has_` itself included.
+    #[test]
+    fn a_label_prefix_matches_exactly_the_labels_starting_with_it() {
+        let alice = VertexId::parse("alice").unwrap();
+        let has = Label::parse("has_").unwrap();
+        let prefix = edge_label_prefix(Direction::Out, &alice, &has);
+        assert_eq!(prefix, key("V#alice", "O#has_"));
+        let matches = |label: &str| {
+            let item = edge_key(Direction::Out, &edge("alice", label, "bob"));
+            item.pk == prefix.pk && item.sk.starts_with(&prefix.sk)
+        };
+        for label in ["has_", "has_site", "has__x"] {
+            assert!(matches(label), "{label}");
+        }
+        for label in ["has", "hasx", "ha", "xhas_", "Has_"] {
+            assert!(!matches(label), "{label}");
+        }
+        let incoming = edge_key(Direction::In, &edge("bob", "has_site", "alice"));
+        assert!(!incoming.sk.starts_with(&prefix.sk));
     }
 
     #[test]

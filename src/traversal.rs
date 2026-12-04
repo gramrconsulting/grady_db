@@ -22,8 +22,8 @@ use crate::domain::{
     Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeItem, Key, KeyRange, Record, edge_prefix, index_prefix, range_of, vertex_from_index_key,
-    vertex_from_range_key,
+    EdgeItem, Key, KeyRange, Record, edge_label_prefix, edge_prefix, index_prefix, range_of,
+    vertex_from_index_key, vertex_from_range_key,
 };
 use crate::logic::{self, GraphError, StoreError, get_vertices, storage};
 
@@ -57,6 +57,7 @@ pub struct Labels {
 enum Select {
     All,
     AnyOf(BTreeSet<Label>),
+    Prefix(Label),
 }
 
 impl Labels {
@@ -69,6 +70,12 @@ impl Labels {
     /// direction, run concurrently. No label follows no edge and makes no query.
     pub fn any_of(labels: impl IntoIterator<Item = Label>) -> Self {
         Self::selecting(Select::AnyOf(labels.into_iter().collect()))
+    }
+
+    /// Every label starting with `prefix`, `prefix` itself included: one query per vertex and
+    /// direction, as the labels share a sort-key prefix. A prefix is a valid label: no `#`.
+    pub fn prefix(prefix: Label) -> Self {
+        Self::selecting(Select::Prefix(prefix))
     }
 
     fn selecting(select: Select) -> Self {
@@ -85,6 +92,7 @@ impl Labels {
             Select::AnyOf(labels) => (labels.iter())
                 .map(|label| edge_prefix(direction, vertex, Some(label)))
                 .collect(),
+            Select::Prefix(prefix) => vec![edge_label_prefix(direction, vertex, prefix)],
         }
     }
 }
@@ -1037,6 +1045,8 @@ mod tests {
     /// eve knows eve (since 2020).
     /// Apart from them, a cycle of people without properties: fay knows gus, gus knows hal,
     /// hal knows fay (no edge properties).
+    /// Apart from all of them, labels sharing a prefix: site ivy has_site jon, has_ kim, has lou
+    /// and hasx lou (sites without properties, edges without properties).
     struct Store {
         items: BTreeMap<Key, Item>,
         /// Prefix queries, for edges and for the value index alike.
@@ -1074,6 +1084,10 @@ mod tests {
                 ("fay", "person", None),
                 ("gus", "person", None),
                 ("hal", "person", None),
+                ("ivy", "site", None),
+                ("jon", "site", None),
+                ("kim", "site", None),
+                ("lou", "site", None),
             ];
             for (id, label, age) in vertices {
                 let record = Record {
@@ -1108,6 +1122,10 @@ mod tests {
                 ("fay", "knows", "gus", vec![]),
                 ("gus", "knows", "hal", vec![]),
                 ("hal", "knows", "fay", vec![]),
+                ("ivy", "has_site", "jon", vec![]),
+                ("ivy", "has_", "kim", vec![]),
+                ("ivy", "has", "lou", vec![]),
+                ("ivy", "hasx", "lou", vec![]),
             ];
             for (source, name, target, properties) in edges {
                 let edge = Edge {
@@ -1323,6 +1341,39 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!((store.gets.get(), store.queries.get()), (1, 0));
+    }
+
+    /// Given ivy has_site jon, has_ kim, has lou and hasx lou, when out takes the prefix has_,
+    /// then jon and kim come back, has_ itself included, from one query and no vertex read
+    /// beyond the start; in from jon finds ivy the same way.
+    #[tokio::test]
+    async fn a_label_prefix_follows_exactly_the_labels_starting_with_it() {
+        let store = Store::new();
+        let has = || Labels::prefix(label("has_"));
+        assert_eq!(
+            store.ids(start(&["ivy"]).out(has())).await,
+            vec!["jon", "kim"]
+        );
+        assert_eq!((store.gets.get(), store.queries.get()), (1, 1));
+        assert_eq!(
+            store.edge_names(start(&["ivy"]).out_e(has())).await,
+            vec!["ivy has_ kim", "ivy has_site jon"]
+        );
+        assert_eq!(store.ids(start(&["jon"]).in_(has())).await, vec!["ivy"]);
+        assert_eq!(
+            store.ids(start(&["lou"]).in_(has())).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store
+                .ids(start(&["ivy"]).out(Labels::prefix(label("has"))))
+                .await,
+            vec!["jon", "kim", "lou", "lou"]
+        );
+        assert_eq!(
+            store.paths(start(&["ivy"]).out(has())).await,
+            vec!["ivy > jon", "ivy > kim"]
+        );
     }
 
     /// Given eve knows herself, when both takes the set of knows alone, then she comes back
