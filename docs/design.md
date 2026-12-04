@@ -10,6 +10,7 @@
 - **No transactor.** No single serial writer as in Datomic. Writers are independent and use DynamoDB's conditional writes and transactions where atomicity is needed.
 - **Eventual consistency is acceptable on reads.** So GSIs and stream-maintained items are allowed on read paths. All current reads are eventually consistent; write conditions catch stale reads.
 - **The library does not manage tables.** The caller creates the table (string `pk` and `sk`). The tests create their own.
+- **Futures are `Send`.** Every async function returns a `Send` future when the storage closures and their futures are, and `Graph` is `Send + Sync`, so queries run inside `tokio::spawn` on a multi-threaded runtime and an `Arc<Graph>` serves an ordinary async service. The core still runs on non-`Send` closures (the unit-test fakes use `RefCell`). The library depends on no runtime; tokio is a dev-dependency.
 - **Storage is injected as closures.** `logic` and `traversal` are pure and take async closures; only `dynamodb` names the AWS SDK. Unit tests run on in-memory closures, with no mocks and no storage trait.
 
 ### Graph model
@@ -34,7 +35,7 @@
 
 ### Traversal language
 
-- **An embedded Rust builder**, no text syntax yet.
+- **An embedded Rust builder**, no text syntax (a Gremlin text parser is out of scope).
 - **No full scan.** A traversal starts from ids or from a declared index; `V()` would need a scan.
 - **Gremlin semantics where Gremlin has the step**: bag results, `path()`, `P.between` bounds, the scalar part of the sort order.
 - **Bounded repeats only.** Every repeat form takes its bound, so a missing bound is a compile error.
@@ -46,7 +47,6 @@
 - Length limits on ids, labels and indexed strings. DynamoDB caps the sort key at 1,024 bytes and the partition key at 2,048; over-long keys fail as `GraphError::Storage`.
 - Re-added vertices restart at revision 0, so a write read before a delete and re-add can pass (a `shortcut:` in `add_vertex`).
 - Hot partitions: all vertices sharing an indexed value, and all descendants of an ancestor, are one partition (`shortcut:` comments in `keys`).
-- Traversal futures are not `Send`: the core's stream closures hit a compiler limitation ("implementation of `FnOnce` is not general enough", as in `load`, `expand`, `between`, `descend`), with any storage. Annotating those closures or collecting owned items before `stream::iter` would lift it; write futures are `Send`.
 
 ## Provisional choices (Claude's)
 
@@ -120,3 +120,8 @@
 - the repeat bound as `.times(n)` closing a `Repeating` value (Gremlin's shape) rather than `until(cond, max)`: `until(cond).times(max)`; two state markers, `Open` (may take `emit` or `until`) and `Chosen`, as the core allows one ending per repeat; emit-first as `emit()` on the query, which offers only `repeat`.
 - crate-private `empty()` constructors on `Body`, `Union` and `Until`, so the front end builds bodies directly rather than through the core's closures.
 - `Memory` shipped in the crate (the README examples run on it and assert), with the adapter's write conditions under one lock and BatchGetItem's limits refused as a storage error; the core's own test fakes stay, as they assert those limits and inspect raw items.
+
+### Send futures
+
+- the fan-out of `load`, `expand`, `between` and `descend` goes through one helper, `bounded`: it collects the inputs first (batch keys are copied before the first call rather than as each starts) and polls at most `CONCURRENCY` futures in a `FuturesUnordered`, starting the next as one finishes, instead of `stream::iter(..).map(..).buffer_unordered(n)`, whose closures over borrowed items the compiler cannot prove `Send`; no future is boxed. Same calls, batches and early exit on the first error.
+- the proof as tests: `every_future_of_the_handle_is_send` (each write and terminal, on vertex and edge queries, and `Graph`/`Storage` being `Send + Sync`), `terminals_over_send_closures_are_send`, `operations_over_send_closures_are_send`, and two runtime tests spawning four queries on a 4-worker runtime, `queries_run_in_spawned_tasks` (memory) and `queries_run_in_spawned_tasks_over_the_table` (emulator).

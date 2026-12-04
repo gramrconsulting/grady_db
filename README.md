@@ -385,6 +385,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Sharing the handle between tasks
+
+Every future of the library is `Send` whenever the storage closures and their futures are: all writes and terminals on the handle (whose `Storage` ports always are), and the `logic` and `traversal` functions given `Send` closures. `Graph` is `Send + Sync`, so an `Arc<Graph>` serves every task of a multi-threaded runtime, as in an axum or Lambda handler. A query borrows the handle, so each task holds its own clone of the `Arc`. The library starts no runtime; a multi-threaded tokio runtime needs tokio's `rt-multi-thread` feature.
+
+```rust
+use std::sync::Arc;
+
+use graph_ddb::domain::VertexId;
+use graph_ddb::graph::Graph;
+use graph_ddb::memory::Memory;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let g = Arc::new(Graph::builder().storage(Memory::new().storage()).build());
+    for id in ["alice", "bob", "carol"] {
+        g.add_vertex(id, "person", [("name", id.into())]).await?;
+    }
+    g.add_edge("alice", "knows", "bob", [("since", 2019.into())]).await?;
+    g.add_edge("bob", "knows", "carol", [("since", 2020.into())]).await?;
+
+    let tasks: Vec<_> = (["alice", "bob"].into_iter())
+        .map(|start| {
+            let g = Arc::clone(&g);
+            tokio::spawn(async move { g.v([start]).out("knows").ids().await })
+        })
+        .collect();
+    let mut found = Vec::new();
+    for task in tasks {
+        found.push(task.await??);
+    }
+    assert_eq!(found, [[VertexId::parse("bob")?], [VertexId::parse("carol")?]]);
+    Ok(())
+}
+```
+
 ## Error handling
 
 All operations return `Result<_, GraphError>`. Two variants are retryable, and nothing was written when either is returned:
@@ -467,7 +502,6 @@ Write amplification:
 - **Int vs float.** Integers and floats are separate types: predicates and indexes never match one against the other.
 - **Eventual consistency.** All reads are eventually consistent. A traversal may miss a write made a moment ago; conditional writes catch stale reads as `Conflict`.
 - **Re-added vertices** restart at revision 0, so a write based on a read made before a delete and re-add can still succeed.
-- **Traversal futures are not `Send`.** The core's stream closures hit a compiler limitation ("implementation of `FnOnce` is not general enough"), so a traversal cannot be awaited inside `tokio::spawn` on a multi-threaded runtime; await it in place or on a current-thread runtime. Write futures are `Send`.
 - **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
 
 ## Development

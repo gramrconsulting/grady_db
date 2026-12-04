@@ -39,7 +39,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 - `emulator/test.sh` deletes that table in the emulator before each run and waits until it is gone.
 - Each test starts with `shared_table(name)`. It creates the table if missing (`ResourceInUseException` counts as success, since tests start in parallel), waits until the table is active (`ensure_table`) and sets the test's namespace. No test deletes the table.
 - A table is `CREATING` right after `CreateTable`; `ensure_table` waits for it.
-- Isolation: the namespace `<test name>-<nanoseconds>` is a thread-local (each test runs on its own thread). It prefixes every vertex id (`v`) and property key (`key`), so vertex, edge, value-index and range-index partitions differ between tests and runs.
+- Isolation: the namespace `<test name>-<nanoseconds>` is a thread-local (each test runs on its own thread). It prefixes every vertex id (`v`) and property key (`key`), so vertex, edge, value-index and range-index partitions differ between tests and runs. A test that spawns tasks on a multi-threaded runtime builds its ids on the test's thread before spawning.
   - Raw keys written or queried with the SDK, and expected values, must go through `v` and `key` too. A missed spot shows only as rare cross-test interference.
   - Labels need no namespace: they appear only in edge sort keys under a namespaced `V#<id>` partition and in the vertex's `label` attribute.
 - The namespace makes ids longer. `edges_beyond_one_query_page_are_all_read` pads targets to 950 characters to stay under the 1,024-byte sort key; `a_range_beyond_one_query_page_is_all_read` is at 1,023 bytes, so a longer test name there needs shorter padding.

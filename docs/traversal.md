@@ -26,6 +26,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 - A hop by key (`out_e_to`, `in_e_from`, `both_e_with`, `out_to`, `in_from`, `both_with`) makes no query. For n distinct vertices, L labels and m other-end ids it names n·L·m edge keys per direction and reads them in exactly ceil(n·L·m/100) batches, whatever the vertices' degrees; an empty label or id set makes no call. Edge keys go through the same per-run cache as vertices (a key with no item is remembered too), so keys read earlier in the run cost nothing.
 - `has_id` reads nothing, also as an `until` condition (an `until` of id tests only reads no vertex).
 - At most 16 storage calls are in flight at once.
+- Every terminal's future is `Send` when the closures and their futures are (the handle's always are), so a run can be spawned on a multi-threaded runtime.
 - An invalid argument makes no call at all: the terminal returns the first one as `GraphError::Invalid` before any storage call.
 - Edges carry their properties, so edge filters, `*_v` steps and the `edges` terminal make no call. A vertex reached through an edge is read only if a later vertex filter, `order` or terminal needs it.
 - `limit` cuts the frontier after it is built; it does not save the calls of the steps before it.
