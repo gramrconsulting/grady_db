@@ -53,7 +53,7 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 
 - `src/domain.rs`: ids, labels, property keys, tree names, `Value`, `Vertex`, `Edge`, `Labels`, `Trees`, `Indexes`, `Predicate`, `Order`.
 - `src/keys.rs`: the item key layout as pure functions, escaping, and the write descriptions handed to storage closures.
-- `src/logic.rs`: graph operations (`add_vertex`, `update_vertex`, `delete_vertex`, `get_vertex`, `add_edge`, `update_edge`, `remove_edge`, `edges`) and the error enums.
+- `src/logic.rs`: graph operations (`add_vertex`, `update_vertex`, `delete_vertex`, `get_vertex`, `add_edge`, `update_edge`, `remove_edge`, `edges`, `reindex_out_edges`) and the error enums.
 - `src/traversal.rs`: the traversal builder and interpreter, and the terminals.
 - `src/graph.rs`: the front end over `logic` and `traversal`: `Graph` (storage, indexes, trees; writes and starts), `Query` steps and async terminals, `Sub` bodies, typed-state repeats, `P` predicates, plain `Arg`s, `Storage` (a struct of boxed closures).
 - `src/memory.rs`: `Memory`, an in-memory `Storage` for tests and examples.
