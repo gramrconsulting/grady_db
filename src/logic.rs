@@ -720,7 +720,11 @@ where
             Some(i) => {
                 let indexed = indexed(i, record(parent)?, &ancestors, &label, child)?;
                 let keys = Some(&indexed.keys);
-                let reindex = reindexing(i, child, child_record, keys, None, query_edges_fn);
+                // The edge added here gets its keys from its put; re-indexing it too would be
+                // a second operation on its item when it already exists.
+                let added = edge_key(Direction::Out, edge);
+                let reindex =
+                    reindexing(i, child, child_record, keys, Some(&added), query_edges_fn);
                 let reindex = reindex.await?;
                 (Some(indexed), reindex)
             }

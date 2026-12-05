@@ -2038,6 +2038,45 @@ mod tests {
         assert_eq!(found, Ok(0));
     }
 
+    /// Given x in p, added before the tree "part" was declared, so x is not attached
+    /// When the same edge is added again with "part" declared, path-indexed with "in" as an
+    /// edge label
+    /// Then it is refused as existing and nothing is indexed.
+    #[tokio::test]
+    async fn re_adding_a_declared_edge_added_before_its_tree_is_refused() {
+        let part = Tree {
+            edges: Labels::from(Label::parse("in").unwrap()),
+            parent: Parent::Target,
+        };
+        let memory = Memory::new();
+        let before = Graph::builder().storage(memory.storage()).build();
+        let g = Graph::builder()
+            .storage(memory.storage())
+            .trees(Trees::from([(tree("part"), part)]))
+            .path_index(PathIndex {
+                tree: tree("part"),
+                partition_depth: 0,
+                edge_labels: Labels::from(Label::parse("in").unwrap()),
+            })
+            .build();
+        let none = [] as [(&str, Value); 0];
+        for id in ["p", "x"] {
+            g.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+        before.add_edge("x", "in", "p", none.clone()).await.unwrap();
+
+        let again = g.add_edge("x", "in", "p", none.clone()).await;
+
+        let x_in_p = Edge {
+            source: VertexId::parse("x").unwrap(),
+            label: Label::parse("in").unwrap(),
+            target: VertexId::parse("p").unwrap(),
+        };
+        assert_eq!(again, Err(GraphError::EdgeExists(x_in_p)));
+        let found = g.v_unchecked(["p"]).subtree_out_e("part", "in").count();
+        assert_eq!(found.await, Ok(0));
+    }
+
     /// Given an attach of x under a, and later its detach, each computed from reads of x and of
     /// its weight edges
     /// When one weight edge of x is swapped for another after the read, so its degree is as read

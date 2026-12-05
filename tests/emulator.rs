@@ -2567,6 +2567,54 @@ async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
     assert_eq!(found.count().await, Ok(0));
 }
 
+/// Given hall part_of north in DynamoDB, added before the tree "part" was declared, so hall is
+/// not attached
+/// When the same edge is added again with "part" declared, path-indexed with "part_of" as an
+/// edge label
+/// Then it is refused as existing and hall stays unattached.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn re_adding_a_declared_edge_added_before_its_tree_is_refused_in_dynamodb() {
+    let (client, table) = plant("edge-again").await;
+    let part = TreeName::parse("part").unwrap();
+    let part_of = Label::parse("part_of").unwrap();
+    let tree = Tree {
+        edges: Labels::from(part_of.clone()),
+        parent: Parent::Target,
+    };
+    let storage = || dynamodb::storage(client.clone(), &table);
+    let before = Graph::builder().storage(storage()).build();
+    let g = Graph::builder()
+        .storage(storage())
+        .trees(Trees::from([(part.clone(), tree)]))
+        .path_index(PathIndex {
+            tree: part,
+            partition_depth: 0,
+            edge_labels: Labels::from(part_of),
+        })
+        .build();
+    let none = [] as [(&str, Value); 0];
+    unthrottled(async || {
+        before
+            .add_edge(ns("hall"), "part_of", ns("north"), none.clone())
+            .await
+    })
+    .await
+    .unwrap();
+
+    let again = unthrottled(async || {
+        g.add_edge(ns("hall"), "part_of", ns("north"), none.clone())
+            .await
+    })
+    .await;
+
+    assert_eq!(
+        again,
+        Err(GraphError::EdgeExists(edge("hall", "part_of", "north")))
+    );
+    assert_eq!(position(&client, &table, "hall").await, Position::default());
+}
+
 /// Given hall outside the tree with a weight edge to zeta in DynamoDB, the index declaring
 /// "weight", and an attach of hall under north, later its detach, each computed from reads of
 /// hall and its edges
