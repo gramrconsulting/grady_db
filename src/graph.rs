@@ -31,9 +31,10 @@ pub type Port<In, Out> = Box<dyn Fn(In) -> Stored<Out> + Send + Sync>;
 /// operation does not compile. Each closure honours the contract of the adapter function named.
 #[derive(TypedBuilder)]
 pub struct Storage {
-    /// The edge items under a prefix, with their properties (`dynamodb::query_edges`).
-    #[builder(setter(transform = |f: impl Fn(Key) -> Stored<Vec<EdgeItem>> + Send + Sync + 'static| Box::new(f) as Port<Key, Vec<EdgeItem>>))]
-    pub query_edges: Port<Key, Vec<EdgeItem>>,
+    /// The edge items under a prefix, with their properties, read as fresh as asked: strongly
+    /// before a write, eventually in a query (`dynamodb::query_edges`).
+    #[builder(setter(transform = |f: impl Fn((Key, Read)) -> Stored<Vec<EdgeItem>> + Send + Sync + 'static| Box::new(f) as Port<(Key, Read), Vec<EdgeItem>>))]
+    pub query_edges: Port<(Key, Read), Vec<EdgeItem>>,
     /// The vertex items at up to 100 distinct keys that exist, read as fresh as asked: strongly
     /// before a write, eventually in a query (`dynamodb::get_vertices`).
     #[builder(setter(transform = |f: impl Fn((Vec<Key>, Read)) -> Stored<Vec<(Key, Record)>> + Send + Sync + 'static| Box::new(f) as Port<(Vec<Key>, Read), Vec<(Key, Record)>>))]
@@ -958,7 +959,7 @@ macro_rules! run {
         $terminal(
             &traversal,
             $($key,)?
-            |k| (s.query_edges)(k),
+            |k| (s.query_edges)((k, Read::Eventual)),
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
@@ -1123,7 +1124,7 @@ mod tests {
         let s = &g.storage;
         let mut found = traversal::ids(
             traversal,
-            |k| (s.query_edges)(k),
+            |k| (s.query_edges)((k, Read::Eventual)),
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
@@ -1877,7 +1878,7 @@ mod tests {
                 $terminal(
                     &traversal,
                     $($key,)?
-                    |k| (s.query_edges)(k),
+                    |k| (s.query_edges)((k, Read::Eventual)),
                     |keys| (s.get_vertices)((keys, Read::Eventual)),
                     |keys| (s.get_edges)(keys),
                     |k| (s.query_prefix)(k),

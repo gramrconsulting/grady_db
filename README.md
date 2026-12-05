@@ -455,7 +455,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Traversal::v([VertexId::parse("alice")?]).out(Label::parse("knows")?);
     let found = traversal::ids(
         &t,
-        |prefix| (s.query_edges)(prefix),
+        |prefix| (s.query_edges)((prefix, Read::Eventual)),
         |keys| (s.get_vertices)((keys, Read::Eventual)),
         |keys| (s.get_edges)(keys),
         |prefix| (s.query_prefix)(prefix),

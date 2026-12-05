@@ -70,7 +70,7 @@ impl Memory {
             .expect("a writer panicked while holding the items")
     }
 
-    fn query_edges(&self, prefix: Key) -> Result<Vec<EdgeItem>, StoreError> {
+    fn query_edges(&self, (prefix, _): (Key, Read)) -> Result<Vec<EdgeItem>, StoreError> {
         let items = self.items();
         let edge = |(key, item): (&Key, &Item)| match item {
             Item::Edge(properties) => Some(EdgeItem {
@@ -376,7 +376,7 @@ mod tests {
     async fn found(s: &Storage, traversal: Traversal) -> Vec<VertexId> {
         let mut found = ids(
             &traversal,
-            |k| (s.query_edges)(k),
+            |k| (s.query_edges)((k, Read::Eventual)),
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),

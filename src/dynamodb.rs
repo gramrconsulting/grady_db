@@ -35,7 +35,8 @@ const THROTTLING: [&str; 5] = [
 ];
 
 /// This adapter as the storage of a graph handle: each operation calls the function of the
-/// same name here, on `table`; vertex reads read as the handle asks, the other reads eventually.
+/// same name here, on `table`; vertex reads and edge queries read as the handle asks, the other
+/// reads eventually.
 pub fn storage(client: Client, table: impl Into<String>) -> Storage {
     let table: Arc<str> = table.into().into();
     macro_rules! port {
@@ -55,7 +56,7 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         }};
     }
     Storage::builder()
-        .query_edges(port!(query_edges, Read::Eventual))
+        .query_edges(port!(read query_edges))
         .get_vertices(port!(read get_vertices))
         .get_edges(port!(get_edges, Read::Eventual))
         .query_prefix(port!(query_prefix, Read::Eventual))
