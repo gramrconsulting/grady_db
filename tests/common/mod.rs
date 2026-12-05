@@ -6,7 +6,8 @@ use std::time::Duration;
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::client::Waiters;
 use aws_sdk_dynamodb::types::{
-    AttributeDefinition, BillingMode, KeySchemaElement, KeyType, ScalarAttributeType,
+    AttributeDefinition, BillingMode, GlobalSecondaryIndex, KeySchemaElement, KeyType, Projection,
+    ProjectionType, ScalarAttributeType,
 };
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_smithy_http_client::tls::{Provider, TlsContext, TrustStore};
@@ -65,6 +66,43 @@ pub async fn ensure_table(client: &Client) {
                     .build()
                     .unwrap(),
             );
+    }
+    // The three indexes of a path-indexed tree (docs/storage-layout.md).
+    for (index, hash, range) in [
+        ("subtree", "sub", "path"),
+        ("labels", "lab", "path"),
+        ("children", "kid", "sib"),
+    ] {
+        let key = |name: &str, key_type| {
+            KeySchemaElement::builder()
+                .attribute_name(name)
+                .key_type(key_type)
+                .build()
+                .unwrap()
+        };
+        let include = ["label", "props", "path"].map(str::to_owned).to_vec();
+        let projection = Projection::builder()
+            .projection_type(ProjectionType::Include)
+            .set_non_key_attributes(Some(include))
+            .build();
+        request = request.global_secondary_indexes(
+            GlobalSecondaryIndex::builder()
+                .index_name(index)
+                .key_schema(key(hash, KeyType::Hash))
+                .key_schema(key(range, KeyType::Range))
+                .projection(projection)
+                .build()
+                .unwrap(),
+        );
+    }
+    for name in ["sub", "lab", "kid", "sib", "path"] {
+        request = request.attribute_definitions(
+            AttributeDefinition::builder()
+                .attribute_name(name)
+                .attribute_type(ScalarAttributeType::S)
+                .build()
+                .unwrap(),
+        );
     }
     if let Err(e) = request.send().await {
         let in_use = e

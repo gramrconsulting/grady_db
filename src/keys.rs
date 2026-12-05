@@ -601,6 +601,17 @@ pub fn children_sort(label: &Label, child: &VertexId) -> String {
     format!("{}{SEP}{}", label.as_str(), escape(child.as_str()))
 }
 
+/// The sort-key prefix of a parent's children of one vertex label, or of all (empty).
+pub fn children_prefix(label: Option<&Label>) -> String {
+    label.map_or_else(String::new, |l| format!("{}{SEP}", l.as_str()))
+}
+
+/// The vertex a vertex key names; `None` if the key is not a vertex key.
+pub fn vertex_from_key(key: &Key) -> Option<VertexId> {
+    (key.sk == "V").then_some(())?;
+    id_of(key.pk.strip_prefix("V#")?)
+}
+
 /// The descendant a closure item records; `None` if the key is not a closure key.
 pub fn descendant_from_closure_key(key: &Key) -> Option<VertexId> {
     key.pk.strip_prefix("T#")?;

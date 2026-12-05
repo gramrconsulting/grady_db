@@ -2220,6 +2220,92 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     assert_eq!(position(&client, &table, "acme").await.next, 3);
 }
 
+/// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with
+/// the org tree indexed by path, one index partition per child of a root
+/// Then descendants and children come from the three GSIs with labels and properties: from a
+/// root (above the partition depth), from north (in its partition), by label, and never
+/// another root's.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn path_tree_steps_read_the_indexes_in_dynamodb() {
+    let (client, table) = plant("path-read").await;
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(org_index())
+        .build();
+    let south = ns("south");
+    g.add_vertex(
+        south.as_str(),
+        "site",
+        [("name", Value::Str("South".into()))],
+    )
+    .await
+    .unwrap();
+    for (source, label, target) in [
+        ("acme", "has_site", "north"),
+        ("north", "has_building", "hall"),
+        ("acme", "has_sensor", "m1"),
+        ("zeta", "has_site", "south"),
+    ] {
+        let none = [] as [(&str, Value); 0];
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+
+    let named = |found: Result<Vec<VertexId>, GraphError>| {
+        let mut found = found.unwrap();
+        found.sort();
+        found
+    };
+    let ids = |ids: &[&str]| ids.iter().map(|id| v(id)).collect::<Vec<_>>();
+    let below = async |id: &str, label: Option<&str>| {
+        let label = label.map(|l| Label::parse(l).unwrap());
+        named(
+            g.v_unchecked([ns(id)])
+                .descendants("org", label)
+                .ids()
+                .await,
+        )
+    };
+    // A GSI lags its table on real DynamoDB.
+    assert_eventually(
+        async || below("acme", None).await,
+        ids(&["hall", "m1", "north"]),
+    )
+    .await;
+    assert_eventually(async || below("zeta", None).await, ids(&["south"])).await;
+    assert_eq!(below("north", None).await, ids(&["hall"]));
+    assert_eq!(below("acme", Some("building")).await, ids(&["hall"]));
+    assert_eq!(below("north", Some("sensor")).await, ids(&[]));
+    assert_eq!(below("hall", None).await, ids(&[]));
+    let children = async |id: &str, label: Option<&str>| {
+        let label = label.map(|l| Label::parse(l).unwrap());
+        named(g.v_unchecked([ns(id)]).children("org", label).ids().await)
+    };
+    assert_eq!(children("acme", None).await, ids(&["m1", "north"]));
+    assert_eq!(children("acme", Some("site")).await, ids(&["north"]));
+    let sites = g
+        .v_unchecked([ns("zeta")])
+        .children("org", None)
+        .vertices()
+        .await
+        .unwrap();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].label, Label::parse("site").unwrap());
+    assert_eq!(
+        sites[0].properties,
+        Properties::from([(
+            PropertyKey::parse("name").unwrap(),
+            Value::Str("South".into())
+        )])
+    );
+}
+
 async fn detach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
     unthrottled(async || {
         let read = |keys| get_vertices(client, table, keys, Read::Strong);

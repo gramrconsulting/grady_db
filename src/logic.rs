@@ -8,10 +8,10 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Indexed, Key, MAX_PATH,
-    Record, Stay, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
-    closure_key, edge_from_key, edge_key, edge_prefix, index_key, label_partition, path_component,
-    range_key, subtree_partition, vertex_key,
+    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, Indexed, Key,
+    MAX_PATH, Position, Record, Stay, VertexDelete, VertexUpdate, VertexWrite, children_partition,
+    children_sort, closure_key, edge_from_key, edge_key, edge_prefix, index_key, label_partition,
+    path_component, range_key, subtree_partition, vertex_from_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -77,6 +77,8 @@ pub enum GraphError {
         "the path of the new child would be {0} bytes; a DynamoDB sort key holds at most 1,024"
     )]
     PathTooLong(usize),
+    #[error("tree {0:?} is not the path-indexed tree, which alone answers this step")]
+    NotPathIndexed(TreeName),
     #[error("an edge from vertex {1:?} to itself cannot be an edge of tree {0:?}")]
     TreeLoop(TreeName, VertexId),
     #[error("storage: {0}")]
@@ -266,12 +268,35 @@ where
 /// A vertex's ancestors, root-most first, in each tree where it has a parent.
 pub(crate) type Ancestry = BTreeMap<TreeName, Vec<VertexId>>;
 
+/// A vertex as read from its item, with where it stands in the trees.
+pub(crate) struct Placed {
+    pub vertex: Vertex,
+    pub ancestry: Ancestry,
+    /// Its path in the path-indexed tree; empty for a root or a vertex outside it.
+    pub path: String,
+}
+
+/// The vertex an index item holds, with its path.
+pub(crate) fn indexed_vertex(item: IndexItem) -> Result<(Vertex, String), GraphError> {
+    let corrupt = || GraphError::CorruptKey(item.key.clone());
+    let id = vertex_from_key(&item.key).ok_or_else(corrupt)?;
+    let record = Record {
+        label: item.label,
+        properties: item.properties,
+        degree: 0,
+        revision: 0,
+        trees: BTreeMap::new(),
+        position: Position::default(),
+    };
+    Ok((parse_vertex(&id, record)?, item.path))
+}
+
 /// The vertices of `ids`, distinct, with their ancestry, read in one call; `None` for an id
 /// with no vertex.
 pub(crate) async fn get_vertices<F, Fut>(
     ids: &[&VertexId],
     get_vertices_fn: F,
-) -> Result<Vec<(VertexId, Option<(Vertex, Ancestry)>)>, GraphError>
+) -> Result<Vec<(VertexId, Option<Placed>)>, GraphError>
 where
     F: FnOnce(Vec<Key>) -> Fut,
     Fut: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
@@ -289,7 +314,12 @@ where
                 ancestry.insert(tree, ancestors);
             }
         }
-        Ok((parse_vertex(id, record)?, ancestry))
+        let path = record.position.path.clone();
+        Ok(Placed {
+            vertex: parse_vertex(id, record)?,
+            ancestry,
+            path,
+        })
     };
     ids.iter()
         .map(|id| {

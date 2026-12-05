@@ -20,13 +20,14 @@ use futures_util::stream::FuturesUnordered;
 
 pub use crate::domain::Labels;
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, Properties, PropertyKey,
-    Select, TreeName, Value, Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, PathIndex, Predicate, Properties,
+    PropertyKey, Select, TreeName, Value, Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, closure_prefix,
-    descendant_from_closure_key, edge_key, edge_label_prefix, edge_prefix, index_prefix, range_of,
-    vertex_from_index_key, vertex_from_range_key,
+    EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, children_partition,
+    children_prefix, closure_prefix, descendant_from_closure_key, edge_key, edge_label_prefix,
+    edge_prefix, index_prefix, label_partition, path_depth, range_of, subtree_partition,
+    vertex_from_index_key, vertex_from_key, vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -101,6 +102,31 @@ enum Step {
     /// From each vertex to the nearest of itself and its ancestors in the tree from which the
     /// sub-traversal yields something.
     Nearest(TreeName, Vec<Step>),
+    /// From each vertex to each of its children in the tree, of one vertex label or all. Only
+    /// the path-indexed tree answers it, as [`Step::PathChildren`].
+    Children(TreeName, Option<Label>),
+    /// [`Step::Descendants`] in the path-indexed tree, with its partition depth.
+    PathDescendants(usize, TreeName, Option<Label>),
+    /// [`Step::Children`] in the path-indexed tree.
+    PathChildren(Option<Label>),
+}
+
+/// `steps` with the tree steps of the path-indexed tree `index` names set to read its indexes.
+fn steps_indexed(steps: Vec<Step>, index: &PathIndex) -> Vec<Step> {
+    let all = |steps: Vec<Step>| steps_indexed(steps, index);
+    (steps.into_iter())
+        .map(|step| match step {
+            Step::Descendants(tree, label) if tree == index.tree => {
+                Step::PathDescendants(index.partition_depth, tree, label)
+            }
+            Step::Children(tree, label) if tree == index.tree => Step::PathChildren(label),
+            Step::Where(sub) => Step::Where(all(sub)),
+            Step::Not(sub) => Step::Not(all(sub)),
+            Step::Union(branches) => Step::Union(branches.into_iter().map(all).collect()),
+            Step::Nearest(tree, sub) => Step::Nearest(tree, all(sub)),
+            step => step,
+        })
+        .collect()
 }
 
 /// Whether an edge step adds the edge to the path: `out_e` does, `out` adds only the vertex
@@ -473,6 +499,11 @@ impl Body {
         self.then(Step::Descendants(tree, label))
     }
 
+    /// Moves to each child in `tree` (see [`Traversal::children`]).
+    pub fn children(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Children(tree, label))
+    }
+
     /// Moves to the nearest vertex in `tree` from which `sub` yields something (see
     /// [`Traversal::nearest`]).
     pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
@@ -603,6 +634,27 @@ impl<At> Traversal<At> {
 }
 
 impl<At> Traversal<At> {
+    /// This traversal with the tree steps of the path-indexed tree `index` names, if any, set
+    /// to read its indexes. Without it `descendants` reads closure items, which a path-indexed
+    /// tree has none of, and `children` is refused.
+    pub fn indexed(mut self, index: Option<&PathIndex>) -> Self {
+        let Some(index) = index else {
+            return self;
+        };
+        let stage = |stage| match stage {
+            Stage::Step(step) => {
+                let mut steps = steps_indexed(vec![step], index);
+                Stage::Step(steps.remove(0))
+            }
+            Stage::Repeat { body, repeat } => Stage::Repeat {
+                body: steps_indexed(body, index),
+                repeat,
+            },
+        };
+        self.stages = self.stages.into_iter().map(stage).collect();
+        self
+    }
+
     /// Whether a step looks at paths, so the run must track them.
     fn needs_paths(&self) -> bool {
         self.stages.iter().any(|stage| match stage {
@@ -823,6 +875,15 @@ impl Traversal {
         self.then(Step::Descendants(tree, label))
     }
 
+    /// Moves each traverser to each child of its vertex in the path-indexed tree `tree`, of the
+    /// vertex label `label` or of any: one query of the children index per distinct vertex,
+    /// which brings each child's label and properties, so no vertex is read. Refused
+    /// ([`GraphError::NotPathIndexed`]) for any other tree: follow its edges with a hop there.
+    /// The path records only the child reached.
+    pub fn children(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Children(tree, label))
+    }
+
     /// Moves each traverser to the nearest vertex from which `sub` yields something, as
     /// [`where_`](Self::where_) decides: its own vertex first, then its ancestors in the
     /// declared tree `tree`, nearest first (Gremlin's `until(sub).repeat(<to the parent>)`).
@@ -1013,8 +1074,11 @@ pub fn no_tree_index(_: IndexQuery) -> std::future::Ready<Result<Vec<IndexItem>,
 struct Cache {
     /// `None` for an id with no vertex.
     vertices: HashMap<VertexId, Option<Vertex>>,
-    /// The ancestors of each vertex read, in each tree where it has a parent.
+    /// The ancestors of each vertex read from its item, in each tree where it has a parent; a
+    /// vertex known only from a tree index has no entry.
     ancestors: HashMap<VertexId, Ancestry>,
+    /// The path of each vertex read, from its item or a tree index; empty outside the tree.
+    paths: HashMap<VertexId, String>,
     /// Edge items read by key; `None` for a key with no item.
     edges: HashMap<Key, Option<EdgeWithProperties>>,
 }
@@ -1054,22 +1118,158 @@ where
     G: Fn(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
-    let missing: Vec<&VertexId> = (distinct(ids).into_iter())
+    let missing = (distinct(ids).into_iter())
         .filter(|id| !cache.vertices.contains_key(*id))
         .collect();
+    read(cache, missing, get_vertices_fn).await
+}
+
+/// As [`load`], for a step that needs each vertex's place in the trees: a vertex cached from a
+/// tree index has none yet, so it is read too.
+async fn load_placed<'a, G, GF>(
+    cache: &mut Cache,
+    ids: impl IntoIterator<Item = &'a VertexId>,
+    get_vertices_fn: &G,
+) -> Result<(), GraphError>
+where
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
+    let missing = (distinct(ids).into_iter())
+        .filter(|id| !cache.ancestors.contains_key(*id))
+        .collect();
+    read(cache, missing, get_vertices_fn).await
+}
+
+async fn read<G, GF>(
+    cache: &mut Cache,
+    missing: Vec<&VertexId>,
+    get_vertices_fn: &G,
+) -> Result<(), GraphError>
+where
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+{
     let batches = missing.chunks(BATCH_SIZE).map(<[_]>::to_vec).collect();
     let read = bounded(batches, |batch: Vec<&VertexId>| async move {
         get_vertices(&batch, get_vertices_fn).await
     })
     .await?;
     for (id, found) in read.into_iter().flatten() {
-        let (vertex, ancestry) = found.unzip();
-        cache
-            .ancestors
-            .insert(id.clone(), ancestry.unwrap_or_default());
+        let (vertex, ancestry, path) = match found {
+            Some(placed) => (Some(placed.vertex), placed.ancestry, placed.path),
+            None => (None, Ancestry::new(), String::new()),
+        };
+        cache.ancestors.insert(id.clone(), ancestry);
+        cache.paths.insert(id.clone(), path);
         cache.vertices.insert(id, vertex);
     }
     Ok(())
+}
+
+/// The vertices the path-indexed tree holds below the vertex `start` at `path` under `root`,
+/// of `label` or any. At or below the partition depth `depth` that is one range query. Above
+/// it, the children index is followed down to that depth, a level at a time, and each
+/// partition there is read whole.
+async fn below<X, XF>(
+    start: &VertexId,
+    root: &VertexId,
+    path: &str,
+    depth: usize,
+    label: Option<&Label>,
+    query_index_fn: &X,
+) -> Result<Vec<IndexItem>, GraphError>
+where
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
+{
+    let corrupt = || GraphError::CorruptVertex(start.clone());
+    let query = |path: &str, prefix: &str| {
+        let (index, partition) = match label {
+            Some(l) => (TreeIndex::Labels, label_partition(root, path, depth, l)),
+            None => (TreeIndex::Subtree, subtree_partition(root, path, depth)),
+        };
+        partition.map(|partition| IndexQuery {
+            index,
+            partition,
+            prefix: prefix.to_owned(),
+        })
+    };
+    let at = path_depth(path).ok_or_else(corrupt)?;
+    if at >= depth {
+        let query = query(path, path).ok_or_else(corrupt)?;
+        let mut found = query_index_fn(query).await.map_err(storage)?;
+        found.retain(|item| item.path != path);
+        return Ok(found);
+    }
+    let (mut found, mut level) = (Vec::new(), vec![start.clone()]);
+    for at in at..depth {
+        let children = bounded(level, |parent| async move {
+            let query = IndexQuery {
+                index: TreeIndex::Children,
+                partition: children_partition(&parent),
+                prefix: String::new(),
+            };
+            query_index_fn(query).await.map_err(storage)
+        });
+        let children: Vec<IndexItem> = children.await?.into_iter().flatten().collect();
+        if at + 1 == depth {
+            // Each child heads a partition, which holds the child too.
+            let partitions = (children.iter())
+                .map(|child| query(&child.path, "").ok_or_else(corrupt))
+                .collect::<Result<Vec<_>, _>>()?;
+            let whole = bounded(partitions, |query| async move {
+                query_index_fn(query).await.map_err(storage)
+            });
+            found.extend(whole.await?.into_iter().flatten());
+            break;
+        }
+        level = (children.iter())
+            .map(|child| vertex_from_key(&child.key).ok_or_else(corrupt))
+            .collect::<Result<_, _>>()?;
+        found
+            .extend((children.into_iter()).filter(|c| label.is_none_or(|l| l.as_str() == c.label)));
+    }
+    Ok(found)
+}
+
+/// Each traverser replaced by what `find` yields for its vertex from a tree index, each distinct
+/// vertex asked once. The vertices found are cached with their label and properties, so a
+/// later step or the terminal reads none of them.
+async fn from_index<'a, F, Fut>(
+    frontier: &'a [(VertexId, Path)],
+    cache: &mut Cache,
+    find: F,
+) -> Result<Vec<(VertexId, Path)>, GraphError>
+where
+    F: Fn(&'a VertexId) -> Fut,
+    Fut: Future<Output = Result<Vec<IndexItem>, GraphError>>,
+{
+    let starts = distinct(frontier.iter().map(|(id, _)| id));
+    let found = bounded(starts, |start| {
+        let found = find(start);
+        async move { Ok::<_, GraphError>((start, found.await?)) }
+    });
+    let mut reached: HashMap<&VertexId, Vec<VertexId>> = HashMap::new();
+    for (start, items) in found.await? {
+        let mut ids = Vec::with_capacity(items.len());
+        for item in items {
+            let (vertex, path) = logic::indexed_vertex(item)?;
+            ids.push(vertex.id.clone());
+            cache.paths.insert(vertex.id.clone(), path);
+            cache
+                .vertices
+                .entry(vertex.id.clone())
+                .or_insert(Some(vertex));
+        }
+        reached.insert(start, ids);
+    }
+    let mut next = Vec::new();
+    for (id, path) in frontier {
+        let reach = |d: &VertexId| (d.clone(), visit(path, || Element::Vertex(d.clone())));
+        next.extend(reached[id].iter().map(reach));
+    }
+    Ok(next)
 }
 
 /// One hop onto edges: every traverser is replaced by its vertex's edges. Each distinct vertex
@@ -1452,7 +1652,7 @@ where
             *order,
         )),
         (Step::Ancestors(tree), Vertices(ids)) => {
-            load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+            load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
             let mut above = Vec::new();
             for (id, path) in &ids {
                 let ancestors = cache.ancestors.get(id).and_then(|a| a.get(tree));
@@ -1461,7 +1661,7 @@ where
             Vertices(above)
         }
         (Step::Nearest(tree, sub), Vertices(ids)) => {
-            load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+            load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
             // Each traverser's candidates: its vertex, then its ancestors nearest first.
             let chains: Vec<Vec<VertexId>> = (ids.iter())
                 .map(|(id, _)| {
@@ -1497,6 +1697,43 @@ where
         }
         (Step::Descendants(tree, label), Vertices(ids)) => {
             Vertices(descend(&ids, tree, label.as_ref(), query_prefix_fn).await?)
+        }
+        (Step::PathDescendants(depth, tree, label), Vertices(ids)) => {
+            load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+            // Where each start stands: its root (itself, with no ancestor) and its path.
+            let places: HashMap<&VertexId, (VertexId, String)> = (ids.iter())
+                .filter(|(id, _)| cache.vertices[id].is_some())
+                .map(|(id, _)| {
+                    let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
+                    let root = above.and_then(|a| a.first()).unwrap_or(id).clone();
+                    (id, (root, cache.paths[id].clone()))
+                })
+                .collect();
+            let (places, label) = (&places, label.as_ref());
+            let found = from_index(&ids, cache, |start| async move {
+                match places.get(start) {
+                    Some((root, path)) => {
+                        below(start, root, path, *depth, label, query_index_fn).await
+                    }
+                    None => Ok(Vec::new()),
+                }
+            });
+            Vertices(found.await?)
+        }
+        (Step::PathChildren(label), Vertices(ids)) => {
+            let label = label.as_ref();
+            let found = from_index(&ids, cache, |parent| async move {
+                let query = IndexQuery {
+                    index: TreeIndex::Children,
+                    partition: children_partition(parent),
+                    prefix: children_prefix(label),
+                };
+                query_index_fn(query).await.map_err(storage)
+            });
+            Vertices(found.await?)
+        }
+        (Step::Children(tree, _), Vertices(_)) => {
+            return Err(GraphError::NotPathIndexed(tree.clone()));
         }
         (Step::HasId(wanted), Vertices(ids)) => Vertices(
             ids.into_iter()

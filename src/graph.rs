@@ -702,6 +702,12 @@ macro_rules! vertex_steps {
             self.map(|t| Ok(t.descendants(parsed(tree)?, parsed(label)?)))
         }
 
+        /// Moves to each child in the path-indexed tree, of one vertex label or of any
+        /// (`None`), as [`Traversal::children`].
+        pub fn children(self, tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Self {
+            self.map(|t| Ok(t.children(parsed(tree)?, parsed(label)?)))
+        }
+
         /// Moves to the nearest of the vertex and its ancestors from which `body` yields
         /// something, as [`Traversal::nearest`].
         pub fn nearest<To>(
@@ -947,7 +953,8 @@ impl<'g> Query<'g> {
 macro_rules! run {
     ($terminal:path, $query:expr $(, $key:expr)?) => {{
         let query = $query;
-        let (s, traversal) = (&query.graph.storage, query.traversal?);
+        let (s, index) = (&query.graph.storage, query.graph.path_index.as_ref());
+        let traversal = query.traversal?.indexed(index);
         $terminal(
             &traversal,
             $($key,)?
@@ -1047,6 +1054,8 @@ mod tests {
         ranges: AtomicUsize,
         vertex: AtomicUsize,
         writes: AtomicUsize,
+        /// Tree index queries; not part of `take`.
+        index: AtomicUsize,
     }
 
     impl Calls {
@@ -1089,7 +1098,7 @@ mod tests {
             get_vertices: counting(s.get_vertices, calls, |c| &c.vertices),
             get_edges: counting(s.get_edges, calls, |c| &c.edge_items),
             query_prefix: counting(s.query_prefix, calls, |c| &c.prefixes),
-            query_index: s.query_index,
+            query_index: counting(s.query_index, calls, |c| &c.index),
             query_range: counting(s.query_range, calls, |c| &c.ranges),
             get_vertex: counting(s.get_vertex, calls, |c| &c.vertex),
             put_vertex: counting(s.put_vertex, calls, |c| &c.writes),
@@ -1355,6 +1364,173 @@ mod tests {
             }
         }
         assert_eq!(position(&g, "n512").await.path.len(), 1024);
+    }
+
+    /// Two roots in "org": r over a (over c over e, and d) and b (over f); s over t. The
+    /// vertices d, e and f are units, the others nodes.
+    async fn forest(g: &Graph) {
+        for id in ["r", "a", "b", "c", "d", "e", "f", "s", "t"] {
+            let label = if "def".contains(id) { "unit" } else { "node" };
+            g.add_vertex(id, label, [("name", id.into())])
+                .await
+                .unwrap();
+        }
+        let edges = [
+            ("r", "a"),
+            ("r", "b"),
+            ("a", "c"),
+            ("a", "d"),
+            ("c", "e"),
+            ("b", "f"),
+            ("s", "t"),
+        ];
+        for (parent, child) in edges {
+            g.add_edge(parent, "has", child, [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn descendants_of(g: &Graph, id: &str, label: Option<Label>) -> Vec<VertexId> {
+        let below = g.v_unchecked([id]).descendants("org", label);
+        below.ids().await.unwrap()
+    }
+
+    /// Given the same forest as a closure tree and as a path tree at every partition depth
+    /// Then descendants of every vertex, of any label and of each, are the same in both, a
+    /// root's never holding the other root's; and children are what the edges say.
+    #[tokio::test]
+    async fn a_path_tree_answers_tree_steps_as_a_closure_tree_does() {
+        let closure = org_over(Memory::new().storage());
+        forest(&closure).await;
+        for depth in 0..=4 {
+            let g = pathed(depth);
+            forest(&g).await;
+            for id in ["r", "a", "b", "c", "d", "e", "f", "s", "t", "nobody"] {
+                for label in [None, Some("unit"), Some("node"), Some("uni")] {
+                    let label = label.map(self::label);
+                    let path = descendants_of(&g, id, label.clone()).await;
+                    let wanted = descendants_of(&closure, id, label.clone()).await;
+                    assert_eq!(
+                        sorted(path),
+                        sorted(wanted),
+                        "below {id} of {label:?} at {depth}"
+                    );
+                }
+            }
+            let children = |id: &'static str, label: Option<&str>| {
+                let found = g
+                    .v_unchecked([id])
+                    .children("org", label.map(self::label))
+                    .ids();
+                async { names(found.await.unwrap()) }
+            };
+            assert_eq!(children("r", None).await, ["a", "b"]);
+            assert_eq!(children("a", None).await, ["c", "d"]);
+            assert_eq!(children("a", Some("unit")).await, ["d"]);
+            assert_eq!(children("a", Some("uni")).await, [""; 0]);
+            assert_eq!(children("e", None).await, [""; 0]);
+            assert_eq!(children("s", None).await, ["t"]);
+        }
+        let below_r = names(
+            closure
+                .v(["r"])
+                .descendants("org", None)
+                .ids()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(below_r, ["a", "b", "c", "d", "e", "f"]);
+    }
+
+    /// Given the forest in a path tree with one partition per child of a root
+    /// When a's descendants are read as vertices
+    /// Then it costs the read of a (its path) and one index query, which brings the labels
+    /// and properties; from the root, above the partition depth, it is one query of its
+    /// children and one per partition.
+    #[tokio::test]
+    async fn path_descendants_come_with_their_properties_from_the_index() {
+        let calls = Arc::new(Calls::default());
+        let has = Labels::from(Label::parse("has").unwrap());
+        let org = Tree {
+            edges: has,
+            parent: Parent::Source,
+        };
+        let g = Graph::builder()
+            .storage(counted(&Memory::new(), &calls))
+            .trees(Trees::from([(tree("org"), org)]))
+            .path_index(PathIndex {
+                tree: tree("org"),
+                partition_depth: 1,
+            })
+            .build();
+        forest(&g).await;
+        let spent = || {
+            let read = calls.take();
+            (read[1], calls.index.swap(0, SeqCst))
+        };
+        spent();
+
+        let found = g
+            .v_unchecked(["a"])
+            .descendants("org", None)
+            .vertices()
+            .await
+            .unwrap();
+        assert_eq!(spent(), (1, 1));
+        let mut found: Vec<(String, String)> = (found.iter())
+            .map(|v| (v.id.as_str().to_owned(), v.label.as_str().to_owned()))
+            .collect();
+        found.sort();
+        let named = |id: &str, label: &str| (id.to_owned(), label.to_owned());
+        assert_eq!(
+            found,
+            [named("c", "node"), named("d", "unit"), named("e", "unit")]
+        );
+        let units = g
+            .v_unchecked(["a"])
+            .descendants("org", "unit")
+            .values("name")
+            .await;
+        assert_eq!(sorted(units.unwrap()), [Value::from("d"), Value::from("e")]);
+        assert_eq!(spent(), (1, 1));
+        let all = g.v_unchecked(["r"]).descendants("org", None).count().await;
+        assert_eq!((all, spent()), (Ok(6), (1, 3)));
+        let kids = g.v_unchecked(["a"]).children("org", None).vertices().await;
+        assert_eq!((kids.unwrap().len(), spent()), (2, (0, 1)));
+    }
+
+    /// Given the forest in a path tree
+    /// Then a step after an index read still finds each vertex's ancestors (the index holds
+    /// none: the vertices are read for them), tree steps inside where and repeat bodies read
+    /// the indexes too, and children of a tree that is not path-indexed is refused.
+    #[tokio::test]
+    async fn path_tree_steps_combine_with_other_steps() {
+        let g = pathed(1);
+        forest(&g).await;
+
+        let above = g
+            .v(["r"])
+            .descendants("org", None)
+            .ancestors("org")
+            .ids()
+            .await;
+        let above = names(above.unwrap()).join("");
+        assert_eq!(above, "aaabcrrrrrr");
+        let nearest = g.v(["a"]).descendants("org", "unit");
+        let nearest = nearest.nearest("org", |s| s.has_label("node")).ids().await;
+        assert_eq!(names(nearest.unwrap()), ["a", "c"]);
+        let with_units = g
+            .v(["r", "s", "c"])
+            .where_(|s| s.descendants("org", "unit"));
+        assert_eq!(names(with_units.ids().await.unwrap()), ["c", "r"]);
+        let grandchildren = g.v(["r"]).repeat(|b| b.children("org", None)).times(2);
+        assert_eq!(names(grandchildren.ids().await.unwrap()), ["c", "d", "f"]);
+
+        let closure = org_over(Memory::new().storage());
+        forest(&closure).await;
+        let refused = closure.v(["r"]).children("org", None).ids().await;
+        assert_eq!(refused, Err(GraphError::NotPathIndexed(tree("org"))));
     }
 
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a
