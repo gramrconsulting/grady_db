@@ -292,7 +292,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
 - An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level while a parent has had at most 36 children.
 - Children of one parent attached at the same time conflict (`Conflict`): retry.
-- `partition_depth` sets how the subtree and label indexes are partitioned: every vertex that many levels below a root shares a partition with all below it. A read from at or below that depth is one query; from above it, one query per level down to it and one per partition. With several roots (one per tenant), 0 gives each its own partition.
+- `partition_depth` sets how the subtree and label indexes are partitioned: every vertex that many levels below a root shares a partition with all below it. A read from a vertex at that depth is one round trip (its read and one query, together); from below it one query more; from above it, one query per level down to it and one per partition. With several roots (one per tenant), 0 gives each its own partition.
 - A table written with the tree as a closure tree is not converted: there is no backfill.
 
 

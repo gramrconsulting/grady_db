@@ -72,21 +72,21 @@ One declared tree of a table may be indexed by path (`PathIndex`) instead of clo
 | Attribute | Value | Present |
 |---|---|---|
 | `path` | one component per level below the root: the vertex's ordinal among its parent's children in base 36, led by its digit count in base 36 (`0` is `10`, `36` is `210`) | while it has a parent |
-| `sub` | `S#<root>#<the first partition_depth components of path>` | while it has a parent |
-| `lab` | `L#<root>#<the same components>#<label>` | while it has a parent |
+| `sub` | `S#<head>`: the id of its ancestor `partition_depth` levels below the root, or its own id at or above that depth | while it has a parent |
+| `lab` | `L#<head>#<label>` | while it has a parent |
 | `kid` | `K#<parent>` | while it has a parent |
 | `sib` | `<label>#<id>` | while it has a parent |
 | `nxt` | the ordinal its next child gets | once it has had a child |
 
 - No component is a prefix of another, so a path starts with exactly its ancestors' paths. A component is 2 bytes for the first 36 children of a parent and 14 at most.
 - `nxt` only grows: a detached child's ordinal is not given out again, so a path never names two vertices.
-- A vertex `partition_depth` levels below a root and everything under it share `sub` (and `lab` per label); a vertex above that depth has a partition of its own. The root's id is in the key, so two roots never share one.
+- A vertex `partition_depth` levels below a root heads a partition: it and everything under it share `sub` (and `lab` per label). A vertex above that depth has a partition of its own. The key holds the head's id, so a read from a head needs no path, and two roots never share a partition.
 
 The table must have three GSIs, each with string keys and projecting `label` and `props` (`INCLUDE`); `children` projects `path` too, which is the sort key of the other two:
 
 | GSI | Partition key | Sort key | Answers |
 |---|---|---|---|
-| `subtree` | `sub` | `path` | the descendants of a vertex: `begins_with(path, <its path>)` in its partition |
+| `subtree` | `sub` | `path` | the descendants of a vertex: all of the partition it heads, or `begins_with(path, <its path>)` in its head's partition |
 | `labels` | `lab` | `path` | the same, of one label |
 | `children` | `kid` | `sib` | a vertex's children, of one label with `begins_with(sib, <label>#)` |
 

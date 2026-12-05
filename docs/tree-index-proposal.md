@@ -31,7 +31,7 @@ Status: built. One tree a table can be indexed by path (`PathIndex`); closure tr
 
 | GSI | Partition key | Sort key | Projection |
 |---|---|---|---|
-| subtree | `T#<path of the ancestor at the partition depth>`, or the vertex's own path above that depth | the path | `label`, `props` |
+| subtree | `S#<id of the ancestor at the partition depth>`, or the vertex's own id at or above that depth | the path | `label`, `props` |
 | children | `K#<parent id>` | `<label>#<id>` | `label`, `props`, the path |
 | labels (added when built) | the subtree partition plus the label | the path | `label`, `props` |
 

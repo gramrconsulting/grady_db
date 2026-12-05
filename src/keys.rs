@@ -542,54 +542,15 @@ pub fn path_component(mut ordinal: u64) -> String {
         .collect()
 }
 
-/// The byte length of the first `levels` components of `path`, or of all it has if fewer;
-/// `None` if `path` is no sequence of components.
-fn path_cut(path: &str, levels: usize) -> Option<(usize, usize)> {
-    let (mut at, mut depth) = (0, 0);
-    while at < path.len() && depth < levels {
-        let count = path[at..].chars().next()?.to_digit(36)? as usize;
-        let end = at + 1 + count;
-        let digits = path.get(at + 1..end)?;
-        if count == 0
-            || !digits
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
-        {
-            return None;
-        }
-        (at, depth) = (end, depth + 1);
-    }
-    Some((at, depth))
-}
-
-/// How many levels `path` is below its root; `None` if it is no path.
-pub fn path_depth(path: &str) -> Option<usize> {
-    path_cut(path, usize::MAX).map(|(_, depth)| depth)
-}
-
-/// The first `levels` components of `path`, or all of it if it has fewer.
-fn path_head(path: &str, levels: usize) -> Option<&str> {
-    path_cut(path, levels).map(|(end, _)| &path[..end])
-}
-
-/// The partition of the subtree index holding the vertex at `path` below `root`: one per
-/// vertex `partition_depth` levels below a root, with everything under it, and one of its own
-/// for each vertex above that. `None` if `path` is no path.
-pub fn subtree_partition(root: &VertexId, path: &str, partition_depth: usize) -> Option<String> {
-    let head = path_head(path, partition_depth)?;
-    Some(format!("S{SEP}{}{SEP}{head}", escape(root.as_str())))
+/// The partition of the subtree index that `head` heads: a vertex at the partition depth below
+/// its root with everything under it, or a vertex above that depth alone.
+pub fn subtree_partition(head: &VertexId) -> String {
+    format!("S{SEP}{}", escape(head.as_str()))
 }
 
 /// The partition of the label index: the subtree partition's vertices of one label.
-pub fn label_partition(
-    root: &VertexId,
-    path: &str,
-    partition_depth: usize,
-    label: &Label,
-) -> Option<String> {
-    let head = path_head(path, partition_depth)?;
-    let root = escape(root.as_str());
-    Some(format!("L{SEP}{root}{SEP}{head}{SEP}{}", label.as_str()))
+pub fn label_partition(head: &VertexId, label: &Label) -> String {
+    format!("L{SEP}{}{SEP}{}", escape(head.as_str()), label.as_str())
 }
 
 /// The partition of the children index holding `parent`'s children.
@@ -1042,40 +1003,16 @@ mod tests {
         }
     }
 
+    /// Given two heads, one with a separator in its id
+    /// Then each has its own subtree partition and one per label.
     #[test]
-    fn a_path_knows_its_depth() {
-        let path = [3, 40, 0].map(path_component).concat();
-        assert_eq!(path, "1321410");
-        assert_eq!(path_depth(""), Some(0));
-        assert_eq!(path_depth(&path), Some(3));
-        // A count without its digits, a count of none and a digit that is none.
-        for broken in ["2a", "0", "1A", "1321"] {
-            assert_eq!(path_depth(broken), None, "{broken}");
-        }
-    }
-
-    /// Given two roots whose first children both have the path `10`
-    /// Then each root has its own partitions, at any partition depth.
-    #[test]
-    fn tree_index_partitions_keep_roots_and_subtrees_apart() {
+    fn tree_index_partitions_are_keyed_by_their_head() {
         let v = |id| VertexId::parse(id).unwrap();
         let (a, b) = (v("acme"), v("HN0#root"));
-        let path = [3, 40, 0].map(path_component).concat();
         let label = Label::parse("site").unwrap();
-        assert_eq!(subtree_partition(&a, &path, 0).unwrap(), "S#acme#");
-        assert_eq!(subtree_partition(&a, &path, 2).unwrap(), "S#acme#13214");
-        // Above the partition depth a vertex is its own partition.
-        assert_eq!(subtree_partition(&a, "13", 2).unwrap(), "S#acme#13");
-        assert_eq!(subtree_partition(&b, "10", 0).unwrap(), "S#HN0%23root#");
-        assert_ne!(
-            subtree_partition(&a, "10", 0),
-            subtree_partition(&b, "10", 0)
-        );
-        assert_eq!(
-            label_partition(&a, &path, 2, &label).unwrap(),
-            "L#acme#13214#site"
-        );
-        assert_eq!(subtree_partition(&a, "2a", 1), None);
+        assert_eq!(subtree_partition(&a), "S#acme");
+        assert_eq!(subtree_partition(&b), "S#HN0%23root");
+        assert_eq!(label_partition(&a, &label), "L#acme#site");
         assert_eq!(children_partition(&b), "K#HN0%23root");
         assert_eq!(children_sort(&label, &b), "site#HN0%23root");
     }

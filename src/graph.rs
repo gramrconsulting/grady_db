@@ -1258,9 +1258,9 @@ mod tests {
         };
         assert_eq!(keys(&a), ["", "", "", "", ""]);
         assert_eq!((a.next, b.next, c.next), (2, 1, 0));
-        assert_eq!(keys(&b), ["10", "S#a#10", "L#a#10#node", "K#a", "node#b"]);
-        assert_eq!(keys(&c), ["11", "S#a#11", "L#a#11#node", "K#a", "node#c"]);
-        assert_eq!(keys(&d), ["1010", "S#a#10", "L#a#10#node", "K#b", "node#d"]);
+        assert_eq!(keys(&b), ["10", "S#b", "L#b#node", "K#a", "node#b"]);
+        assert_eq!(keys(&c), ["11", "S#c", "L#c#node", "K#a", "node#c"]);
+        assert_eq!(keys(&d), ["1010", "S#b", "L#b#node", "K#b", "node#d"]);
         let closure = crate::keys::closure_prefix(&TreeName::parse("org").unwrap(), &v("a"), None);
         assert_eq!((g.storage.query_prefix)(closure).await, Ok(Vec::new()));
         let above_d = Traversal::v([v("d")]).ancestors(TreeName::parse("org").unwrap());
@@ -1276,10 +1276,10 @@ mod tests {
 
         let (x, y) = (position(&g, "x").await, position(&g, "y").await);
         assert_eq!((x.path.as_str(), y.path.as_str()), ("10", "10"));
-        assert_eq!((x.subtree.as_str(), y.subtree.as_str()), ("S#r1#", "S#r2#"));
+        assert_eq!((x.subtree.as_str(), y.subtree.as_str()), ("S#r1", "S#r2"));
         assert_eq!(
             (x.labels.as_str(), y.labels.as_str()),
-            ("L#r1##node", "L#r2##node")
+            ("L#r1#node", "L#r2#node")
         );
     }
 
@@ -1484,9 +1484,9 @@ mod tests {
 
     /// Given the forest in a path tree with one partition per child of a root
     /// When a's descendants are read as vertices
-    /// Then it costs the read of a (its path) and one index query, which brings the labels
-    /// and properties; from the root, above the partition depth, it is one query of its
-    /// children and one per partition.
+    /// Then it costs the read of a and, beside it, one query of the partition a heads, which
+    /// brings the labels and properties; from the root, above the partition depth, it is that
+    /// guess, one query of its children and one per partition.
     #[tokio::test]
     async fn path_descendants_come_with_their_properties_from_the_index() {
         let calls = Arc::new(Calls::default());
@@ -1534,7 +1534,7 @@ mod tests {
         assert_eq!(sorted(units.unwrap()), [Value::from("d"), Value::from("e")]);
         assert_eq!(spent(), (1, 1));
         let all = g.v_unchecked(["r"]).descendants("org", None).count().await;
-        assert_eq!((all, spent()), (Ok(6), (1, 3)));
+        assert_eq!((all, spent()), (Ok(6), (1, 4)));
         let kids = g.v_unchecked(["a"]).children("org", None).vertices().await;
         assert_eq!((kids.unwrap().len(), spent()), (2, (0, 1)));
     }

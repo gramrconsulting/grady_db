@@ -649,17 +649,18 @@ fn indexed(
     label: &Label,
     child: &VertexId,
 ) -> Result<Indexed, GraphError> {
-    let (root, above) = (&ancestors[0], &ancestors[ancestors.len() - 1]);
+    let above = &ancestors[ancestors.len() - 1];
     let ordinal = parent.position.next;
     let path = format!("{}{}", parent.position.path, path_component(ordinal));
     if path.len() > MAX_PATH {
         return Err(GraphError::PathTooLong(path.len()));
     }
-    let depth = index.partition_depth;
-    let corrupt = || GraphError::CorruptVertex(above.clone());
+    // The ancestor at the partition depth heads the child's partition; at or above that depth
+    // the child heads its own.
+    let head = ancestors.get(index.partition_depth).unwrap_or(child);
     Ok(Indexed {
-        subtree: subtree_partition(root, &path, depth).ok_or_else(corrupt)?,
-        labels: label_partition(root, &path, depth, label).ok_or_else(corrupt)?,
+        subtree: subtree_partition(head),
+        labels: label_partition(head, label),
         children: children_partition(above),
         sibling: children_sort(label, child),
         above: parent.position.path.clone(),

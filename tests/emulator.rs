@@ -2172,8 +2172,8 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         keys(position(&client, &table, "north").await),
         [
             "10".to_owned(),
-            format!("S#{acme}#10"),
-            format!("L#{acme}#10#site"),
+            format!("S#{}", id("north")),
+            format!("L#{}#site", id("north")),
             format!("K#{acme}"),
             format!("site#{}", id("north"))
         ]
@@ -2182,8 +2182,8 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         keys(position(&client, &table, "hall").await),
         [
             "1010".to_owned(),
-            format!("S#{acme}#10"),
-            format!("L#{acme}#10#building"),
+            format!("S#{}", id("north")),
+            format!("L#{}#building", id("north")),
             format!("K#{}", id("north")),
             format!("building#{}", id("hall"))
         ]
