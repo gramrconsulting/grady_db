@@ -456,6 +456,88 @@ pub fn closure_prefix(tree: &TreeName, ancestor: &VertexId, label: Option<&Label
     }
 }
 
+/// The longest sort key DynamoDB takes, in bytes: the limit of a path.
+pub const MAX_PATH: usize = 1024;
+
+/// One level of a path: a child's ordinal under its parent in base 36, led by its digit count
+/// (in base 36 too), so no component is a prefix of another and neither is a path of a
+/// sibling's. 2 bytes for the first 36 children, 14 at most.
+pub fn path_component(mut ordinal: u64) -> String {
+    let mut digits = Vec::new();
+    loop {
+        digits.push(std::char::from_digit((ordinal % 36) as u32, 36).expect("below 36"));
+        ordinal /= 36;
+        if ordinal == 0 {
+            break;
+        }
+    }
+    let count = std::char::from_digit(digits.len() as u32, 36).expect("at most 13 digits");
+    std::iter::once(count)
+        .chain(digits.into_iter().rev())
+        .collect()
+}
+
+/// The byte length of the first `levels` components of `path`, or of all it has if fewer;
+/// `None` if `path` is no sequence of components.
+fn path_cut(path: &str, levels: usize) -> Option<(usize, usize)> {
+    let (mut at, mut depth) = (0, 0);
+    while at < path.len() && depth < levels {
+        let count = path[at..].chars().next()?.to_digit(36)? as usize;
+        let end = at + 1 + count;
+        let digits = path.get(at + 1..end)?;
+        if count == 0
+            || !digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
+        {
+            return None;
+        }
+        (at, depth) = (end, depth + 1);
+    }
+    Some((at, depth))
+}
+
+/// How many levels `path` is below its root; `None` if it is no path.
+pub fn path_depth(path: &str) -> Option<usize> {
+    path_cut(path, usize::MAX).map(|(_, depth)| depth)
+}
+
+/// The first `levels` components of `path`, or all of it if it has fewer.
+fn path_head(path: &str, levels: usize) -> Option<&str> {
+    path_cut(path, levels).map(|(end, _)| &path[..end])
+}
+
+/// The partition of the subtree index holding the vertex at `path` below `root`: one per
+/// vertex `partition_depth` levels below a root, with everything under it, and one of its own
+/// for each vertex above that. `None` if `path` is no path.
+pub fn subtree_partition(root: &VertexId, path: &str, partition_depth: usize) -> Option<String> {
+    let head = path_head(path, partition_depth)?;
+    Some(format!("S{SEP}{}{SEP}{head}", escape(root.as_str())))
+}
+
+/// The partition of the label index: the subtree partition's vertices of one label.
+pub fn label_partition(
+    root: &VertexId,
+    path: &str,
+    partition_depth: usize,
+    label: &Label,
+) -> Option<String> {
+    let head = path_head(path, partition_depth)?;
+    let root = escape(root.as_str());
+    Some(format!("L{SEP}{root}{SEP}{head}{SEP}{}", label.as_str()))
+}
+
+/// The partition of the children index holding `parent`'s children.
+pub fn children_partition(parent: &VertexId) -> String {
+    format!("K{SEP}{}", escape(parent.as_str()))
+}
+
+/// A child's sort key in the children index; the trailing separator of a label prefix stops
+/// label `site` from matching `sitex`.
+pub fn children_sort(label: &Label, child: &VertexId) -> String {
+    format!("{}{SEP}{}", label.as_str(), escape(child.as_str()))
+}
+
 /// The descendant a closure item records; `None` if the key is not a closure key.
 pub fn descendant_from_closure_key(key: &Key) -> Option<VertexId> {
     key.pk.strip_prefix("T#")?;
@@ -854,6 +936,72 @@ mod tests {
         let all = closure_prefix(&tree(), &id("acme"), None);
         assert_eq!(all, key("T#org#acme", ""));
         assert_eq!(under(all), [id("a"), id("b"), id("c"), id("d")]);
+    }
+
+    /// Given a parent's children by ordinal
+    /// Then no child's component is a prefix of another's, however many digits they take.
+    #[test]
+    fn no_path_component_is_a_prefix_of_another() {
+        let ordinals = [
+            0,
+            1,
+            9,
+            10,
+            35,
+            36,
+            37,
+            1295,
+            1296,
+            46_655,
+            46_656,
+            u64::MAX,
+        ];
+        let components: Vec<String> = ordinals.map(path_component).to_vec();
+        assert_eq!(&components[..6], ["10", "11", "19", "1a", "1z", "210"]);
+        assert_eq!(components[11], "d3w5e11264sgsf");
+        for (i, a) in components.iter().enumerate() {
+            for (j, b) in components.iter().enumerate() {
+                assert!(i == j || !b.starts_with(a.as_str()), "{a} starts {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_knows_its_depth() {
+        let path = [3, 40, 0].map(path_component).concat();
+        assert_eq!(path, "1321410");
+        assert_eq!(path_depth(""), Some(0));
+        assert_eq!(path_depth(&path), Some(3));
+        // A count without its digits, a count of none and a digit that is none.
+        for broken in ["2a", "0", "1A", "1321"] {
+            assert_eq!(path_depth(broken), None, "{broken}");
+        }
+    }
+
+    /// Given two roots whose first children both have the path `10`
+    /// Then each root has its own partitions, at any partition depth.
+    #[test]
+    fn tree_index_partitions_keep_roots_and_subtrees_apart() {
+        let v = |id| VertexId::parse(id).unwrap();
+        let (a, b) = (v("acme"), v("HN0#root"));
+        let path = [3, 40, 0].map(path_component).concat();
+        let label = Label::parse("site").unwrap();
+        assert_eq!(subtree_partition(&a, &path, 0).unwrap(), "S#acme#");
+        assert_eq!(subtree_partition(&a, &path, 2).unwrap(), "S#acme#13214");
+        // Above the partition depth a vertex is its own partition.
+        assert_eq!(subtree_partition(&a, "13", 2).unwrap(), "S#acme#13");
+        assert_eq!(subtree_partition(&b, "10", 0).unwrap(), "S#HN0%23root#");
+        assert_ne!(
+            subtree_partition(&a, "10", 0),
+            subtree_partition(&b, "10", 0)
+        );
+        assert_eq!(
+            label_partition(&a, &path, 2, &label).unwrap(),
+            "L#acme#13214#site"
+        );
+        assert_eq!(subtree_partition(&a, "2a", 1), None);
+        assert_eq!(children_partition(&b), "K#HN0%23root");
+        assert_eq!(children_sort(&label, &b), "site#HN0%23root");
     }
 
     /// Given descendants of one label at depths 96, 10, 2 and 1, with ids running against
