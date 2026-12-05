@@ -360,7 +360,7 @@ async fn main() {
 
 ### The pure core underneath
 
-The handle is a thin layer. Underneath, `logic` (the writes) and `traversal` (the builder and its terminals) are pure functions that take each storage operation as an async closure parameter; the handle parses the arguments and passes its own closures in. Use the core directly to choose the closures per call. Every traversal terminal takes the same five closures, in this order: edge queries, batch vertex reads, batch edge reads, index prefix queries, range queries.
+The handle is a thin layer. Underneath, `logic` (the writes) and `traversal` (the builder and its terminals) are pure functions that take each storage operation as an async closure parameter; the handle parses the arguments and passes its own closures in. Use the core directly to choose the closures per call. Every traversal terminal takes the same six closures, in this order: edge queries, batch vertex reads, batch edge reads, index prefix queries, tree index queries, range queries.
 
 ```rust
 use grady_db::domain::{Label, VertexId};
@@ -378,6 +378,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         |keys| (s.get_vertices)((keys, Read::Eventual)),
         |keys| (s.get_edges)(keys),
         |prefix| (s.query_prefix)(prefix),
+        |query| (s.query_index)(query),
         |range| (s.query_range)(range),
     )
     .await?;

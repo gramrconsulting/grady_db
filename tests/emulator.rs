@@ -212,9 +212,17 @@ async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<Ver
     let query = |k| query_prefix(client, table, k, Read::Strong);
     let range = |r| query_range(client, table, r, Read::Strong);
     let edge_items = |keys| get_edges(client, table, keys, Read::Strong);
-    let mut found = ids(traversal, edges, get, edge_items, query, range)
-        .await
-        .unwrap();
+    let mut found = ids(
+        traversal,
+        edges,
+        get,
+        edge_items,
+        query,
+        traversal::no_tree_index,
+        range,
+    )
+    .await
+    .unwrap();
     found.sort();
     found
 }
@@ -1022,9 +1030,17 @@ async fn a_traversal_runs_against_dynamodb() {
         .has_label(Label::parse("robot").unwrap())
         .has(key("model"), Value::Str("D-1".into()));
     assert_eq!(
-        vertices(&robots, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        vertices(
+            &robots,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         vec![dave]
     );
 
@@ -1072,9 +1088,17 @@ async fn an_edge_traversal_runs_against_dynamodb() {
         .out_e(knows())
         .has_where(key("since"), Predicate::Gte(Value::Int(2020)));
     assert_eq!(
-        traversal::edges(&recent, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        traversal::edges(
+            &recent,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         vec![to_carol]
     );
 
@@ -1155,9 +1179,17 @@ async fn a_traversal_starts_from_the_value_index() {
     let range = |r| query_range(&client, &table, r, Read::Strong);
     let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
     assert_eq!(
-        vertices(&friends, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        vertices(
+            &friends,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         vec![person("bob", 30, "Bob #1")]
     );
 }
@@ -1247,9 +1279,17 @@ async fn label_prefixes_and_bounded_walks_run_against_dynamodb() {
     let top = Repeat::until(|c| c.has(key("level"), Value::Int(0)), 5);
     let up = Traversal::v_unchecked([v("c")]).repeat_with(|b| b.in_(has()), top);
     assert_eq!(
-        traversal::paths(&up, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        traversal::paths(
+            &up,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         vec![vec![
             Element::Vertex(v("c")),
             Element::Vertex(v("a")),
@@ -1304,9 +1344,17 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
         .in_v()
         .out(knows());
     assert_eq!(
-        traversal::paths(&mixed, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        traversal::paths(
+            &mixed,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         vec![vec![
             vertex_at("alice"),
             Element::Edge(edge("alice", "knows", "bob")),
@@ -1320,9 +1368,17 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
         run_ids(&client, &table, &walk).await,
         vec![v("bob"), v("carol")]
     );
-    let mut walked = traversal::paths(&walk, edges, get, edge_items, query, range)
-        .await
-        .unwrap();
+    let mut walked = traversal::paths(
+        &walk,
+        edges,
+        get,
+        edge_items,
+        query,
+        traversal::no_tree_index,
+        range,
+    )
+    .await
+    .unwrap();
     walked.sort();
     assert_eq!(
         walked,
@@ -1337,18 +1393,34 @@ async fn paths_simple_path_and_order_run_against_dynamodb() {
         .order(key("age"), Order::Desc)
         .limit(2);
     assert_eq!(
-        ids(&oldest, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        ids(
+            &oldest,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         vec![v("alice"), v("carol")]
     );
     let earliest = Traversal::v([v("alice"), v("bob"), v("carol")])
         .out_e(knows())
         .order(key("since"), Order::Asc)
         .limit(2);
-    let earliest = traversal::edges(&earliest, edges, get, edge_items, query, range)
-        .await
-        .unwrap();
+    let earliest = traversal::edges(
+        &earliest,
+        edges,
+        get,
+        edge_items,
+        query,
+        traversal::no_tree_index,
+        range,
+    )
+    .await
+    .unwrap();
     let earliest: Vec<Edge> = earliest.into_iter().map(|e| e.edge).collect();
     assert_eq!(
         earliest,
@@ -1577,9 +1649,17 @@ async fn edge_hops_by_key_run_against_dynamodb() {
     let query = |k| query_prefix(&client, &table, k, Read::Strong);
     let range = |r| query_range(&client, &table, r, Read::Strong);
     let hop = Traversal::v_unchecked([v("alice")]).out_e_to([knows(), likes], targets);
-    let mut found = traversal::edges(&hop, edges, get, edge_items, query, range)
-        .await
-        .unwrap();
+    let mut found = traversal::edges(
+        &hop,
+        edges,
+        get,
+        edge_items,
+        query,
+        traversal::no_tree_index,
+        range,
+    )
+    .await
+    .unwrap();
     found.sort_by(|a, b| a.edge.cmp(&b.edge));
     let expected = vec![
         EdgeWithProperties {
@@ -1617,9 +1697,17 @@ async fn vertices_beyond_one_batch_are_all_read() {
     let query = |k| query_prefix(&client, &table, k, Read::Strong);
     let range = |r| query_range(&client, &table, r, Read::Strong);
     let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
-    let mut found = vertices(&all, edges, get, edge_items, query, range)
-        .await
-        .unwrap();
+    let mut found = vertices(
+        &all,
+        edges,
+        get,
+        edge_items,
+        query,
+        traversal::no_tree_index,
+        range,
+    )
+    .await
+    .unwrap();
     found.sort_by(|a, b| a.id.cmp(&b.id));
     assert_eq!(found, people);
 }
@@ -1684,9 +1772,17 @@ async fn filters_unions_and_counts_run_against_dynamodb() {
     let edge_items = |keys| get_edges(&client, &table, keys, Read::Strong);
     let neighbours = alice().out(None);
     assert_eq!(
-        traversal::count(&neighbours, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        traversal::count(
+            &neighbours,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         3
     );
     let oldest_first = all().order(key("age"), Order::Desc);
@@ -1698,6 +1794,7 @@ async fn filters_unions_and_counts_run_against_dynamodb() {
             get,
             edge_items,
             query,
+            traversal::no_tree_index,
             range
         )
         .await
@@ -1705,24 +1802,49 @@ async fn filters_unions_and_counts_run_against_dynamodb() {
         vec![Value::Int(42), Value::Int(30)]
     );
     assert_eq!(
-        traversal::group_count_by_label(&neighbours, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        traversal::group_count_by_label(
+            &neighbours,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         BTreeMap::from([(l("person"), 2), (l("robot"), 1)])
     );
     let reached = Traversal::v_unchecked([v("alice"), v("bob")]).out(None);
     let at = |id: &str| Element::Vertex(v(id));
     assert_eq!(
-        traversal::group_count(&reached, edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        traversal::group_count(
+            &reached,
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         BTreeMap::from([(at("bob"), 1), (at("carol"), 1), (at("dave"), 2)])
     );
     let knows = alice().out_e(l("knows"));
     assert_eq!(
-        traversal::group_count_by(&knows, &key("since"), edges, get, edge_items, query, range)
-            .await
-            .unwrap(),
+        traversal::group_count_by(
+            &knows,
+            &key("since"),
+            edges,
+            get,
+            edge_items,
+            query,
+            traversal::no_tree_index,
+            range
+        )
+        .await
+        .unwrap(),
         BTreeMap::from([(Value::Int(2019), 1)])
     );
 }

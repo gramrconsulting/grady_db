@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Position, Read, Record,
-    VertexDelete, VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange, Place,
+    Position, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -40,6 +40,7 @@ impl Memory {
             .get_vertices(self.port(Self::get_vertices))
             .get_edges(self.port(Self::get_edges))
             .query_prefix(self.port(Self::query_prefix))
+            .query_index(self.port(Self::query_index))
             .query_range(self.port(Self::query_range))
             .get_vertex(self.port(Self::get_vertex))
             .put_vertex(self.port(Self::put_vertex))
@@ -103,6 +104,30 @@ impl Memory {
     fn query_prefix(&self, prefix: Key) -> Result<Vec<Key>, StoreError> {
         let items = self.items();
         Ok(under(&items, &prefix).map(|(k, _)| k.clone()).collect())
+    }
+
+    fn query_index(&self, query: IndexQuery) -> Result<Vec<IndexItem>, StoreError> {
+        let items = self.items();
+        let found = items.iter().filter_map(|(key, item)| {
+            let Item::Vertex(record) = item else {
+                return None;
+            };
+            let p = &record.position;
+            let (partition, sort) = match query.index {
+                TreeIndex::Subtree => (&p.subtree, &p.path),
+                TreeIndex::Labels => (&p.labels, &p.path),
+                TreeIndex::Children => (&p.children, &p.sibling),
+            };
+            // A vertex with no parent has no index key, as a GSI holds no item without its keys.
+            let within = !partition.is_empty() && *partition == query.partition;
+            (within && sort.starts_with(&query.prefix)).then(|| IndexItem {
+                key: key.clone(),
+                label: record.label.clone(),
+                properties: record.properties.clone(),
+                path: p.path.clone(),
+            })
+        });
+        Ok(found.collect())
     }
 
     fn query_range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
@@ -345,6 +370,7 @@ mod tests {
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
+            |q| (s.query_index)(q),
             |r| (s.query_range)(r),
         )
         .await

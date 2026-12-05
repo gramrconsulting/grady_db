@@ -1023,7 +1023,16 @@ mod tests {
             let query = |k| self.query_prefix(k);
             let range = |r| self.query_range(r);
             let edge_items = |keys| self.get_edges(keys);
-            let found = ids(&traversal.unwrap(), edges, get, edge_items, query, range).await;
+            let found = ids(
+                &traversal.unwrap(),
+                edges,
+                get,
+                edge_items,
+                query,
+                crate::traversal::no_tree_index,
+                range,
+            )
+            .await;
             let mut found = found.unwrap();
             found.sort();
             found

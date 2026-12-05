@@ -13,8 +13,8 @@ use crate::domain::{
     Predicate, Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Read, Record, VertexDelete,
-    VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange, Read,
+    Record, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
 use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
@@ -45,6 +45,10 @@ pub struct Storage {
     /// The keys under a prefix: equality-index starts and `descendants` (`dynamodb::query_prefix`).
     #[builder(setter(transform = |f: impl Fn(Key) -> Stored<Vec<Key>> + Send + Sync + 'static| Box::new(f) as Port<Key, Vec<Key>>))]
     pub query_prefix: Port<Key, Vec<Key>>,
+    /// The vertices of a tree index under a prefix, with label and properties: the tree steps of
+    /// a path-indexed tree (`dynamodb::query_index`).
+    #[builder(setter(transform = |f: impl Fn(IndexQuery) -> Stored<Vec<IndexItem>> + Send + Sync + 'static| Box::new(f) as Port<IndexQuery, Vec<IndexItem>>))]
+    pub query_index: Port<IndexQuery, Vec<IndexItem>>,
     /// The keys in a range: range-index starts (`dynamodb::query_range`).
     #[builder(setter(transform = |f: impl Fn(KeyRange) -> Stored<Vec<Key>> + Send + Sync + 'static| Box::new(f) as Port<KeyRange, Vec<Key>>))]
     pub query_range: Port<KeyRange, Vec<Key>>,
@@ -951,6 +955,7 @@ macro_rules! run {
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
+            |q| (s.query_index)(q),
             |r| (s.query_range)(r),
         )
         .await
@@ -1084,6 +1089,7 @@ mod tests {
             get_vertices: counting(s.get_vertices, calls, |c| &c.vertices),
             get_edges: counting(s.get_edges, calls, |c| &c.edge_items),
             query_prefix: counting(s.query_prefix, calls, |c| &c.prefixes),
+            query_index: s.query_index,
             query_range: counting(s.query_range, calls, |c| &c.ranges),
             get_vertex: counting(s.get_vertex, calls, |c| &c.vertex),
             put_vertex: counting(s.put_vertex, calls, |c| &c.writes),
@@ -1112,6 +1118,7 @@ mod tests {
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
             |k| (s.query_prefix)(k),
+            |q| (s.query_index)(q),
             |r| (s.query_range)(r),
         )
         .await
@@ -1644,6 +1651,7 @@ mod tests {
                     |keys| (s.get_vertices)((keys, Read::Eventual)),
                     |keys| (s.get_edges)(keys),
                     |k| (s.query_prefix)(k),
+                    |q| (s.query_index)(q),
                     |r| (s.query_range)(r),
                 )
                 .await

@@ -24,9 +24,9 @@ use crate::domain::{
     Select, TreeName, Value, Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeItem, Key, KeyRange, Record, closure_prefix, descendant_from_closure_key, edge_key,
-    edge_label_prefix, edge_prefix, index_prefix, range_of, vertex_from_index_key,
-    vertex_from_range_key,
+    EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, closure_prefix,
+    descendant_from_closure_key, edge_key, edge_label_prefix, edge_prefix, index_prefix, range_of,
+    vertex_from_index_key, vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -1002,6 +1002,12 @@ impl Frontier {
     }
 }
 
+/// The index query of a graph with no path-indexed tree, for the terminals' `query_index_fn`:
+/// it finds nothing.
+pub fn no_tree_index(_: IndexQuery) -> std::future::Ready<Result<Vec<IndexItem>, StoreError>> {
+    std::future::ready(Ok(Vec::new()))
+}
+
 /// Vertices read during one run.
 #[derive(Default)]
 struct Cache {
@@ -1293,13 +1299,15 @@ fn sorted<T>(traversers: Vec<T>, value: impl Fn(&T) -> Option<Value>, order: Ord
 
 /// One step applied to a frontier. Filters, `dedup` and `limit` keep the frontier's order
 /// (`dedup` the first traverser per element, `limit` the first n): `order` relies on it.
-async fn apply<E, EF, G, GF, B, BF, Q, QF>(
+#[allow(clippy::too_many_arguments)]
+async fn apply<E, EF, G, GF, B, BF, Q, QF, X, XF>(
     step: &Step,
     frontier: Frontier,
     query_edges_fn: &E,
     get_vertices_fn: &G,
     get_edges_fn: &B,
     query_prefix_fn: &Q,
+    query_index_fn: &X,
     cache: &mut Cache,
 ) -> Result<Frontier, GraphError>
 where
@@ -1311,6 +1319,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
     use Frontier::{Edges, Vertices};
     if frontier.is_empty() {
@@ -1392,6 +1402,7 @@ where
                         get_vertices_fn,
                         get_edges_fn,
                         query_prefix_fn,
+                        query_index_fn,
                         cache,
                     );
                     reached = Box::pin(next).await?;
@@ -1409,6 +1420,7 @@ where
                 get_vertices_fn,
                 get_edges_fn,
                 query_prefix_fn,
+                query_index_fn,
                 cache,
             )
             .await?
@@ -1422,6 +1434,7 @@ where
                 get_vertices_fn,
                 get_edges_fn,
                 query_prefix_fn,
+                query_index_fn,
                 cache,
             )
             .await?
@@ -1467,6 +1480,7 @@ where
                 get_vertices_fn,
                 get_edges_fn,
                 query_prefix_fn,
+                query_index_fn,
                 cache,
             );
             let passed: HashSet<VertexId> = (Box::pin(passed).await?.vertices().into_iter())
@@ -1556,7 +1570,7 @@ fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usiz
 /// `sub` step by step, so an element whose sub-traversers are gone is decided and costs no
 /// further call.
 #[allow(clippy::too_many_arguments)]
-async fn sifted<E, EF, G, GF, B, BF, Q, QF>(
+async fn sifted<E, EF, G, GF, B, BF, Q, QF, X, XF>(
     sub: &[Step],
     wanted: bool,
     frontier: Frontier,
@@ -1564,6 +1578,7 @@ async fn sifted<E, EF, G, GF, B, BF, Q, QF>(
     get_vertices_fn: &G,
     get_edges_fn: &B,
     query_prefix_fn: &Q,
+    query_index_fn: &X,
     cache: &mut Cache,
 ) -> Result<Frontier, GraphError>
 where
@@ -1575,6 +1590,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
     let (origins, firsts) = match &frontier {
         Frontier::Vertices(ids) => numbered(ids.iter().map(|(id, _)| id)),
@@ -1615,6 +1632,7 @@ where
             get_vertices_fn,
             get_edges_fn,
             query_prefix_fn,
+            query_index_fn,
             cache,
         ))
         .await?;
@@ -1633,7 +1651,7 @@ where
 
 /// A repeat stage: the body applied round after round to `start`, as `repeat` says.
 #[allow(clippy::too_many_arguments)]
-async fn looped<E, EF, G, GF, B, BF, Q, QF>(
+async fn looped<E, EF, G, GF, B, BF, Q, QF, X, XF>(
     body: &[Step],
     repeat: &Repeat,
     start: Vec<(VertexId, Path)>,
@@ -1641,6 +1659,7 @@ async fn looped<E, EF, G, GF, B, BF, Q, QF>(
     get_vertices_fn: &G,
     get_edges_fn: &B,
     query_prefix_fn: &Q,
+    query_index_fn: &X,
     cache: &mut Cache,
 ) -> Result<Vec<(VertexId, Path)>, GraphError>
 where
@@ -1652,6 +1671,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
     let mut taken = HashSet::new();
     let mut fresh = |traversers: Vec<(VertexId, Path)>| match repeat.once {
@@ -1678,6 +1699,7 @@ where
                 get_vertices_fn,
                 get_edges_fn,
                 query_prefix_fn,
+                query_index_fn,
                 cache,
             )
             .await?;
@@ -1710,12 +1732,13 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+async fn run<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: &E,
     get_vertices_fn: &G,
     get_edges_fn: &B,
     query_prefix_fn: &Q,
+    query_index_fn: &X,
     query_range_fn: R,
     cache: &mut Cache,
     track: bool,
@@ -1729,6 +1752,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -1772,6 +1797,7 @@ where
                     get_vertices_fn,
                     get_edges_fn,
                     query_prefix_fn,
+                    query_index_fn,
                     cache,
                 )
                 .await?;
@@ -1786,6 +1812,7 @@ where
                     get_vertices_fn,
                     get_edges_fn,
                     query_prefix_fn,
+                    query_index_fn,
                     cache,
                 );
                 frontier = Frontier::Vertices(found.await?);
@@ -1803,12 +1830,13 @@ where
 /// partition for an empty one): for an index start and once per vertex of a `descendants`
 /// step. `query_range_fn` returns every key of a [`KeyRange`], called at most once, for a
 /// range start.
-pub async fn ids<E, EF, G, GF, B, BF, Q, QF, R, RF>(
+pub async fn ids<E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<Vec<VertexId>, GraphError>
 where
@@ -1820,6 +1848,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -1830,6 +1860,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1839,12 +1870,13 @@ where
 }
 
 /// Like [`ids`], but returns the vertices with their labels and properties.
-pub async fn vertices<E, EF, G, GF, B, BF, Q, QF, R, RF>(
+pub async fn vertices<E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<Vec<Vertex>, GraphError>
 where
@@ -1856,6 +1888,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -1866,6 +1900,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1881,12 +1916,13 @@ where
 
 /// Like [`ids`], for a traversal ending on edges: returns the edges with their properties,
 /// which arrived with them, so no storage call is added.
-pub async fn edges<E, EF, G, GF, B, BF, Q, QF, R, RF>(
+pub async fn edges<E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<OnEdge>,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<Vec<EdgeWithProperties>, GraphError>
 where
@@ -1898,6 +1934,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -1908,6 +1946,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -1924,12 +1963,13 @@ where
 /// the elements it visited from its start, as Gremlin's `path()`. A step that moves a
 /// traverser adds the element it reaches (`out` the vertex, `out_e` the edge); filters,
 /// `dedup` and `limit` add nothing. Tracking paths adds no storage call.
-pub async fn paths<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+pub async fn paths<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<Vec<Vec<Element>>, GraphError>
 where
@@ -1941,6 +1981,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -1951,6 +1993,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         true,
@@ -1961,12 +2004,13 @@ where
 
 /// Like [`ids`], for vertex and edge traversals alike: the number of traversers, as
 /// Gremlin's `count()`. It reads no vertex that no step needs.
-pub async fn count<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+pub async fn count<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<usize, GraphError>
 where
@@ -1978,6 +2022,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -1988,6 +2034,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -2000,13 +2047,15 @@ where
 /// traverser's element, as Gremlin's `values(key)`: a bag, in the traversers' order (so
 /// specified after [`Traversal::order`]). An element without the key, or a vertex that does
 /// not exist, contributes nothing. Vertices are read once per run; edges need no read.
-pub async fn values<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+#[allow(clippy::too_many_arguments)]
+pub async fn values<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     key: &PropertyKey,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<Vec<Value>, GraphError>
 where
@@ -2018,6 +2067,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -2028,6 +2079,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -2042,13 +2094,15 @@ where
 
 /// Like [`values`] for several keys: one row per traverser whose element exists, holding
 /// the value of each of `keys` in turn, `None` where the element lacks it.
-pub async fn value_rows<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+#[allow(clippy::too_many_arguments)]
+pub async fn value_rows<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     keys: &[PropertyKey],
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<Vec<Vec<Option<Value>>>, GraphError>
 where
@@ -2060,6 +2114,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -2070,6 +2126,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -2087,12 +2144,13 @@ where
 /// Like [`ids`], for vertex and edge traversals alike: how many traversers end on each
 /// element, as Gremlin's `groupCount()`. Reads no vertex that no step needs. The elements with
 /// the most traversers are a sort of the result away.
-pub async fn group_count<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+pub async fn group_count<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<BTreeMap<Element, usize>, GraphError>
 where
@@ -2104,6 +2162,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -2114,6 +2174,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -2135,12 +2196,13 @@ where
 /// Like [`group_count`], grouped by the label of the traversers' elements, as
 /// `groupCount().by(label)`. A vertex that does not exist is not counted. Vertices are read
 /// once per run; edges need no read.
-pub async fn group_count_by_label<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+pub async fn group_count_by_label<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<BTreeMap<Label, usize>, GraphError>
 where
@@ -2152,6 +2214,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -2162,6 +2226,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -2178,13 +2243,15 @@ where
 
 /// Like [`group_count`], grouped by the value of the property `key`, as
 /// `groupCount().by(key)`. An element without the key is not counted.
-pub async fn group_count_by<At, E, EF, G, GF, B, BF, Q, QF, R, RF>(
+#[allow(clippy::too_many_arguments)]
+pub async fn group_count_by<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
     key: &PropertyKey,
     query_edges_fn: E,
     get_vertices_fn: G,
     get_edges_fn: B,
     query_prefix_fn: Q,
+    query_index_fn: X,
     query_range_fn: R,
 ) -> Result<BTreeMap<Value, usize>, GraphError>
 where
@@ -2196,6 +2263,8 @@ where
     BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     Q: Fn(Key) -> QF,
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
@@ -2206,6 +2275,7 @@ where
         &get_vertices_fn,
         &get_edges_fn,
         &query_prefix_fn,
+        &query_index_fn,
         query_range_fn,
         &mut cache,
         false,
@@ -2425,6 +2495,7 @@ mod tests {
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
+                no_tree_index,
                 |r| self.range(r),
             )
             .await
@@ -2447,6 +2518,7 @@ mod tests {
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
+                no_tree_index,
                 |r| self.range(r),
             )
             .await;
@@ -2475,6 +2547,7 @@ mod tests {
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
+                no_tree_index,
                 |r| self.range(r),
             )
             .await
@@ -2559,6 +2632,7 @@ mod tests {
             |keys| store.get(keys),
             |keys| store.get_edges(keys),
             |k| store.query(k),
+            no_tree_index,
             |r| store.range(r),
         )
         .await
@@ -2765,6 +2839,7 @@ mod tests {
             |keys| store.get(keys),
             |keys| store.get_edges(keys),
             |k| store.query(k),
+            no_tree_index,
             |r| store.range(r),
         )
         .await;
@@ -2963,6 +3038,7 @@ mod tests {
             |keys| store.get(keys),
             |keys| store.get_edges(keys),
             |k| store.query(k),
+            no_tree_index,
             |r| store.range(r),
         )
         .await
@@ -3874,6 +3950,7 @@ mod tests {
             |keys| store.get(keys),
             |keys| store.get_edges(keys),
             |k| store.query(k),
+            no_tree_index,
             |r| store.range(r),
         )
         .await
@@ -4511,6 +4588,7 @@ mod tests {
             |keys| store.get(keys),
             |keys| store.get_edges(keys),
             |k| store.query(k),
+            no_tree_index,
             |r| store.range(r),
         )
         .await
@@ -4646,6 +4724,7 @@ mod tests {
             get,
             |keys| store.get_edges(keys),
             |k| store.query(k),
+            no_tree_index,
             |r| store.range(r),
         )
         .await;
@@ -4927,6 +5006,7 @@ mod tests {
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
+                no_tree_index,
                 |r| self.range(r),
             )
             .await;
@@ -4972,6 +5052,7 @@ mod tests {
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
+                no_tree_index,
                 |r| self.range(r),
             )
             .await;
@@ -4991,6 +5072,7 @@ mod tests {
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
+                no_tree_index,
                 |r| self.range(r),
             )
             .await;
@@ -5071,6 +5153,7 @@ mod tests {
                 |keys| store.get(keys),
                 |keys| store.get_edges(keys),
                 |k| store.query(k),
+                no_tree_index,
                 |r| store.range(r),
             )
             .await
@@ -5263,6 +5346,7 @@ mod tests {
             |keys| store.get(keys),
             |keys| store.get_edges(keys),
             |k| store.query(k),
+            no_tree_index,
             |r| store.range(r),
         )
         .await
@@ -6229,7 +6313,7 @@ mod tests {
         let names = [name.clone()];
         macro_rules! send {
             ($terminal:ident, $traversal:expr $(, $key:expr)?) => {
-                assert_send($terminal(&$traversal, $($key,)? query_edges_fn, get_vertices_fn, get_edges_fn, query_prefix_fn, query_range_fn))
+                assert_send($terminal(&$traversal, $($key,)? query_edges_fn, get_vertices_fn, get_edges_fn, query_prefix_fn, no_tree_index, query_range_fn))
             };
         }
         send!(ids, on_vertices);

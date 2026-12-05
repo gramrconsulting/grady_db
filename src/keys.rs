@@ -490,6 +490,35 @@ pub fn closure_prefix(tree: &TreeName, ancestor: &VertexId, label: Option<&Label
     }
 }
 
+/// One of the three indexes over the vertices of the path-indexed tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TreeIndex {
+    /// By subtree partition, then path.
+    Subtree,
+    /// By label partition, then path.
+    Labels,
+    /// By parent, then label and id.
+    Children,
+}
+
+/// Every vertex of `index` in `partition` whose sort key starts with `prefix` (all of the
+/// partition for an empty one).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IndexQuery {
+    pub index: TreeIndex,
+    pub partition: String,
+    pub prefix: String,
+}
+
+/// A vertex as an index holds it: its key, label, properties and path, not yet validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexItem {
+    pub key: Key,
+    pub label: String,
+    pub properties: BTreeMap<String, Value>,
+    pub path: String,
+}
+
 /// The longest sort key DynamoDB takes, in bytes: the limit of a path.
 pub const MAX_PATH: usize = 1024;
 

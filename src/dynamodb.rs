@@ -18,9 +18,9 @@ use aws_sdk_dynamodb::types::{
 use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Position,
-    Read, Record, Stay, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
-    ancestors_from_list,
+    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key,
+    KeyRange, Place, Position, Read, Record, Stay, TreeIndex, VertexDelete, VertexUpdate,
+    VertexWrite, ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -58,6 +58,7 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         .get_vertices(port!(read get_vertices))
         .get_edges(port!(get_edges, Read::Eventual))
         .query_prefix(port!(query_prefix, Read::Eventual))
+        .query_index(port!(query_index))
         .query_range(port!(query_range, Read::Eventual))
         .get_vertex(port!(read get_vertex))
         .put_vertex(port!(put_vertex))
@@ -431,6 +432,47 @@ pub async fn query_prefix(
     read: Read,
 ) -> Result<Vec<Key>, StoreError> {
     query_keys(prefix_query(client, table, prefix, read)).await
+}
+
+/// Every vertex a tree index holds in the partition whose sort key starts with the prefix, with
+/// its label, properties and path, across all pages. A GSI read: eventually consistent only.
+/// The table needs the GSIs `subtree` (`sub`, `path`), `labels` (`lab`, `path`) and
+/// `children` (`kid`, `sib`), each projecting `label`, `props` and `path`.
+pub async fn query_index(
+    client: &Client,
+    table: &str,
+    query: IndexQuery,
+) -> Result<Vec<IndexItem>, StoreError> {
+    let (index, hash, range) = match query.index {
+        TreeIndex::Subtree => ("subtree", SUBTREE, PATH),
+        TreeIndex::Labels => ("labels", LABELS, PATH),
+        TreeIndex::Children => ("children", CHILDREN, SIBLING),
+    };
+    let request = client
+        .query()
+        .table_name(table)
+        .index_name(index)
+        .expression_attribute_names("#h", hash)
+        .expression_attribute_values(":h", AttributeValue::S(query.partition));
+    let request = match query.prefix.is_empty() {
+        true => request.key_condition_expression("#h = :h"),
+        false => request
+            .key_condition_expression("#h = :h AND begins_with(#r, :r)")
+            .expression_attribute_names("#r", range)
+            .expression_attribute_values(":r", AttributeValue::S(query.prefix)),
+    };
+    let item = |item: &Item| {
+        let text = |name| item.get(name)?.as_s().ok().cloned();
+        Some(IndexItem {
+            key: key_of(item).ok()?,
+            label: text("label")?,
+            properties: props_of(item.get("props")?)?,
+            path: text(PATH)?,
+        })
+    };
+    (query_items(request).await?.iter())
+        .map(|i| item(i).ok_or_else(|| StoreError::Other(format!("malformed index item: {i:?}"))))
+        .collect()
 }
 
 /// Every edge item in the partition whose sort key starts with the prefix, with its
