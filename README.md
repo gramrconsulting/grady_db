@@ -336,6 +336,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Children of one parent attached at the same time conflict (`Conflict`), as each takes the parent's next ordinal: retry, or attach the children of one parent one after another.
 - A table written with the tree as a closure tree is not converted: there is no backfill. Write the tree again, top-down.
 
+### Edges indexed by their source's path
+
+Declare edge labels in `PathIndex::edge_labels`, and each out-edge of those labels whose source is attached in the path-indexed tree carries its source's place in the `labels` GSI. `subtree_out_e` then reads the edges of one label from a vertex and its whole subtree in one query, with their properties, instead of one query per source; `edges_with_paths` returns each source's path beside its edge.
+
+```rust
+use std::collections::BTreeMap;
+use grady_db::domain::{Float, Label, Labels, Parent, PathIndex, Properties, Tree, TreeName, Trees, Value};
+use grady_db::graph::Graph;
+use grady_db::memory::Memory;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let nodes = TreeName::parse("nodes")?;
+    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source };
+    let g = Graph::builder()
+        .storage(Memory::new().storage())
+        .trees(Trees::from([(nodes.clone(), tree)]))
+        .path_index(PathIndex {
+            tree: nodes,
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse("weight")?),
+        })
+        .build();
+    for (id, label) in [("acme", "company"), ("north", "site"), ("hall", "building"), ("m1", "sensor")] {
+        g.add_vertex(id, label, Properties::new()).await?;
+    }
+    g.add_edge("acme", "has_site", "north", Properties::new()).await?;
+    g.add_edge("north", "has_building", "hall", Properties::new()).await?;
+    let split = BTreeMap::from([("electricity#cooling".to_owned(), Value::Float(Float::parse(0.25)?))]);
+    g.add_edge("north", "weight", "m1", [("split", Value::Map(split.clone()))]).await?;
+    g.add_edge("hall", "weight", "m1", [("split", Value::Map(split))]).await?;
+
+    // Both weight edges of acme's company, in one query of the labels GSI.
+    let mut found = g.v(["acme"]).subtree_out_e("nodes", "weight").edges_with_paths().await?;
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+    let sources: Vec<(&str, &str)> = found
+        .iter()
+        .map(|(e, path)| (e.edge.source.as_str(), path.as_ref().map_or("", |p| p.as_str())))
+        .collect();
+    assert_eq!(sources, [("north", "10"), ("hall", "1010")]);
+    Ok(())
+}
+```
+
+- Only out-edges of a declared label whose source has a path are indexed: not those of a root, nor of a vertex outside the tree. The in-edge item carries nothing.
+- Adding such an edge reads its source first (strongly consistent) and is a `Conflict` if the source moved since.
+- Attaching or detaching a vertex rewrites its declared out-edges in the same transaction: one strong query per declared label prefix, one update per edge. More than 96 are refused (`TransactionTooLarge`): remove some first.
+- `subtree_out_e` costs what `descendants` costs and is eventually consistent like it. A label not declared is refused (`NotEdgeIndexed`), as is a tree not indexed by path (`NotPathIndexed`).
+- There is no backfill: edges added before their label was declared are not indexed until their source is attached again.
+
 
 ### Traversals
 
@@ -554,7 +604,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 |---|---|
 | `add_vertex` | 1 write (a transaction if the vertex has index items) |
 | `update_vertex`, `delete_vertex` | 1 strongly consistent read + 1 transaction |
-| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree |
+| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label the path index declares; an attach or detach in the path-indexed tree adds one strongly consistent edge query per declared edge label prefix when the child has edges |
 | `update_edge` | 1 transaction, no read |
 | `logic::edges` | 1 query (all pages) |
 
@@ -569,13 +619,14 @@ Traversals:
 - `ancestors` costs the vertex read only.
 - `descendants` of a closure tree: one query per distinct start, at any depth; the vertices are read afterwards if a step needs them. Of the path-indexed tree: see [A tree indexed by path](#a-tree-indexed-by-path); the vertices come with the query.
 - `children` (path-indexed tree only): one query per distinct start, with the vertices.
+- `subtree_out_e` (path-indexed tree only): as `descendants` there, with the edges' properties: from a vertex at the partition depth the start's read and one query.
 - At most 16 requests are in flight at once.
 
 Write amplification:
 
 - An edge is two items (one per end) plus an update of each vertex's degree: a transaction of 4 operations.
 - Each declared index kind adds one item per vertex and indexed key, written in the vertex's transaction. An update rewrites the index items of changed properties (a delete and a put each).
-- A tree edge adds one closure item per ancestor of the child; in a tree indexed by path it adds none, and each vertex write there also writes to the three GSIs (measurements in [docs/tree-index-proposal.md](docs/tree-index-proposal.md)). With closure items, on the real hierarchy measured in the hierarchy import test, declaring the trees took about 1.5 times the transaction operations.
+- A tree edge adds one closure item per ancestor of the child; in a tree indexed by path it adds none, and each vertex write there also writes to the three GSIs; an out-edge of a declared edge label adds one GSI write, and an attach or detach one update per such out-edge of the child (measurements in [docs/tree-index-proposal.md](docs/tree-index-proposal.md)). With closure items, on the real hierarchy measured in the hierarchy import test, declaring the trees took about 1.5 times the transaction operations.
 
 ## Limits and known gaps
 

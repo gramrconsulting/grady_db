@@ -39,6 +39,10 @@
   - The label index was chosen over filtering after the read and over keeping closure items for label reads.
   - The subtree and label indexes are partitioned at a declared depth below each root; 0 is one partition per root, which fits one root per tenant.
   - Closure trees stay as they are, and are the default.
+- **Edges of declared labels are indexed by their source's path** (decided 2026-12-05), so all edges of one label from a partition of the path-indexed tree (every weight edge of a company) are one query instead of one per source vertex.
+  - `PathIndex::edge_labels` declares the labels, none by default. An out-edge of such a label whose source has a path carries `#lab = E#<head>#<label>` and `#path` = the source's path, reusing the `labels` GSI: no new GSI.
+  - The attributes are written in the edge's transaction and follow the source in its attach and detach, in that transaction; more than 96 such edges of one vertex are refused there rather than split.
+  - Reads are eventually consistent, like the other tree reads.
 - **Only leaves attach or detach.** Re-rooting a subtree rewrites more than 100 closure items, which one transaction cannot hold; in the path-indexed tree it would rewrite every descendant's path.
 
 ### Traversal language
@@ -75,6 +79,14 @@
 - the handle rewrites `descendants` and `children` of the path tree into index reads at the terminal (`Traversal::indexed`), bodies included, so the builder needs no knowledge of the declaration; `children` of any other tree is refused at run time.
 - vertices found in an index are cached with label and properties but without ancestry; `ancestors` and `nearest` read those vertices' items (`load_placed`).
 - every attribute is projected into all three indexes (`ALL`), so every write to an attached vertex item, a property write or an edge write moving `#degree`, `#kids#` or `#nxt`, costs three index writes.
+
+### Edges indexed by source path
+
+- the names `edge_labels`, `Labels::none`, `subtree_out_e`, `edges_with_paths`, `NotEdgeIndexed`, `EdgeIndexKeys`, `IndexedEdge`, `Reindex`, `edge_partition`, `head_of_subtree`, `TreeIndex::Edges`; the `E#` prefix; `IndexItem::label` an `Option` (an edge item has none).
+- a step from vertices to edges rather than a start, so it composes (`in_v`, filters); the source path through a terminal (`edges_with_paths`) from the run's cache rather than a new edge type; the step reuses the query plan of `descendants` (a guess of the start's own partition beside its read).
+- the edge index read through the existing `query_index` port, not a seventh closure; the storage edge query takes a `Read`, as the attach and detach read the child's edges strongly; `add_edge_indexed` and `remove_edge_indexed` take that query as a parameter.
+- the add of a declared edge conditioned on the source's `#path` and `#sub` as read; the attach and detach guarded by the child's `#degree` as read (a `shortcut:`: an add and a removal since the read cancel out), each re-indexed edge by `attribute_exists(#pk)`; no edge query for a child of degree 0, but the degree condition still; the limit reported as `TransactionTooLarge`, as for closure items.
+- a root's own out-edges are not indexed: it has no path (it heads no `E#` partition of its own edges).
 
 ### Declared trees
 

@@ -7,7 +7,7 @@ Everything lives in one DynamoDB table with a string partition key `#pk` and a s
 | Item | `#pk` | `#sk` | Attributes |
 |---|---|---|---|
 | Vertex | `V#<id>` | `V` | `#label`, `#degree`, `#revision`, `#born`, per tree `#up#<tree>` and `#kids#<tree>`, one per property |
-| Out-edge | `V#<source>` | `O#<label>#<target>` | one per property |
+| Out-edge | `V#<source>` | `O#<label>#<target>` | one per property; `#lab` and `#path` for an edge label the path index declares (below) |
 | In-edge | `V#<target>` | `I#<label>#<source>` | one per property (a copy) |
 | Equality index | `P#<property key>#<S\|I\|F\|B>#<value>` | `V#<id>` | none |
 | Range index | `R#<property key>#<S\|I\|F>` | `<ordered value>\0<id>` | none |
@@ -93,6 +93,20 @@ The table must have three GSIs, each with string keys and projecting every attri
 
 Every write to an attached vertex item rewrites its three index entries, as every attribute is projected: a property write, and also an edge write that only moves `#degree`, `#kids#<tree>` or `#nxt`.
 
+#### Edges in the labels index
+
+`PathIndex::edge_labels` declares edge labels whose out-edges are indexed by their source's place. An out-edge item of such a label whose source has index keys carries:
+
+| Attribute | Value |
+|---|---|
+| `#lab` | `E#<head>#<edge label>`: the source's partition head (the id in its `#sub`), escaped |
+| `#path` | the source's `#path` |
+
+- The item lands in the `labels` GSI, sorted by its source's path: the edges of one label from a partition are one query, from a vertex below the head `begins_with(#path, <its path>)`, which includes the vertex's own. A vertex's `#lab` starts with `L`, an edge's with `E`, so the two never share a partition.
+- The in-edge item, and an out-edge whose source has no index keys (a root, a vertex outside the tree), carry neither attribute.
+- `update_edge` leaves them alone; `remove_edge` deletes the item.
+- They follow the source in its attach and detach, below.
+
 ## Escaping
 
 - Labels, property keys and tree names may not contain `#` (`ParseError::ContainsSeparator`). A label prefix query ends in `#` where it names a whole label, so `knows` never matches `knowsx`.
@@ -112,9 +126,9 @@ Every write is one request. A transaction holds at most 100 operations. Every at
 | `add_vertex` with index items | TransactWriteItems | Put of the vertex (same condition), Put of each equality and range item |
 | `update_vertex` | TransactWriteItems | Update of the vertex (`SET` of each changed property and `#revision`, `REMOVE` of each removed property, condition `#revision = <read> AND #born = <read>`), Delete of the old index items and Put of the new ones, for changed properties only |
 | `delete_vertex` | TransactWriteItems | Delete of the vertex (condition `#revision = <read> AND #born = <read> AND #degree = 0`), Delete of its index items |
-| `add_edge` | TransactWriteItems | one Update per vertex (`ADD #degree`, condition `attribute_exists(#pk)`, plus the tree changes below), Put of both edge items (condition `attribute_not_exists(#pk)`, each with the properties), Put of each new closure item |
+| `add_edge` | TransactWriteItems | one Update per vertex (`ADD #degree`, condition `attribute_exists(#pk)`, plus the tree changes below), Put of both edge items (condition `attribute_not_exists(#pk)`, each with the properties; the out-edge with `#lab` and `#path` for a declared edge label), Put of each new closure item, Update of each declared out-edge of an attached child (below) |
 | `update_edge` | TransactWriteItems | Update of both edge items: one `SET #pN` or `REMOVE #pN` per changed key, condition `attribute_exists(#pk)`; no changes is a ConditionCheck of both (still checks the edge exists) |
-| `remove_edge` | TransactWriteItems | Delete of both edge items (condition `attribute_exists(#pk)`), one Update per vertex (`ADD #degree -n`, plus the tree changes below), Delete of the child's closure items |
+| `remove_edge` | TransactWriteItems | Delete of both edge items (condition `attribute_exists(#pk)`), one Update per vertex (`ADD #degree -n`, plus the tree changes below), Delete of the child's closure items, Update of each declared out-edge of a detached child (below) |
 
 A self-loop has one vertex update adding 2, as a transaction may not touch an item twice.
 
@@ -124,7 +138,9 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 - Detach (`remove_edge` of the edge through which the child hangs under the parent): the child is read first. The child's update removes `#up#<tree>` under the condition that it is as read, the child has no children and its `#label` is as read; the parent's update adds -1 to `#kids#<tree>`. Its closure items are deleted.
 - Stay (`remove_edge` of a tree-label edge through which the child was read not hanging: added without the tree declared, or the child missing): the child's update is conditioned on `#up#<tree>` being as read (absent if none), so an edge attached since the read is not removed from under its child.
 - In the path-indexed tree an attach writes no closure item. The child's update also sets `#path`, `#sub`, `#lab`, `#kid` and `#sib`; the parent's also adds 1 to `#nxt` under the condition that `#nxt` (absent if it never had a child) and its own `#path` (absent for a root) are as read. 4 operations at any depth; a path over 1,024 bytes is refused before the write (`PathTooLong`). A detach removes the five attributes from the child and leaves the parent's `#nxt`.
-- A failed tree condition (a vertex changed since the read) is `Conflict`.
+- An edge of a label `edge_labels` declares: its source is read first (strongly, in the batch read of both ends). The source's update is conditioned on `#path` and `#sub` as read (`attribute_not_exists(#path)` if it had none), so a source attached, detached or moved since is `Conflict`. If an attach in the same write places the source, the edge gets its new keys.
+- When `edge_labels` declares any label, an attach or detach in the path-indexed tree also queries the child's out-edges of those labels (strongly, one query per label prefix, none for a child of degree 0), conditions the child's update on `#degree` as read, and adds one Update per edge: `SET #lab, #path` (attach) or `REMOVE #lab, #path` (detach), condition `attribute_exists(#pk)`. The edge a detach deletes is left out, as a transaction may not touch an item twice. With 4 operations for the edge, at most 96 such edges; more is `TransactionTooLarge`. The degree does not catch one edge added and another removed since the read (a `shortcut:` in `logic`).
+- A failed tree condition (a vertex changed since the read) is `Conflict`; so is a failed condition on a re-indexed edge.
 
 ### How refusals are told apart
 
@@ -143,5 +159,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 | a range index start | Query `#pk = R#...` with `BETWEEN`, `>=` or `<=` on `#sk`, all pages |
 | a tree's descendants | Query `#pk = T#<tree>#<ancestor>`, with `begins_with(#sk, <label>#)` for one label, all pages |
 | descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages; eventually consistent only (a GSI has no consistent read) |
+| declared out-edges of a subtree (`subtree_out_e`) | Query on the `labels` GSI, `#lab = E#<head>#<label>`, with `begins_with(#path, ...)` below the head, all pages; eventually consistent only |
+| a child's declared out-edges before its attach or detach | Query `#pk = V#<child> AND begins_with(#sk, O#<label>#)`, strongly consistent, all pages |
 
 Every adapter read takes a `keys::Read`: `Strong` sets `ConsistentRead` and costs twice the read units of `Eventual`. The handle reads strongly only where a write is computed from the read.
