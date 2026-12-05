@@ -9,10 +9,10 @@ use crate::domain::{
 
 use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem,
-    IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Stay, TreePath, VertexDelete,
-    VertexUpdate, VertexWrite, children_partition, children_sort, closure_key, edge_from_key,
-    edge_key, edge_partition, edge_prefix, head_of_subtree, index_key, label_partition, range_key,
-    subtree_partition, vertex_from_key, vertex_key,
+    IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Reindex, Stay, TreePath,
+    VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort, closure_key,
+    edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
+    label_partition, range_key, subtree_partition, vertex_from_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -390,7 +390,17 @@ where
     F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
-    add_edge_indexed(edge, properties, trees, None, get_vertices_fn, put_edge_fn).await
+    let no_edges = |_| std::future::ready(Ok(Vec::new()));
+    add_edge_indexed(
+        edge,
+        properties,
+        trees,
+        None,
+        get_vertices_fn,
+        no_edges,
+        put_edge_fn,
+    )
+    .await
 }
 
 /// [`add_edge`] where the tree `index` names is indexed by path: an attach there writes no
@@ -403,19 +413,28 @@ where
 /// consistent, and its out-edge item carries the source's place in the path-indexed tree (none
 /// for a source outside it, a root included); the write holds only if the source is still where
 /// it was read, else [`GraphError::Conflict`].
+///
+/// When `index` declares edge labels, an attach also gives the child's out-edges of those labels
+/// their keys, in the same transaction: they are read with `query_edges_fn` (strongly
+/// consistent, one query per label prefix, none when the child has no edge), and the write holds
+/// only if the child's degree is as read. More than 96 such edges are refused
+/// ([`GraphError::TransactionTooLarge`]): remove some, attach, and add them again.
 // shortcut: concurrent attaches under one parent conflict on its next ordinal; take the ordinal
 // with an atomic counter update first when a parent is written by many at once.
-pub async fn add_edge_indexed<G, GF, F, Fut>(
+pub async fn add_edge_indexed<G, GF, E, EF, F, Fut>(
     edge: &Edge,
     properties: &Properties,
     trees: &Trees,
     index: Option<&PathIndex>,
     get_vertices_fn: G,
+    query_edges_fn: E,
     put_edge_fn: F,
 ) -> Result<(), GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
@@ -431,14 +450,20 @@ where
     };
     let attach = match roles.is_empty() {
         true => Vec::new(),
-        false => attaching(edge, &roles, index, &read)?,
+        false => attaching(edge, &roles, index, &read, &query_edges_fn).await?,
     };
     let indexed = match declared {
         true => Some(indexed_edge(edge, &read, &attach)?),
         false => None,
     };
-    // The two edge items and two vertex updates, plus one closure item per ancestor.
-    let operations = 4 + attach.iter().map(|a| a.closure.len()).sum::<usize>();
+    // The two edge items and two vertex updates, plus one closure item per ancestor and one
+    // update per out-edge of the child given its keys.
+    let reindexed = attach
+        .iter()
+        .flat_map(|a| &a.reindex)
+        .map(|r| r.edges.len());
+    let closure = attach.iter().map(|a| a.closure.len());
+    let operations = 4 + closure.sum::<usize>() + reindexed.sum::<usize>();
     if !attach.is_empty() && operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
@@ -479,22 +504,27 @@ where
     F: FnOnce(EdgeDelete) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
-    remove_edge_indexed(edge, trees, None, get_vertices_fn, delete_edge_fn).await
+    let no_edges = |_| std::future::ready(Ok(Vec::new()));
+    remove_edge_indexed(edge, trees, None, get_vertices_fn, no_edges, delete_edge_fn).await
 }
 
 /// [`remove_edge`] where the tree `index` names is indexed by path: a detach there removes the
 /// child's index keys with its ancestors. The parent's next ordinal stays, so the path is not
-/// given to another child.
-pub async fn remove_edge_indexed<G, GF, F, Fut>(
+/// given to another child. When `index` declares edge labels, the child's out-edges of those
+/// labels lose their keys in the same transaction, read and guarded as in [`add_edge_indexed`].
+pub async fn remove_edge_indexed<G, GF, E, EF, F, Fut>(
     edge: &Edge,
     trees: &Trees,
     index: Option<&PathIndex>,
     get_vertices_fn: G,
+    query_edges_fn: E,
     delete_edge_fn: F,
 ) -> Result<(), GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     F: FnOnce(EdgeDelete) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
@@ -502,8 +532,18 @@ where
     let roles = tree_roles(edge, trees);
     let (detach, stay) = match roles.is_empty() {
         true => (Vec::new(), Vec::new()),
-        false => detaching(&roles, index, get_vertices_fn).await?,
+        false => detaching(edge, &roles, index, get_vertices_fn, &query_edges_fn).await?,
     };
+    // As in an attach; a detach writes no closure item beyond those the attach did.
+    let reindexed = detach
+        .iter()
+        .flat_map(|d| &d.reindex)
+        .map(|r| r.edges.len());
+    let closure = detach.iter().map(|d| d.closure.len());
+    let operations = 4 + closure.sum::<usize>() + reindexed.sum::<usize>();
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
     let write = EdgeDelete {
         delete: delete.clone(),
         degree: degree_changes(edge),
@@ -635,12 +675,17 @@ fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, Graph
 
 /// The attachments of `edge`'s child end under its parent end, one per tree in `roles`, from
 /// the `read` of both vertices; refused if a child has a parent or children there.
-fn attaching(
+async fn attaching<E, EF>(
     edge: &Edge,
     roles: &[(&TreeName, &VertexId, &VertexId)],
     index: Option<&PathIndex>,
     read: &HashMap<Key, Record>,
-) -> Result<Vec<Attach>, GraphError> {
+    query_edges_fn: &E,
+) -> Result<Vec<Attach>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+{
     let record = |id: &VertexId| {
         read.get(&vertex_key(id))
             .ok_or(GraphError::VertexMissing(id.clone()))
@@ -664,9 +709,15 @@ fn attaching(
             .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
         let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
         ancestors.push((*parent).clone());
-        let index = match index.filter(|i| i.tree == *tree) {
-            Some(i) => Some(indexed(i, record(parent)?, &ancestors, &label, child)?),
-            None => None,
+        let (index, reindex) = match index.filter(|i| i.tree == *tree) {
+            Some(i) => {
+                let indexed = indexed(i, record(parent)?, &ancestors, &label, child)?;
+                let keys = Some(&indexed.keys);
+                let reindex = reindexing(i, child, child_record, keys, None, query_edges_fn);
+                let reindex = reindex.await?;
+                (Some(indexed), reindex)
+            }
+            None => (None, None),
         };
         let closure = match index {
             Some(_) => Vec::new(),
@@ -680,6 +731,7 @@ fn attaching(
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             closure,
             index,
+            reindex,
         });
     }
     Ok(attach)
@@ -717,6 +769,47 @@ fn indexed(
     })
 }
 
+/// The out-edges of `child`, as `record`ed, of the labels `index` declares, but `skip`, each
+/// with the keys it gets from the child's `keys` (`None`: it loses them); `None` when the
+/// index declares no edge label. Read strongly, one query per label prefix, none when the child
+/// has no edge item.
+// shortcut: the child's degree as read guards against edges added or removed since, but not
+// against one added and another removed; give edge writes a revision if that ever matters.
+async fn reindexing<E, EF>(
+    index: &PathIndex,
+    child: &VertexId,
+    record: &Record,
+    keys: Option<&IndexKeys>,
+    skip: Option<&Key>,
+    query_edges_fn: &E,
+) -> Result<Option<Reindex>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+{
+    let labels = &index.edge_labels;
+    if labels.is_none() {
+        return Ok(None);
+    }
+    let prefixes = match record.degree {
+        0 => Vec::new(),
+        _ => labels.prefixes(Direction::Out, child),
+    };
+    let found = futures_util::future::try_join_all(prefixes.into_iter().map(query_edges_fn));
+    let mut edges = Vec::new();
+    for item in found.await.map_err(storage)?.into_iter().flatten() {
+        let edge = edge_of(Direction::Out, item.key.clone())?;
+        if labels.contains(&edge.label) && Some(&item.key) != skip {
+            let keys = keys.map(|k| edge_index_keys(k, &edge)).transpose()?;
+            edges.push((item.key, keys));
+        }
+    }
+    Ok(Some(Reindex {
+        degree: record.degree,
+        edges,
+    }))
+}
+
 /// The closure items recording `child`, labelled `label`, below each of its `ancestors`.
 fn closure_items(
     tree: &TreeName,
@@ -733,14 +826,18 @@ fn closure_items(
 /// The detachments of the children in `roles` that hang under their parent through this edge,
 /// and the stays of those that do not, from one read of the children; refused if a child to
 /// detach has children.
-async fn detaching<G, GF>(
+async fn detaching<G, GF, E, EF>(
+    edge: &Edge,
     roles: &[(&TreeName, &VertexId, &VertexId)],
     index: Option<&PathIndex>,
     get_vertices_fn: G,
+    query_edges_fn: &E,
 ) -> Result<(Vec<Detach>, Vec<Stay>), GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
     let children: BTreeSet<&VertexId> = roles.iter().map(|(_, _, child)| *child).collect();
     let keys = children.iter().map(|id| vertex_key(id)).collect();
@@ -778,7 +875,14 @@ where
         }
         let label =
             Label::parse(&record.label).map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
-        let indexed = index.is_some_and(|i| i.tree == **tree);
+        let path_index = index.filter(|i| i.tree == **tree);
+        // The edge removed here is not given keys: it goes.
+        let removed = edge_key(Direction::Out, edge);
+        let reindex = match path_index {
+            Some(i) => reindexing(i, child, record, None, Some(&removed), query_edges_fn).await?,
+            None => None,
+        };
+        let indexed = path_index.is_some();
         detach.push(Detach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
@@ -790,6 +894,7 @@ where
             },
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             indexed,
+            reindex,
         });
     }
     Ok((detach, stay))

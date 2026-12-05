@@ -51,7 +51,7 @@ pub struct OnEdge;
 
 impl Labels {
     /// The sort-key prefixes of `vertex`'s edges in `direction` to query, one per call.
-    fn prefixes(&self, direction: Direction, vertex: &VertexId) -> Vec<Key> {
+    pub(crate) fn prefixes(&self, direction: Direction, vertex: &VertexId) -> Vec<Key> {
         match &self.select {
             Select::All => vec![edge_prefix(direction, vertex, None)],
             Select::AnyOf(labels) => (labels.iter().filter(|label| self.contains(label)))

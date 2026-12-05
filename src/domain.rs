@@ -283,6 +283,11 @@ impl Labels {
         self
     }
 
+    /// Whether the set holds no label for certain: some labels, none of them kept.
+    pub(crate) fn is_none(&self) -> bool {
+        matches!(&self.select, Select::AnyOf(labels) if !labels.iter().any(|l| self.contains(l)))
+    }
+
     /// Whether `label` is one of the set.
     pub fn contains(&self, label: &Label) -> bool {
         let selected = match &self.select {

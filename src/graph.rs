@@ -322,12 +322,13 @@ impl Graph {
         let (edge, properties): (Edge, Properties) =
             (|| Ok((edge(source, label, target)?, keyed(properties)?)))()
                 .map_err(GraphError::Invalid)?;
-        let (get, put) = (
+        let (get, edges, put) = (
             |k| (self.storage.get_vertices)((k, Read::Strong)),
+            |k| (self.storage.query_edges)((k, Read::Strong)),
             |w| (self.storage.put_edge)(w),
         );
-        let index = self.path_index.as_ref();
-        logic::add_edge_indexed(&edge, &properties, &self.trees, index, get, put).await
+        let (trees, index) = (&self.trees, self.path_index.as_ref());
+        logic::add_edge_indexed(&edge, &properties, trees, index, get, edges, put).await
     }
 
     /// Sets (`Some`) or removes (`None`) edge properties, as [`logic::update_edge`].
@@ -352,12 +353,13 @@ impl Graph {
         target: impl Arg<VertexId>,
     ) -> Result<(), GraphError> {
         let edge = edge(source, label, target).map_err(GraphError::Invalid)?;
-        let (get, delete) = (
+        let (get, edges, delete) = (
             |k| (self.storage.get_vertices)((k, Read::Strong)),
+            |k| (self.storage.query_edges)((k, Read::Strong)),
             |w| (self.storage.delete_edge)(w),
         );
         let index = self.path_index.as_ref();
-        logic::remove_edge_indexed(&edge, &self.trees, index, get, delete).await
+        logic::remove_edge_indexed(&edge, &self.trees, index, get, edges, delete).await
     }
 }
 
@@ -1361,6 +1363,7 @@ mod tests {
             &g.trees,
             g.path_index.as_ref(),
             |_| std::future::ready(Ok(stale)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
         )
         .await;
@@ -1401,6 +1404,7 @@ mod tests {
             &g.trees,
             g.path_index.as_ref(),
             |_| std::future::ready(Ok(stale)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
         )
         .await;
@@ -1850,6 +1854,7 @@ mod tests {
             &g.trees,
             g.path_index.as_ref(),
             |_| std::future::ready(Ok(stale)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
         )
         .await;
@@ -1863,6 +1868,173 @@ mod tests {
             .subtree_out_e("org", "weight")
             .edges_with_paths();
         assert_eq!(sourced(found.await.unwrap()), [at("y", "m1", "12")]);
+    }
+
+    /// Given the weighted forest, x outside the tree with a weight edge to m1
+    /// When x is attached under a, then detached, then attached under b
+    /// Then attached under a its edge is found from a with x's path 1012 (after c 1010 and d
+    /// 1011), the attach costing the read of both ends, one strong query of x's weight edges and
+    /// the write; detached it is found from neither, though x still has it; under b it is found
+    /// from b with path 1111 (after f 1110), and no longer from a.
+    #[tokio::test]
+    async fn the_declared_edges_of_a_source_follow_its_attach_and_detach() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let from = async |id: &str| {
+            let found = g.v_unchecked([id]).subtree_out_e("org", "weight");
+            sourced(found.edges_with_paths().await.unwrap())
+        };
+
+        g.add_edge("a", "has", "x", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(calls.take(), [1, 1, 0, 0, 0, 0, 1]);
+        let under_a = [
+            at("a", "m1", "10"),
+            at("c", "m2", "1010"),
+            at("e", "m3", "101010"),
+            at("x", "m1", "1012"),
+        ];
+        assert_eq!(from("a").await, under_a);
+        g.remove_edge("a", "has", "x").await.unwrap();
+        assert_eq!(from("a").await, under_a[..3]);
+        assert_eq!(from("x").await, []);
+        assert_eq!(g.v(["x"]).out_e("weight").count().await, Ok(1));
+        g.add_edge("b", "has", "x", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(
+            from("b").await,
+            [at("f", "m4", "1110"), at("x", "m1", "1111")]
+        );
+        assert_eq!(from("a").await, under_a[..3]);
+    }
+
+    /// Given the weighted forest
+    /// When y, a node with no edge, is attached under a
+    /// Then the attach reads both ends and writes, with no edge query.
+    #[tokio::test]
+    async fn attaching_a_vertex_without_edges_queries_none() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        g.add_vertex("y", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        calls.take();
+
+        g.add_edge("a", "has", "y", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(calls.take(), [0, 1, 0, 0, 0, 0, 1]);
+    }
+
+    /// Given an attach of x under a computed from a read of x
+    /// When x gains a second weight edge after that read
+    /// Then the attach conflicts and writes nothing: x's degree is not as read.
+    #[tokio::test]
+    async fn an_attach_whose_child_gained_an_edge_since_the_read_conflicts() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let keys = vec![
+            crate::keys::vertex_key(&v("a")),
+            crate::keys::vertex_key(&v("x")),
+        ];
+        let stale = (g.storage.get_vertices)((keys, Read::Strong))
+            .await
+            .unwrap();
+        g.add_edge("x", "weight", "m2", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+
+        let late = logic::add_edge_indexed(
+            &edge("a", "has", "x").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |_| std::future::ready(Ok(stale)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        assert_eq!(position(&g, "x").await, crate::keys::Position::default());
+    }
+
+    /// Given z, outside the tree, with weight edges to 97 sensors
+    /// When z is attached under a
+    /// Then it is refused: 4 operations and 97 edge updates exceed 100. With one edge removed
+    /// it attaches (100 operations); given its 97th edge again, its detach is refused alike.
+    #[tokio::test]
+    async fn an_attach_or_detach_with_more_than_96_declared_edges_is_refused() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let none = [] as [(&str, Value); 0];
+        g.add_vertex("z", "node", none.clone()).await.unwrap();
+        for i in 0..97 {
+            let sensor = format!("n{i}");
+            g.add_vertex(sensor.as_str(), "sensor", none.clone())
+                .await
+                .unwrap();
+            g.add_edge("z", "weight", sensor, none.clone())
+                .await
+                .unwrap();
+        }
+
+        let refused = g.add_edge("a", "has", "z", none.clone()).await;
+        assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
+        g.remove_edge("z", "weight", "n96").await.unwrap();
+        g.add_edge("a", "has", "z", none.clone()).await.unwrap();
+        let found = g
+            .v_unchecked(["z"])
+            .subtree_out_e("org", "weight")
+            .count()
+            .await;
+        assert_eq!(found, Ok(96));
+        g.add_edge("z", "weight", "n96", none.clone())
+            .await
+            .unwrap();
+        let refused = g.remove_edge("a", "has", "z").await;
+        assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
+    }
+
+    /// Given a tree "part" whose edges "in" point from child to parent, path-indexed with "in"
+    /// declared as an edge label
+    /// When x is attached in p, then detached
+    /// Then attached, the tree edge itself, an out-edge of the child, carries x's new path 10;
+    /// detached, the edge goes and nothing is indexed.
+    #[tokio::test]
+    async fn a_tree_edge_from_its_child_is_indexed_with_the_new_path() {
+        let part = Tree {
+            edges: Labels::from(Label::parse("in").unwrap()),
+            parent: Parent::Target,
+        };
+        let g = Graph::builder()
+            .storage(Memory::new().storage())
+            .trees(Trees::from([(tree("part"), part)]))
+            .path_index(PathIndex {
+                tree: tree("part"),
+                partition_depth: 0,
+                edge_labels: Labels::from(Label::parse("in").unwrap()),
+            })
+            .build();
+        let none = [] as [(&str, Value); 0];
+        for id in ["p", "x"] {
+            g.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+
+        g.add_edge("x", "in", "p", none.clone()).await.unwrap();
+        let found = g
+            .v_unchecked(["p"])
+            .subtree_out_e("part", "in")
+            .edges_with_paths();
+        assert_eq!(sourced(found.await.unwrap()), [at("x", "p", "10")]);
+        g.remove_edge("x", "in", "p").await.unwrap();
+        let found = g
+            .v_unchecked(["p"])
+            .subtree_out_e("part", "in")
+            .count()
+            .await;
+        assert_eq!(found, Ok(0));
     }
 
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a

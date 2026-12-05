@@ -19,9 +19,10 @@ use aws_sdk_dynamodb::types::{
 use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys, IndexQuery,
-    IndexedEdge, Key, KeyRange, Place, Position, Read, Record, Stay, TreeIndex, TreePath,
-    VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
+    Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem,
+    IndexKeys, IndexQuery, IndexedEdge, Key, KeyRange, Place, Position, Read, Record, Stay,
+    TreeIndex, TreePath, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
+    ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -198,6 +199,10 @@ fn vertex_update(
                 "attribute_not_exists({up}) AND (attribute_not_exists({kids}) OR {kids} = :zero) \
                  AND #label = :l{i}"
             ));
+            if let Some(r) = &a.reindex {
+                conditions.push(format!("{DEGREE} = :ad{i}"));
+                values.insert(format!(":ad{i}"), number(r.degree as i64));
+            }
             values.insert(":zero".into(), number(0));
             values.insert(format!(":l{i}"), AttributeValue::S(a.label.clone()));
             names.insert(LABEL.into(), LABEL.into());
@@ -266,6 +271,10 @@ fn vertex_update(
                 "{up} = :d{i} AND (attribute_not_exists({kids}) OR {kids} = :zero) \
                  AND #label = :dl{i}"
             ));
+            if let Some(r) = &d.reindex {
+                conditions.push(format!("{DEGREE} = :dd{i}"));
+                values.insert(format!(":dd{i}"), number(r.degree as i64));
+            }
             values.insert(":zero".into(), number(0));
             values.insert(format!(":dl{i}"), AttributeValue::S(d.label.clone()));
             names.insert(LABEL.into(), LABEL.into());
@@ -378,11 +387,22 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
     for key in write.attach.iter().flat_map(|a| &a.closure) {
         items.push(put_key(table, key.clone())?);
     }
+    // Each update of an out-edge given keys goes last, so its index tells it apart.
+    let reindexed = items.len();
+    for (key, keys) in write
+        .attach
+        .iter()
+        .flat_map(|a| &a.reindex)
+        .flat_map(|r| &r.edges)
+    {
+        items.push(edge_reindex(table, key, keys.as_ref())?);
+    }
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(i, None) if i < write.degree.len() => {
             StoreError::Missing(write.degree[i].0.clone())
         }
         Refusal::Condition(i, Some(_)) if i < write.degree.len() => StoreError::Conflict,
+        Refusal::Condition(i, _) if i >= reindexed => StoreError::Conflict,
         Refusal::Condition(..) => StoreError::AlreadyExists,
         Refusal::Store(e) => e,
     })
@@ -511,12 +531,49 @@ pub async fn delete_edge(
     for key in write.detach.iter().flat_map(|d| &d.closure) {
         items.push(delete_key(table, key.clone())?);
     }
+    for (key, keys) in write
+        .detach
+        .iter()
+        .flat_map(|d| &d.reindex)
+        .flat_map(|r| &r.edges)
+    {
+        items.push(edge_reindex(table, key, keys.as_ref())?);
+    }
+    // After the deletes and the vertex updates only an out-edge update has a condition.
+    let vertices = 2 + write.degree.len();
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(i, _) if i < 2 => StoreError::Missing(write.delete[i].clone()),
-        Refusal::Condition(i, None) => StoreError::Missing(write.degree[i - 2].0.clone()),
-        Refusal::Condition(_, Some(_)) => StoreError::Conflict,
+        Refusal::Condition(i, None) if i < vertices => {
+            StoreError::Missing(write.degree[i - 2].0.clone())
+        }
+        Refusal::Condition(..) => StoreError::Conflict,
         Refusal::Store(e) => e,
     })
+}
+
+/// Sets an existing out-edge item's keys in the labels index (`Some`) or removes them.
+fn edge_reindex(
+    table: &str,
+    key: &Key,
+    keys: Option<&EdgeIndexKeys>,
+) -> Result<TransactWriteItem, StoreError> {
+    let update = Update::builder()
+        .table_name(table)
+        .set_key(Some(key_item(key.clone())))
+        .condition_expression("attribute_exists(#pk)")
+        .expression_attribute_names("#pk", PK)
+        .expression_attribute_names(LABELS, LABELS)
+        .expression_attribute_names(PATH, PATH);
+    let update = match keys {
+        None => update.update_expression(format!("REMOVE {LABELS}, {PATH}")),
+        Some(keys) => update
+            .update_expression(format!("SET {LABELS} = :l, {PATH} = :p"))
+            .expression_attribute_values(":l", AttributeValue::S(keys.labels.clone()))
+            .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned())),
+    };
+    Ok(TransactWriteItem::builder()
+        .update(update.build().map_err(other)?)
+        .build())
 }
 
 fn prefix_query(client: &Client, table: &str, prefix: Key, read: Read) -> QueryFluentBuilder {

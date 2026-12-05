@@ -9,7 +9,8 @@ use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Indexed,
-    Key, KeyRange, Place, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
+    Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, VertexDelete, VertexUpdate,
+    VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -240,6 +241,12 @@ impl Memory {
             if a.index.as_ref().is_some_and(moved) {
                 return Err(StoreError::Conflict);
             }
+            if a.reindex
+                .as_ref()
+                .is_some_and(|r| !holds(&items, &a.child, r))
+            {
+                return Err(StoreError::Conflict);
+            }
         }
         if let Some(i) = &write.indexed
             && record(&mut items, &i.source).position.keys != i.read
@@ -265,6 +272,7 @@ impl Memory {
                 parent.position.next += 1;
                 record(&mut items, &a.child).position.keys = Some(i.keys);
             }
+            reindexed(&mut items, a.reindex);
             items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
         }
         Ok(())
@@ -298,12 +306,29 @@ impl Memory {
         if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
             return Err(StoreError::Missing(missing.clone()));
         }
+        // DynamoDB refuses a transaction that touches an item twice.
+        let updated = write
+            .detach
+            .iter()
+            .flat_map(|d| &d.reindex)
+            .flat_map(|r| &r.edges);
+        if let Some((twice, _)) = updated.into_iter().find(|(k, _)| write.delete.contains(k)) {
+            return Err(StoreError::Other(format!(
+                "{twice:?} is deleted and updated"
+            )));
+        }
         for d in &write.detach {
             let child = place(&items, &d.child, &d.tree);
             if child.ancestors != d.ancestors || child.children > 0 {
                 return Err(StoreError::Conflict);
             }
             if record(&mut items, &d.child).label != d.label {
+                return Err(StoreError::Conflict);
+            }
+            if d.reindex
+                .as_ref()
+                .is_some_and(|r| !holds(&items, &d.child, r))
+            {
                 return Err(StoreError::Conflict);
             }
         }
@@ -325,6 +350,7 @@ impl Memory {
                 // The next ordinal stays: a path is never given to another vertex.
                 record(&mut items, &d.child).position.keys = None;
             }
+            reindexed(&mut items, d.reindex);
             let parent = &mut record(&mut items, &d.parent).trees;
             parent.entry(d.tree).or_default().children -= 1;
             for k in d.closure {
@@ -358,6 +384,25 @@ fn place(items: &BTreeMap<Key, Item>, key: &Key, tree: &str) -> Place {
     match items.get(key) {
         Some(Item::Vertex(record)) => record.trees.get(tree).cloned().unwrap_or_default(),
         _ => Place::default(),
+    }
+}
+
+/// Whether `child` still counts the edge items it was read with and each edge of `reindex` exists.
+fn holds(items: &BTreeMap<Key, Item>, child: &Key, reindex: &Reindex) -> bool {
+    let degree = match items.get(child) {
+        Some(Item::Vertex(record)) => record.degree,
+        _ => return false,
+    };
+    let edge = |k| matches!(items.get(k), Some(Item::Edge(..)));
+    degree == reindex.degree && reindex.edges.iter().all(|(k, _)| edge(k))
+}
+
+/// Gives each edge of `reindex` its keys in the labels index, or takes them away.
+fn reindexed(items: &mut BTreeMap<Key, Item>, reindex: Option<Reindex>) {
+    for (key, keys) in reindex.into_iter().flat_map(|r| r.edges) {
+        if let Some(Item::Edge(_, slot)) = items.get_mut(&key) {
+            *slot = keys;
+        }
     }
 }
 

@@ -98,6 +98,16 @@ pub struct IndexedEdge {
     pub keys: Option<EdgeIndexKeys>,
 }
 
+/// Part of an [`Attach`] or [`Detach`] in the path-indexed tree whose index declares edge
+/// labels: the child still counts `degree` edge items as read, and each of its out-edge items
+/// of those labels in `edges` still exists and gets its keys in the labels index (`Some`) or
+/// loses them (`None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reindex {
+    pub degree: u64,
+    pub edges: Vec<(Key, Option<EdgeIndexKeys>)>,
+}
+
 /// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
 /// path (`above`, `None` for a root) and `next` as read, which must both still hold; `next`
 /// then moves on by one.
@@ -151,6 +161,8 @@ pub struct Attach {
     pub closure: Vec<Key>,
     /// Set in the path-indexed tree, which has no closure items.
     pub index: Option<Indexed>,
+    /// Set in the path-indexed tree when its index declares edge labels.
+    pub reindex: Option<Reindex>,
 }
 
 /// One atomic write: both `keys` exist, and on each the properties in `changes` are set
@@ -185,6 +197,8 @@ pub struct Detach {
     pub closure: Vec<Key>,
     /// In the path-indexed tree: the child's index keys go too.
     pub indexed: bool,
+    /// Set in the path-indexed tree when its index declares edge labels.
+    pub reindex: Option<Reindex>,
 }
 
 /// Part of an edge delete: `child` was read not hanging under the edge in `tree`, so it stays

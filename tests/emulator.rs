@@ -2152,9 +2152,19 @@ fn org_index() -> PathIndex {
 async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
     unthrottled(async || {
         let read = |keys| get_vertices(client, table, keys, Read::Strong);
+        let edges = |k| query_edges(client, table, k, Read::Strong);
         let write = |w| put_edge(client, table, w);
         let (trees, index) = (org_tree(), org_index());
-        add_edge_indexed(e, &Properties::new(), &trees, Some(&index), read, write).await
+        add_edge_indexed(
+            e,
+            &Properties::new(),
+            &trees,
+            Some(&index),
+            read,
+            edges,
+            write,
+        )
+        .await
     })
     .await
 }
@@ -2162,8 +2172,10 @@ async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
 async fn detach_path(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
     unthrottled(async || {
         let read = |keys| get_vertices(client, table, keys, Read::Strong);
+        let edges = |k| query_edges(client, table, k, Read::Strong);
         let write = |w| delete_edge(client, table, w);
-        remove_edge_indexed(e, &org_tree(), Some(&org_index()), read, write).await
+        let (trees, index) = (org_tree(), org_index());
+        remove_edge_indexed(e, &trees, Some(&index), read, edges, write).await
     })
     .await
 }
@@ -2255,6 +2267,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         &org_tree(),
         Some(&org_index()),
         |_| std::future::ready(Ok(stale)),
+        |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
     )
     .await;
@@ -2275,6 +2288,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         &org_tree(),
         Some(&org_index()),
         |_| std::future::ready(Ok(stale)),
+        |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
     )
     .await;
@@ -2388,6 +2402,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
         &org_tree(),
         Some(&weighted),
         |_| std::future::ready(Ok(stale)),
+        |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
     )
     .await;
@@ -2400,6 +2415,126 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     .await
     .unwrap();
     assert_eq!(sources(&from("zeta").await), [at("zeta", "11")]);
+}
+
+/// Given acme over north, one index partition per child of a root, in DynamoDB, the index
+/// declaring "weight", and m1 and hall outside the tree with weight edges to zeta
+/// When m1 is attached under north, then detached, and hall attached under north from a read
+/// made before hall gained a second weight edge
+/// Then attached, m1's edge is read from north with m1's path 1010; detached, from neither
+/// north nor m1; hall's stale attach conflicts and writes nothing.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn declared_edges_follow_their_source_in_dynamodb() {
+    let (client, table) = plant("edge-reindex").await;
+    let weighted = PathIndex {
+        edge_labels: Labels::from(Label::parse("weight").unwrap()),
+        ..org_index()
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(weighted.clone())
+        .build();
+    let none = [] as [(&str, Value); 0];
+    let add = async |source: &str, label: &str, target: &str| {
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+    };
+    for (source, label, target) in [
+        ("acme", "has_site", "north"),
+        ("m1", "weight", "zeta"),
+        ("hall", "weight", "zeta"),
+    ] {
+        add(source, label, target).await.unwrap();
+    }
+    let from = async |id: &str| {
+        let found = g.v_unchecked([ns(id)]).subtree_out_e("org", "weight");
+        let found = found.edges_with_paths().await.unwrap().into_iter();
+        let found = found.map(|(e, path)| (e.edge.source, path.map(|p| p.as_str().to_owned())));
+        found.collect::<Vec<_>>()
+    };
+
+    add("north", "has_sensor", "m1").await.unwrap();
+    assert_eq!(from("north").await, [(v("m1"), Some("1010".to_owned()))]);
+    unthrottled(async || g.remove_edge(ns("north"), "has_sensor", ns("m1")).await)
+        .await
+        .unwrap();
+    assert_eq!(from("north").await, []);
+    assert_eq!(from("m1").await, []);
+
+    let stale_keys = vec![vertex_key(&v("north")), vertex_key(&v("hall"))];
+    let stale = get_vertices(&client, &table, stale_keys, Read::Strong)
+        .await
+        .unwrap();
+    add("hall", "weight", "m1").await.unwrap();
+    let late = add_edge_indexed(
+        &edge("north", "has_building", "hall"),
+        &Properties::new(),
+        &org_tree(),
+        Some(&weighted),
+        |_| std::future::ready(Ok(stale)),
+        |k| query_edges(&client, &table, k, Read::Strong),
+        |w| put_edge(&client, &table, w),
+    )
+    .await;
+    assert_eq!(late, Err(GraphError::Conflict));
+    assert_eq!(position(&client, &table, "hall").await, Position::default());
+}
+
+/// Given a tree "part" whose edges "part_of" point from child to parent in DynamoDB, indexed by
+/// path with "part_of" declared as an edge label
+/// When hall is attached in north, then detached
+/// Then attached, the tree edge itself carries hall's new path 10; the detach, which deletes
+/// that edge, does not also update it, and leaves nothing indexed.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
+    let (client, table) = plant("edge-child").await;
+    let part = TreeName::parse("part").unwrap();
+    let part_of = Label::parse("part_of").unwrap();
+    let tree = Tree {
+        edges: Labels::from(part_of.clone()),
+        parent: Parent::Target,
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(Trees::from([(part.clone(), tree)]))
+        .path_index(PathIndex {
+            tree: part,
+            partition_depth: 0,
+            edge_labels: Labels::from(part_of),
+        })
+        .build();
+    let none = [] as [(&str, Value); 0];
+
+    unthrottled(async || {
+        g.add_edge(ns("hall"), "part_of", ns("north"), none.clone())
+            .await
+    })
+    .await
+    .unwrap();
+    let found = g
+        .v_unchecked([ns("north")])
+        .subtree_out_e("part", "part_of");
+    let found = found.edges_with_paths().await.unwrap();
+    let found: Vec<_> = (found.into_iter())
+        .map(|(e, path)| (e.edge, path.map(|p| p.as_str().to_owned())))
+        .collect();
+    assert_eq!(
+        found,
+        [(edge("hall", "part_of", "north"), Some("10".to_owned()))]
+    );
+    unthrottled(async || g.remove_edge(ns("hall"), "part_of", ns("north")).await)
+        .await
+        .unwrap();
+    let found = g
+        .v_unchecked([ns("north")])
+        .subtree_out_e("part", "part_of");
+    assert_eq!(found.count().await, Ok(0));
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with
