@@ -365,7 +365,7 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
 /// Adds `edge` with `properties` between two existing vertices, counting it in their degrees.
 /// Both edge items carry the properties. `put_edge_fn` must apply the write atomically:
 /// `StoreError::Missing` if a `degree` key is absent, else `StoreError::Conflict` if an
-/// `attach` no longer holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing
+/// `attach` or `indexed` no longer holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing
 /// is written in any case.
 ///
 /// An edge of a tree that `trees` declares attaches its child end under its parent end there,
@@ -444,9 +444,10 @@ where
         return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
     }
     let declared = index.is_some_and(|i| i.edge_labels.contains(&edge.label));
-    let read = match roles.is_empty() && !declared {
-        true => HashMap::new(),
-        false => read_ends(edge, get_vertices_fn).await?,
+    let read = match (roles.is_empty(), declared) {
+        (true, false) => HashMap::new(),
+        // Outside any tree only the source's place is needed.
+        (source_only, _) => read_ends(edge, source_only, get_vertices_fn).await?,
     };
     let attach = match roles.is_empty() {
         true => Vec::new(),
@@ -463,6 +464,8 @@ where
         .flat_map(|a| &a.reindex)
         .map(|r| r.edges.len());
     let closure = attach.iter().map(|a| a.closure.len());
+    // shortcut: a child with more than 96 declared out-edges cannot be attached or detached, as
+    // its edges follow it in one transaction; split the re-index into steps if one ever must.
     let operations = 4 + closure.sum::<usize>() + reindexed.sum::<usize>();
     if !attach.is_empty() && operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
@@ -627,17 +630,21 @@ fn ancestors_in(
         .collect()
 }
 
-/// Both ends of `edge` that exist, read in one call (a self-loop's vertex once).
+/// Both ends of `edge` that exist, or its source alone, read in one call (a self-loop's
+/// vertex once).
 async fn read_ends<G, GF>(
     edge: &Edge,
+    source_only: bool,
     get_vertices_fn: G,
 ) -> Result<HashMap<Key, Record>, GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
-    let mut keys = vec![vertex_key(&edge.source), vertex_key(&edge.target)];
-    keys.dedup();
+    let mut keys = vec![vertex_key(&edge.source)];
+    if !source_only && edge.target != edge.source {
+        keys.push(vertex_key(&edge.target));
+    }
     Ok(get_vertices_fn(keys)
         .await
         .map_err(storage)?

@@ -652,7 +652,7 @@ impl<At> Traversal<At> {
 impl<At> Traversal<At> {
     /// This traversal with the tree steps of the path-indexed tree `index` names, if any, set
     /// to read its indexes. Without it `descendants` reads closure items, which a path-indexed
-    /// tree has none of, and `children` is refused.
+    /// tree has none of, and `children` and `subtree_out_e` are refused.
     pub fn indexed(mut self, index: Option<&PathIndex>) -> Self {
         let Some(index) = index else {
             return self;

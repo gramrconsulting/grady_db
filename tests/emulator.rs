@@ -23,7 +23,8 @@ use grady_db::dynamodb::{
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
     EdgeItem, EdgeWrite, IndexQuery, Key, Place, Position, Read, TreeIndex, VertexDelete,
-    VertexUpdate, closure_prefix, edge_key, edge_partition, escape, range_key, vertex_key,
+    VertexUpdate, closure_prefix, edge_key, edge_partition, edge_prefix, escape, range_key,
+    vertex_key,
 };
 use grady_db::logic::{
     GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
@@ -2535,6 +2536,79 @@ async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
         .v_unchecked([ns("north")])
         .subtree_out_e("part", "part_of");
     assert_eq!(found.count().await, Ok(0));
+}
+
+/// Given hall outside the tree with a weight edge to zeta in DynamoDB, the index declaring
+/// "weight", and an attach of hall under north, later its detach, each computed from reads of
+/// hall and its edges
+/// When hall's weight edge is swapped for another after the read, so its degree is as read
+/// Then each conflicts and writes nothing: the update of the edge it would re-index fails.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
+    let (client, table) = plant("edge-swap").await;
+    let weighted = PathIndex {
+        edge_labels: Labels::from(Label::parse("weight").unwrap()),
+        ..org_index()
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(weighted.clone())
+        .build();
+    let none = [] as [(&str, Value); 0];
+    let add = async |source: &str, label: &str, target: &str| {
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+    };
+    let remove = async |source: &str, label: &str, target: &str| {
+        unthrottled(async || g.remove_edge(ns(source), label, ns(target)).await).await
+    };
+    add("acme", "has_site", "north").await.unwrap();
+    add("hall", "weight", "zeta").await.unwrap();
+    let stale = async |ids: &[&str]| {
+        let keys = ids.iter().map(|id| vertex_key(&v(id))).collect();
+        let read = get_vertices(&client, &table, keys, Read::Strong);
+        let prefix = edge_prefix(Direction::Out, &v("hall"), None);
+        let edges = query_edges(&client, &table, prefix, Read::Strong);
+        (read.await.unwrap(), edges.await.unwrap())
+    };
+    let building = edge("north", "has_building", "hall");
+
+    let (read, edges) = stale(&["north", "hall"]).await;
+    remove("hall", "weight", "zeta").await.unwrap();
+    add("hall", "weight", "m1").await.unwrap();
+    let late = add_edge_indexed(
+        &building,
+        &Properties::new(),
+        &org_tree(),
+        Some(&weighted),
+        |_| std::future::ready(Ok(read)),
+        |_| std::future::ready(Ok(edges.clone())),
+        |w| put_edge(&client, &table, w),
+    )
+    .await;
+    assert_eq!(late, Err(GraphError::Conflict));
+    assert_eq!(position(&client, &table, "hall").await, Position::default());
+
+    add("north", "has_building", "hall").await.unwrap();
+    let (read, edges) = stale(&["hall"]).await;
+    remove("hall", "weight", "m1").await.unwrap();
+    add("hall", "weight", "zeta").await.unwrap();
+    let late = remove_edge_indexed(
+        &building,
+        &org_tree(),
+        Some(&weighted),
+        |_| std::future::ready(Ok(read)),
+        |_| std::future::ready(Ok(edges.clone())),
+        |w| delete_edge(&client, &table, w),
+    )
+    .await;
+    assert_eq!(late, Err(GraphError::Conflict));
+    assert_eq!(path_of(&client, &table, "hall").await, "1010");
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with

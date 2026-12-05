@@ -348,7 +348,8 @@ fn vertex_update(
 
 /// Applies an edge write in one transaction, each vertex's degree and tree changes in one
 /// update. Nothing is written when it is refused: `Missing` if a `degree` key is absent, else
-/// `Conflict` if an `attach` no longer holds, else `AlreadyExists` if a `put` key exists.
+/// `Conflict` if an `attach` or `indexed` no longer holds, else `AlreadyExists` if a `put` key
+/// exists.
 pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<(), StoreError> {
     // The vertex updates go first, so a missing vertex is the first failure reported.
     let mut items = Vec::new();
@@ -605,7 +606,8 @@ pub async fn query_prefix(
 }
 
 /// Every vertex a tree index holds in the partition whose sort key starts with the prefix, with
-/// its label, properties and path, across all pages. A GSI read: eventually consistent only.
+/// its label, properties and path, or for `TreeIndex::Edges` every out-edge item with its
+/// properties and its source's path, across all pages. A GSI read: eventually consistent only.
 /// The table needs the GSIs `subtree` (`#sub`, `#path`), `labels` (`#lab`, `#path`) and
 /// `children` (`#kid`, `#sib`), each projecting every attribute.
 pub async fn query_index(

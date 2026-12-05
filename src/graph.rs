@@ -46,8 +46,9 @@ pub struct Storage {
     /// The keys under a prefix: equality-index starts and `descendants` (`dynamodb::query_prefix`).
     #[builder(setter(transform = |f: impl Fn(Key) -> Stored<Vec<Key>> + Send + Sync + 'static| Box::new(f) as Port<Key, Vec<Key>>))]
     pub query_prefix: Port<Key, Vec<Key>>,
-    /// The vertices of a tree index under a prefix, with label and properties: the tree steps of
-    /// a path-indexed tree (`dynamodb::query_index`).
+    /// The vertices of a tree index under a prefix, with label and properties, or the declared
+    /// out-edges in the labels index, with their sources' paths: the tree steps of a
+    /// path-indexed tree (`dynamodb::query_index`).
     #[builder(setter(transform = |f: impl Fn(IndexQuery) -> Stored<Vec<IndexItem>> + Send + Sync + 'static| Box::new(f) as Port<IndexQuery, Vec<IndexItem>>))]
     pub query_index: Port<IndexQuery, Vec<IndexItem>>,
     /// The keys in a range: range-index starts (`dynamodb::query_range`).
@@ -2037,6 +2038,64 @@ mod tests {
         assert_eq!(found, Ok(0));
     }
 
+    /// Given an attach of x under a, and later its detach, each computed from reads of x and of
+    /// its weight edges
+    /// When one weight edge of x is swapped for another after the read, so its degree is as read
+    /// Then each conflicts and writes nothing: an edge it would re-index is gone.
+    #[tokio::test]
+    async fn an_attach_or_detach_whose_child_swapped_an_edge_since_the_read_conflicts() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let none = [] as [(&str, Value); 0];
+        let stale = async |ids: &[&str]| {
+            let keys = ids
+                .iter()
+                .map(|id| crate::keys::vertex_key(&v(id)))
+                .collect();
+            let read = (g.storage.get_vertices)((keys, Read::Strong))
+                .await
+                .unwrap();
+            let prefix = crate::keys::edge_prefix(crate::domain::Direction::Out, &v("x"), None);
+            let edges = (g.storage.query_edges)((prefix, Read::Strong))
+                .await
+                .unwrap();
+            (read, edges)
+        };
+        let has = edge("a", "has", "x").unwrap();
+
+        let (read, edges) = stale(&["a", "x"]).await;
+        g.remove_edge("x", "weight", "m1").await.unwrap();
+        g.add_edge("x", "weight", "m2", none.clone()).await.unwrap();
+        let late = logic::add_edge_indexed(
+            &has,
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |_| std::future::ready(Ok(read)),
+            |_| std::future::ready(Ok(edges.clone())),
+            |w| (g.storage.put_edge)(w),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        assert_eq!(position(&g, "x").await, crate::keys::Position::default());
+
+        g.add_edge("a", "has", "x", none.clone()).await.unwrap();
+        let (read, edges) = stale(&["x"]).await;
+        g.remove_edge("x", "weight", "m2").await.unwrap();
+        g.add_edge("x", "weight", "m3", none.clone()).await.unwrap();
+        let late = logic::remove_edge_indexed(
+            &has,
+            &g.trees,
+            g.path_index.as_ref(),
+            |_| std::future::ready(Ok(read)),
+            |_| std::future::ready(Ok(edges.clone())),
+            |w| (g.storage.delete_edge)(w),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        assert_eq!(path_of(&g, "x").await, "1012");
+    }
+
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a
     /// replica that has not caught up yet.
     fn lagging(live: &Memory, behind: &Memory) -> Storage {
@@ -2957,6 +3016,7 @@ mod tests {
         assert_send(on_vertices().ids());
         assert_send(on_vertices().vertices());
         assert_send(on_edges().edges());
+        assert_send(g.v(["a"]).subtree_out_e("t", "w").edges_with_paths());
         assert_send(on_vertices().paths());
         assert_send(on_edges().paths());
         assert_send(on_vertices().count());
