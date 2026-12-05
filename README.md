@@ -1,6 +1,6 @@
 # grady_db
 
-`grady_db` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
+`grady_db` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, children, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. One hierarchy per table can be indexed by path on three GSIs, so a subtree comes back with its vertices' properties in one query, at any size. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
 
 ## Getting started
 
@@ -26,6 +26,26 @@ aws dynamodb create-table --table-name graph \
   --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
   --billing-mode PAY_PER_REQUEST
 ```
+
+With a tree indexed by path, add its three GSIs (all keys strings; `path` is projected only where it is not the sort key):
+
+```sh
+aws dynamodb create-table --table-name graph \
+  --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+    AttributeName=sub,AttributeType=S AttributeName=lab,AttributeType=S \
+    AttributeName=kid,AttributeType=S AttributeName=sib,AttributeType=S AttributeName=path,AttributeType=S \
+  --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
+  --billing-mode PAY_PER_REQUEST \
+  --global-secondary-indexes '[
+    {"IndexName":"subtree","KeySchema":[{"AttributeName":"sub","KeyType":"HASH"},{"AttributeName":"path","KeyType":"RANGE"}],
+     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["label","props"]}},
+    {"IndexName":"labels","KeySchema":[{"AttributeName":"lab","KeyType":"HASH"},{"AttributeName":"path","KeyType":"RANGE"}],
+     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["label","props"]}},
+    {"IndexName":"children","KeySchema":[{"AttributeName":"kid","KeyType":"HASH"},{"AttributeName":"sib","KeyType":"RANGE"}],
+     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["label","props","path"]}}]'
+```
+
+An existing table gets them with `update-table`, one GSI at a time (DynamoDB creates one per request). With CloudFormation, add one per stack update, and not through a CDK hotswap deploy, which creates the index without recording it in the stack.
 
 ### The graph handle
 
@@ -216,7 +236,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Declared trees
 
-When some edges form a hierarchy (site, building, meter, sensor), declare them as a tree in the handle's `Trees`. The library then keeps each vertex's ancestor list on the vertex and one closure item per (ancestor, descendant) pair, so "all ancestors" costs one vertex read and "all descendants, of any depth" one query.
+When some edges form a hierarchy (site, building, meter, sensor), declare them as a tree in the handle's `Trees`. The library keeps each vertex's ancestor list on the vertex, so "all ancestors" costs one vertex read, and indexes the tree one of two ways:
+
+| | Closure items (the default) | Indexed by path (one tree a table) |
+|---|---|---|
+| What is stored | one key-only item per (ancestor, descendant) pair | a path on each vertex and one entry in each of three GSIs |
+| Descendants | one query for the ids, then the vertices in batches of 100 | one query with the vertices' labels and properties |
+| Children | a hop over the tree edges, then the vertices | `children`: one query with labels and properties |
+| Consistency of those reads | can be strongly consistent | eventually consistent only (GSIs) |
+| Attach | 4 + depth operations, at most 96 levels | 4 operations at any depth |
+| Load cost, 100,000 vertices* | 23.9 write units a vertex | 12.0 write units a vertex |
+| Subtree of 30,000 vertices* | 15,155 read units, 303 requests | 431 read units, 17 requests |
+| A property write | 2 write units | 5 (the three index entries) |
+| Several hierarchies over the same vertices | yes, one declaration each | one tree only; the others as closure trees |
+
+\* Measured locally on synthetic trees with small properties ([docs/tree-index-proposal.md](docs/tree-index-proposal.md)); with 1 KB of properties the read gain is 4 times rather than 35.
+
+Use the path index for the containment hierarchy that is read by subtree; keep closure items where a strongly consistent subtree read is needed or for a second hierarchy over the same vertices.
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
@@ -257,7 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### A tree indexed by path
 
-One declared tree of a table can be indexed by path instead of closure items: name it in the handle's `path_index`. Each vertex then carries its path below its root, and three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards.
+Name the tree in the handle's `path_index`. Each vertex then carries its path below its root (one short component per level: its ordinal among its parent's children), and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` work as in any tree.
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, PathIndex, Properties, Tree, TreeName, Trees};
@@ -292,8 +328,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
 - An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level while a parent has had at most 36 children.
 - Children of one parent attached at the same time conflict (`Conflict`): retry.
-- `partition_depth` sets how the subtree and label indexes are partitioned: every vertex that many levels below a root shares a partition with all below it. A read from a vertex at that depth is one round trip (its read and one query, together); from below it one query more; from above it, one query per level down to it and one per partition. With several roots (one per tenant), 0 gives each its own partition.
-- A table written with the tree as a closure tree is not converted: there is no backfill.
+- `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
+  - From a vertex at that depth, `descendants` is one round trip: the vertex's read and the query of its partition run together.
+  - From a vertex below it, one query more; from above it, one query per level down to it and one per partition, in parallel.
+  - With one root per tenant, 0 gives each tenant its own partition. With one shared root above the tenants, set the depth of the tenant (2 for root, partner, company).
+  - A partition is one DynamoDB partition key: a very large subtree under one head can throttle. Changing the depth means rewriting every vertex's keys.
+- Children of one parent attached at the same time conflict (`Conflict`), as each takes the parent's next ordinal: retry, or attach the children of one parent one after another.
+- A table written with the tree as a closure tree is not converted: there is no backfill. Write the tree again, top-down.
 
 
 ### Traversals
@@ -525,7 +566,9 @@ Traversals:
 - Vertex filters, `order` and the terminals that need properties read vertices in batches of up to 100. Each vertex is read at most once per traversal run.
 - Edges arrive with their properties: edge filters and `*_v` steps cost nothing.
 - Index starts are one query and read no vertex. `v` reads its ids; `v_unchecked` reads nothing.
-- `ancestors` costs the vertex read only; `descendants` one query per distinct start, at any depth.
+- `ancestors` costs the vertex read only.
+- `descendants` of a closure tree: one query per distinct start, at any depth; the vertices are read afterwards if a step needs them. Of the path-indexed tree: see [A tree indexed by path](#a-tree-indexed-by-path); the vertices come with the query.
+- `children` (path-indexed tree only): one query per distinct start, with the vertices.
 - At most 16 requests are in flight at once.
 
 Write amplification:
@@ -537,12 +580,12 @@ Write amplification:
 ## Limits and known gaps
 
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
-- **Transactions.** A DynamoDB transaction holds at most 100 operations. This limits tree depth (96 levels below the root) and the size of one `update_vertex` with many indexed keys (`TransactionTooLarge`), and it rules out cascading deletes.
+- **Transactions.** A DynamoDB transaction holds at most 100 operations. This limits the depth of a closure tree (96 levels below the root; a path-indexed tree is limited by its 1,024-byte path instead) and the size of one `update_vertex` with many indexed keys (`TransactionTooLarge`), and it rules out cascading deletes.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
-- **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, and all descendants of one ancestor are each one partition. A popular value or a big hub can throttle: attaching 1,200 leaves under one hub throttled a new table.
+- **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one ancestor (closure tree) or of one partition head (path index), and all children of one parent are each one partition. A popular value or a big hub can throttle: attaching 1,200 leaves under one hub throttled a new table.
 - **No backfill.** Indexes and trees know only what was written while they were declared. Pass the same declarations everywhere.
 - **Int vs float.** Integers and floats are separate types: predicates and indexes never match one against the other.
-- **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
+- **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. Tree reads through the path index cannot be made strongly consistent at all. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
 - **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
 
 ## Development
@@ -553,9 +596,11 @@ emulator/start.sh                            # AWS Emulator in Docker on 127.0.0
 emulator/test.sh                             # every test, including the adapter tests against the emulator
 emulator/test-aws.sh <profile> <region>      # the adapter tests against real DynamoDB
 emulator/test.sh --test hierarchy            # the hierarchy import test (needs a local snapshot)
+cargo run --release --example scale -- path load 10000   # a local scale run (see docs/testing.md)
 ```
 
 - [docs/testing.md](docs/testing.md): emulator setup, the shared test table, real DynamoDB runs and the hierarchy import test.
 - [docs/design.md](docs/design.md): the design decisions and their reasons.
 - [docs/storage-layout.md](docs/storage-layout.md): item kinds, key formats and what each write contains.
 - [docs/traversal.md](docs/traversal.md): the traversal language reference.
+- [docs/tree-index-proposal.md](docs/tree-index-proposal.md): why a tree can be indexed by path, and what the two index kinds cost, measured with `examples/scale.rs` on a local store (up to 1,000,000 vertices).
