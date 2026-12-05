@@ -1095,8 +1095,8 @@ mod tests {
         writes: AtomicUsize,
         /// Tree index queries; not part of `take`.
         index: AtomicUsize,
-        /// Re-index writes after an attach or detach; not part of `take`.
-        reindexes: AtomicUsize,
+        /// The edge count of each re-index write; not part of `take`.
+        reindexed: std::sync::Mutex<Vec<usize>>,
     }
 
     impl Calls {
@@ -1112,6 +1112,11 @@ mod tests {
                 &self.writes,
             ]
             .map(|count| count.swap(0, SeqCst))
+        }
+
+        /// The edge counts of the re-index writes so far, then none.
+        fn reindexed(&self) -> Vec<usize> {
+            std::mem::take(&mut self.reindexed.lock().unwrap())
         }
     }
 
@@ -1148,7 +1153,13 @@ mod tests {
             put_edge: counting(s.put_edge, calls, |c| &c.writes),
             update_edge: counting(s.update_edge, calls, |c| &c.writes),
             delete_edge: counting(s.delete_edge, calls, |c| &c.writes),
-            reindex_edges: counting(s.reindex_edges, calls, |c| &c.reindexes),
+            reindex_edges: {
+                let (port, calls) = (s.reindex_edges, calls.clone());
+                Box::new(move |w: EdgeReindex| {
+                    calls.reindexed.lock().unwrap().push(w.edges.len());
+                    port(w)
+                })
+            },
         }
     }
 
@@ -2023,14 +2034,14 @@ mod tests {
     /// When z is attached under a, then detached
     /// Then attached, all 250 edges are found from z at z's path 1012 (after c 1010 and d 1011)
     /// and from a beside a's, c's and e's; the attach read both ends, queried z's weight edges
-    /// once and wrote once with 96 edges, then re-indexed the other 154 in 2 writes (99 and 55).
+    /// once and wrote once with 96 edges, then re-indexed the other 154 in writes of 99 and 55.
     /// Detached, none is found from a or z, for the same calls; z keeps its 250 edges.
     #[tokio::test]
     async fn a_vertex_with_250_declared_edges_attaches_and_detaches() {
         let calls = Arc::new(Calls::default());
         let g = weighted(&calls).await;
         fanned(&g, 250).await;
-        let spent = || (calls.take(), calls.reindexes.swap(0, SeqCst));
+        let spent = || (calls.take(), calls.reindexed());
         spent();
         let none = [] as [(&str, Value); 0];
         let own = [
@@ -2040,31 +2051,53 @@ mod tests {
         ];
 
         g.add_edge("a", "has", "z", none.clone()).await.unwrap();
-        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], 2));
+        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], vec![99, 55]));
         assert_eq!(weights_from(&g, "z").await, fanned_at(250, "1012"));
         let mut under_a = fanned_at(250, "1012");
         under_a.extend(own.clone());
         assert_eq!(weights_from(&g, "a").await, sorted(under_a));
         spent();
         g.remove_edge("a", "has", "z").await.unwrap();
-        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], 2));
+        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], vec![99, 55]));
         assert_eq!(weights_from(&g, "a").await, own);
         assert_eq!(weights_from(&g, "z").await, []);
         assert_eq!(g.v(["z"]).out_e("weight").count().await, Ok(250));
+    }
+
+    /// Given z with weight edges to 96 sensors, and in another graph to 97
+    /// When z is attached under a in each, then detached
+    /// Then with 96 every edge goes in the attach's and the detach's transaction and no
+    /// re-index write follows; with 97 one follows each, holding the last edge.
+    #[tokio::test]
+    async fn the_edges_beyond_96_follow_the_transaction() {
+        for (count, follow) in [(96, vec![]), (97, vec![1])] {
+            let calls = Arc::new(Calls::default());
+            let g = weighted(&calls).await;
+            fanned(&g, count).await;
+            calls.reindexed();
+            let none = [] as [(&str, Value); 0];
+
+            g.add_edge("a", "has", "z", none.clone()).await.unwrap();
+            assert_eq!(calls.reindexed(), follow);
+            assert_eq!(weights_from(&g, "z").await, fanned_at(count, "1012"));
+            g.remove_edge("a", "has", "z").await.unwrap();
+            assert_eq!(calls.reindexed(), follow);
+            assert_eq!(weights_from(&g, "z").await, []);
+        }
     }
 
     /// Given z with weight edges to 250 sensors, attached under a by a write whose follow-ups
     /// start only after another writer detached z again
     /// When the follow-ups run
     /// Then the attach succeeds, its first follow-up is refused (z moved) and the rest skipped,
-    /// so none of z's edges is left at the attach's path 1012: 1 failed re-index write and the
-    /// detach's own 2.
+    /// so none of z's edges is left at the attach's path 1012: the detach's own re-index writes
+    /// of 99 and 55 edges, then the attach's refused one of 99.
     #[tokio::test]
     async fn a_follow_up_does_not_overwrite_a_source_moved_again() {
         let calls = Arc::new(Calls::default());
         let g = weighted(&calls).await;
         fanned(&g, 250).await;
-        calls.reindexes.swap(0, SeqCst);
+        calls.reindexed();
         let first = std::sync::atomic::AtomicBool::new(true);
         let reindex = |w| async {
             if first.swap(false, SeqCst) {
@@ -2085,7 +2118,7 @@ mod tests {
         )
         .await;
         assert_eq!(attached, Ok(()));
-        assert_eq!(calls.reindexes.swap(0, SeqCst), 3);
+        assert_eq!(calls.reindexed(), [99, 55, 99]);
         assert_eq!(position(&g, "z").await.keys, None);
         let own = [
             at("a", "m1", "10"),
@@ -2098,14 +2131,14 @@ mod tests {
     /// Given z with weight edges to 250 sensors, attached under a by a write whose first
     /// follow-up first lets another writer remove the first edge it carries
     /// When the follow-ups run
-    /// Then the attach succeeds: the chunk refused for the missing edge is written again without
-    /// it (3 re-index writes), and the other 249 edges are found from z at 1012.
+    /// Then the attach succeeds: the chunk of 99 refused for the missing edge is written again
+    /// with 98, then the last 55, and the other 249 edges are found from z at 1012.
     #[tokio::test]
     async fn an_edge_removed_before_its_follow_up_does_not_fail_the_attach() {
         let calls = Arc::new(Calls::default());
         let g = weighted(&calls).await;
         fanned(&g, 250).await;
-        calls.reindexes.swap(0, SeqCst);
+        calls.reindexed();
         let gone = std::sync::Mutex::new(None);
         let reindex = |w: crate::keys::EdgeReindex| async {
             let first = gone.lock().unwrap().is_none();
@@ -2130,7 +2163,7 @@ mod tests {
         )
         .await;
         assert_eq!(attached, Ok(()));
-        assert_eq!(calls.reindexes.swap(0, SeqCst), 3);
+        assert_eq!(calls.reindexed(), [99, 98, 55]);
         let gone = gone.lock().unwrap().clone().unwrap();
         let expected: Vec<_> = (fanned_at(250, "1012").into_iter())
             .filter(|(_, target, _)| *target != gone)
@@ -2143,7 +2176,8 @@ mod tests {
     /// write after the attach is throttled
     /// When the attach returns, and z's out-edges are re-indexed
     /// Then the attach is done but reported as ReindexIncomplete(z, Throttled), with the 96
-    /// edges of its transaction at 1012 and the rest not; the re-index then finds all 250.
+    /// edges of its transaction at 1012 and the rest not; the re-index then writes all 250 in
+    /// writes of 99, 99 and 52, and all are found.
     #[tokio::test]
     async fn a_failed_follow_up_is_reported_and_repaired_by_a_reindex() {
         let calls = Arc::new(Calls::default());
@@ -2167,7 +2201,9 @@ mod tests {
         );
         assert_eq!(path_of(&g, "z").await, "1012");
         assert_eq!(weights_from(&g, "z").await.len(), 96);
+        calls.reindexed();
         g.reindex_out_edges("z").await.unwrap();
+        assert_eq!(calls.reindexed(), [99, 99, 52]);
         assert_eq!(weights_from(&g, "z").await, fanned_at(250, "1012"));
     }
 
@@ -2373,7 +2409,7 @@ mod tests {
         use crate::keys::{EdgeReindex, edge_key};
         let calls = Arc::new(Calls::default());
         let g = weighted(&calls).await;
-        let spent = || (calls.take(), calls.reindexes.swap(0, SeqCst));
+        let spent = || (calls.take(), calls.reindexed());
         let from = async |id: &str| {
             let found = g.v_unchecked([id]).subtree_out_e("org", "weight");
             sourced(found.edges_with_paths().await.unwrap())
@@ -2400,15 +2436,15 @@ mod tests {
         spent();
 
         assert_eq!(g.reindex_out_edges("a").await, Ok(()));
-        assert_eq!(spent(), ([1, 0, 0, 0, 0, 1, 0], 1));
+        assert_eq!(spent(), ([1, 0, 0, 0, 0, 1, 0], vec![1]));
         assert_eq!(from("a").await, all);
         spent();
         assert_eq!(g.reindex_out_edges("x").await, Ok(()));
-        assert_eq!(spent(), ([1, 0, 0, 0, 0, 1, 0], 1));
+        assert_eq!(spent(), ([1, 0, 0, 0, 0, 1, 0], vec![1]));
         assert_eq!(from("x").await, []);
         spent();
         assert_eq!(g.reindex_out_edges("y").await, Ok(()));
-        assert_eq!(spent(), ([0, 0, 0, 0, 0, 1, 0], 0));
+        assert_eq!(spent(), ([0, 0, 0, 0, 0, 1, 0], vec![]));
         let missing = g.reindex_out_edges("nobody").await;
         assert_eq!(missing, Err(GraphError::VertexMissing(v("nobody"))));
     }

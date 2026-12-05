@@ -2823,19 +2823,20 @@ async fn fanned(test: &str) -> (Client, String, Graph, PathIndex) {
     add_v(&client, &table, &vertex("z", "node", &[]))
         .await
         .unwrap();
-    let sensors = stream::iter(0..250).map(async |i| {
-        let sensor = format!("s{i}");
-        add_v(&client, &table, &vertex(&sensor, "sensor", &[]))
-            .await
-            .unwrap();
+    let added = stream::iter(sensors())
+        .map(async |sensor| add_v(&client, &table, &vertex(&sensor, "sensor", &[])).await);
+    let added = added.buffer_unordered(16).collect::<Vec<_>>().await;
+    assert!(added.iter().all(Result::is_ok));
+    // One after another: each edge's transaction updates z, and DynamoDB cancels transactions
+    // on one item that run at once.
+    for sensor in sensors() {
         unthrottled(async || {
             g.add_edge(ns("z"), "weight", ns(&sensor), none.clone())
                 .await
         })
         .await
         .unwrap();
-    });
-    sensors.buffer_unordered(16).collect::<Vec<_>>().await;
+    }
     (client, table, g, weighted)
 }
 
@@ -2860,15 +2861,15 @@ fn sensors() -> impl Iterator<Item = String> {
 /// Given z with weight edges to 250 sensors in DynamoDB, outside the tree
 /// When z is attached under north (path 10, heading its partition), then detached
 /// Then attached, every edge item carries #lab E#north#weight and #path 1010, z's first child
-/// path, and all 250 are found from z, after 2 re-index writes beside the attach (96 edges in
-/// it, then 99 and 55); detached, no edge item carries either attribute, after 2 again.
+/// path, and all 250 are found from z, the attach holding 96 and re-index writes of 99 and 55
+/// following it; detached, no edge item carries either attribute, after the same writes.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
     let (client, table, g, weighted) = fanned("edge-fan").await;
-    let writes = Cell::new(0);
-    let reindex = |w| {
-        writes.set(writes.get() + 1);
+    let writes = RefCell::new(Vec::new());
+    let reindex = |w: EdgeReindex| {
+        writes.borrow_mut().push(w.edges.len());
         reindex_edges(&client, &table, w)
     };
     let has = edge("north", "has_building", "z");
@@ -2885,7 +2886,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
     )
     .await;
     assert_eq!(attached, Ok(()));
-    assert_eq!(writes.replace(0), 2);
+    assert_eq!(writes.take(), [99, 55]);
     let indexed = (
         Some(format!("E#{}#weight", ns("north"))),
         Some("1010".to_owned()),
@@ -2909,7 +2910,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
     )
     .await;
     assert_eq!(detached, Ok(()));
-    assert_eq!(writes.get(), 2);
+    assert_eq!(writes.take(), [99, 55]);
     let found = fan_index(&client, &table, sensors()).await;
     assert_eq!(found, vec![(None, None); 250]);
 }
