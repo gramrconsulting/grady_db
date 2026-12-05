@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, ParseError, Predicate, Properties,
-    PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, ParseError, PathIndex, Predicate,
+    Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 
 use crate::keys::{
-    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, Record, Stay,
-    VertexDelete, VertexUpdate, VertexWrite, closure_key, edge_from_key, edge_key, edge_prefix,
-    index_key, range_key, vertex_key,
+    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Indexed, Key, MAX_PATH,
+    Record, Stay, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
+    closure_key, edge_from_key, edge_key, edge_prefix, index_key, label_partition, path_component,
+    range_key, subtree_partition, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -72,6 +73,10 @@ pub enum GraphError {
     TreeParentExists(TreeName, VertexId),
     #[error("vertex {1:?} has children in tree {0:?}; only a leaf is attached or detached")]
     TreeHasChildren(TreeName, VertexId),
+    #[error(
+        "the path of the new child would be {0} bytes; a DynamoDB sort key holds at most 1,024"
+    )]
+    PathTooLong(usize),
     #[error("an edge from vertex {1:?} to itself cannot be an edge of tree {0:?}")]
     TreeLoop(TreeName, VertexId),
     #[error("storage: {0}")]
@@ -121,6 +126,7 @@ where
         revision: 0,
         properties: stored(&vertex.properties),
         trees: BTreeMap::new(),
+        position: crate::keys::Position::default(),
     };
     let write = VertexWrite {
         key: vertex_key(&vertex.id),
@@ -360,6 +366,30 @@ where
     F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
+    add_edge_indexed(edge, properties, trees, None, get_vertices_fn, put_edge_fn).await
+}
+
+/// [`add_edge`] where the tree `index` names is indexed by path: an attach there writes no
+/// closure item, so it is 4 operations at any depth. The child gets the parent's path and its
+/// own ordinal, the parent's next ordinal as read; a sibling attached since the read is a
+/// [`GraphError::Conflict`]. A path over 1,024 bytes is refused ([`GraphError::PathTooLong`],
+/// after the read).
+// shortcut: concurrent attaches under one parent conflict on its next ordinal; take the ordinal
+// with an atomic counter update first when a parent is written by many at once.
+pub async fn add_edge_indexed<G, GF, F, Fut>(
+    edge: &Edge,
+    properties: &Properties,
+    trees: &Trees,
+    index: Option<&PathIndex>,
+    get_vertices_fn: G,
+    put_edge_fn: F,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    F: FnOnce(EdgeWrite) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
     let source = vertex_key(&edge.source);
     let roles = tree_roles(edge, trees);
     let attach = match roles.first() {
@@ -367,7 +397,7 @@ where
         Some((tree, ..)) if edge.source == edge.target => {
             return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
         }
-        Some(_) => attaching(edge, &roles, get_vertices_fn).await?,
+        Some(_) => attaching(edge, &roles, index, get_vertices_fn).await?,
     };
     // The two edge items and two vertex updates, plus one closure item per ancestor.
     let operations = 4 + attach.iter().map(|a| a.closure.len()).sum::<usize>();
@@ -410,11 +440,30 @@ where
     F: FnOnce(EdgeDelete) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
+    remove_edge_indexed(edge, trees, None, get_vertices_fn, delete_edge_fn).await
+}
+
+/// [`remove_edge`] where the tree `index` names is indexed by path: a detach there removes the
+/// child's index keys with its ancestors. The parent's next ordinal stays, so the path is not
+/// given to another child.
+pub async fn remove_edge_indexed<G, GF, F, Fut>(
+    edge: &Edge,
+    trees: &Trees,
+    index: Option<&PathIndex>,
+    get_vertices_fn: G,
+    delete_edge_fn: F,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    F: FnOnce(EdgeDelete) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
     let delete = edge_keys(edge);
     let roles = tree_roles(edge, trees);
     let (detach, stay) = match roles.is_empty() {
         true => (Vec::new(), Vec::new()),
-        false => detaching(&roles, get_vertices_fn).await?,
+        false => detaching(&roles, index, get_vertices_fn).await?,
     };
     let write = EdgeDelete {
         delete: delete.clone(),
@@ -504,6 +553,7 @@ fn ancestors_in(
 async fn attaching<G, GF>(
     edge: &Edge,
     roles: &[(&TreeName, &VertexId, &VertexId)],
+    index: Option<&PathIndex>,
     get_vertices_fn: G,
 ) -> Result<Vec<Attach>, GraphError>
 where
@@ -539,7 +589,14 @@ where
             .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
         let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
         ancestors.push((*parent).clone());
-        let closure = closure_items(tree, &ancestors, &label, child);
+        let index = match index.filter(|i| i.tree == *tree) {
+            Some(i) => Some(indexed(i, record(parent)?, &ancestors, &label, child)?),
+            None => None,
+        };
+        let closure = match index {
+            Some(_) => Vec::new(),
+            None => closure_items(tree, &ancestors, &label, child),
+        };
         attach.push(Attach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
@@ -547,9 +604,37 @@ where
             label: label.as_str().to_owned(),
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             closure,
+            index,
         });
     }
     Ok(attach)
+}
+
+/// The index keys of `child`, labelled `label`, as the next child of the vertex `parent` was
+/// read as, the last of `ancestors`.
+fn indexed(
+    index: &PathIndex,
+    parent: &Record,
+    ancestors: &[VertexId],
+    label: &Label,
+    child: &VertexId,
+) -> Result<Indexed, GraphError> {
+    let (root, above) = (&ancestors[0], &ancestors[ancestors.len() - 1]);
+    let ordinal = parent.position.next;
+    let path = format!("{}{}", parent.position.path, path_component(ordinal));
+    if path.len() > MAX_PATH {
+        return Err(GraphError::PathTooLong(path.len()));
+    }
+    let depth = index.partition_depth;
+    let corrupt = || GraphError::CorruptVertex(above.clone());
+    Ok(Indexed {
+        subtree: subtree_partition(root, &path, depth).ok_or_else(corrupt)?,
+        labels: label_partition(root, &path, depth, label).ok_or_else(corrupt)?,
+        children: children_partition(above),
+        sibling: children_sort(label, child),
+        path,
+        ordinal,
+    })
 }
 
 /// The closure items recording `child`, labelled `label`, below each of its `ancestors`.
@@ -570,6 +655,7 @@ fn closure_items(
 /// detach has children.
 async fn detaching<G, GF>(
     roles: &[(&TreeName, &VertexId, &VertexId)],
+    index: Option<&PathIndex>,
     get_vertices_fn: G,
 ) -> Result<(Vec<Detach>, Vec<Stay>), GraphError>
 where
@@ -612,13 +698,18 @@ where
         }
         let label =
             Label::parse(&record.label).map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
+        let indexed = index.is_some_and(|i| i.tree == **tree);
         detach.push(Detach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
             child: vertex_key(child),
             label: label.as_str().to_owned(),
-            closure: closure_items(tree, &ancestors, &label, child),
+            closure: match indexed {
+                true => Vec::new(),
+                false => closure_items(tree, &ancestors, &label, child),
+            },
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
+            indexed,
         });
     }
     Ok((detach, stay))
@@ -1325,6 +1416,7 @@ mod tests {
                 degree: 0,
                 revision: 0,
                 trees: BTreeMap::new(),
+                position: crate::keys::Position::default(),
             };
             let got = get_vertex(&v("alice"), |_| async { Ok(Some(record)) }).await;
             assert_eq!(got, Err(GraphError::CorruptVertex(v("alice"))));
@@ -1341,6 +1433,7 @@ mod tests {
                 degree: 0,
                 revision: 0,
                 trees: BTreeMap::new(),
+                position: crate::keys::Position::default(),
             };
             store
                 .0
@@ -2457,6 +2550,7 @@ mod tests {
                 degree: 0,
                 revision: 0,
                 trees: BTreeMap::new(),
+                position: crate::keys::Position::default(),
             };
             store
                 .0

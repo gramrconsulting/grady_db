@@ -9,8 +9,8 @@ use futures_util::future::BoxFuture;
 use typed_builder::TypedBuilder;
 
 use crate::domain::{
-    Edge, EdgeWithProperties, Float, Indexes, Label, Labels, Order, ParseError, Predicate,
-    Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
+    Edge, EdgeWithProperties, Float, Indexes, Label, Labels, Order, ParseError, PathIndex,
+    Predicate, Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Read, Record, VertexDelete,
@@ -214,6 +214,9 @@ pub struct Graph {
     indexes: Indexes,
     #[builder(default)]
     trees: Trees,
+    /// The declared tree that is indexed by path; none by default.
+    #[builder(default, setter(strip_option))]
+    path_index: Option<PathIndex>,
 }
 
 impl Graph {
@@ -318,7 +321,8 @@ impl Graph {
             |k| (self.storage.get_vertices)((k, Read::Strong)),
             |w| (self.storage.put_edge)(w),
         );
-        logic::add_edge(&edge, &properties, &self.trees, get, put).await
+        let index = self.path_index.as_ref();
+        logic::add_edge_indexed(&edge, &properties, &self.trees, index, get, put).await
     }
 
     /// Sets (`Some`) or removes (`None`) edge properties, as [`logic::update_edge`].
@@ -347,7 +351,8 @@ impl Graph {
             |k| (self.storage.get_vertices)((k, Read::Strong)),
             |w| (self.storage.delete_edge)(w),
         );
-        logic::remove_edge(&edge, &self.trees, get, delete).await
+        let index = self.path_index.as_ref();
+        logic::remove_edge_indexed(&edge, &self.trees, index, get, delete).await
     }
 }
 
@@ -1175,6 +1180,174 @@ mod tests {
         assert_eq!(again, Err(GraphError::VertexExists(v("hub"))));
         let gone = g.remove_edge("hub", "has", "s2").await;
         assert!(matches!(gone, Err(GraphError::EdgeMissing(_))));
+    }
+
+    /// A graph over memory whose tree "org" (edges "has", parent at the source) is indexed by
+    /// path, one index partition per vertex `partition_depth` levels below a root.
+    fn pathed(partition_depth: usize) -> Graph {
+        let has = Labels::from(Label::parse("has").unwrap());
+        let org = Tree {
+            edges: has,
+            parent: Parent::Source,
+        };
+        Graph::builder()
+            .storage(Memory::new().storage())
+            .trees(Trees::from([(TreeName::parse("org").unwrap(), org)]))
+            .path_index(PathIndex {
+                tree: TreeName::parse("org").unwrap(),
+                partition_depth,
+            })
+            .build()
+    }
+
+    async fn position(g: &Graph, id: &str) -> crate::keys::Position {
+        let key = crate::keys::vertex_key(&v(id));
+        let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
+        record.unwrap().position
+    }
+
+    async fn grown(g: &Graph, edges: &[(&str, &str)]) {
+        let mut seen = std::collections::BTreeSet::new();
+        for (parent, child) in edges {
+            for id in [parent, child] {
+                if seen.insert(*id) {
+                    g.add_vertex(*id, "node", [] as [(&str, Value); 0])
+                        .await
+                        .unwrap();
+                }
+            }
+            g.add_edge(*parent, "has", *child, [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Given a path-indexed tree with one partition per child of a root
+    /// When a, then b and c under a, then d under b are attached
+    /// Then each child's path is its parent's plus its own ordinal, a child of the root and all
+    /// below it share its partition, and no closure item is written.
+    #[tokio::test]
+    async fn an_attach_in_a_path_tree_writes_index_keys_and_no_closure_item() {
+        let g = pathed(1);
+        grown(&g, &[("a", "b"), ("a", "c"), ("b", "d")]).await;
+
+        let (a, b, c, d) = (
+            position(&g, "a").await,
+            position(&g, "b").await,
+            position(&g, "c").await,
+            position(&g, "d").await,
+        );
+        let keys = |p: &crate::keys::Position| {
+            [&p.path, &p.subtree, &p.labels, &p.children, &p.sibling].map(String::clone)
+        };
+        assert_eq!(keys(&a), ["", "", "", "", ""]);
+        assert_eq!((a.next, b.next, c.next), (2, 1, 0));
+        assert_eq!(keys(&b), ["10", "S#a#10", "L#a#10#node", "K#a", "node#b"]);
+        assert_eq!(keys(&c), ["11", "S#a#11", "L#a#11#node", "K#a", "node#c"]);
+        assert_eq!(keys(&d), ["1010", "S#a#10", "L#a#10#node", "K#b", "node#d"]);
+        let closure = crate::keys::closure_prefix(&TreeName::parse("org").unwrap(), &v("a"), None);
+        assert_eq!((g.storage.query_prefix)(closure).await, Ok(Vec::new()));
+        let above_d = Traversal::v([v("d")]).ancestors(TreeName::parse("org").unwrap());
+        assert_eq!(core_ids(&g, &above_d).await, [v("a"), v("b")]);
+    }
+
+    /// Given two roots, each with a first child
+    /// Then both children have the path of a first child and each its own root's partition.
+    #[tokio::test]
+    async fn two_roots_of_a_path_tree_share_no_partition() {
+        let g = pathed(0);
+        grown(&g, &[("r1", "x"), ("r2", "y")]).await;
+
+        let (x, y) = (position(&g, "x").await, position(&g, "y").await);
+        assert_eq!((x.path.as_str(), y.path.as_str()), ("10", "10"));
+        assert_eq!((x.subtree.as_str(), y.subtree.as_str()), ("S#r1#", "S#r2#"));
+        assert_eq!(
+            (x.labels.as_str(), y.labels.as_str()),
+            ("L#r1##node", "L#r2##node")
+        );
+    }
+
+    /// Given a with children b and c
+    /// When c is detached and attached again
+    /// Then detached it has no index key, and attached again it has a new ordinal: the old
+    /// path is not given out twice.
+    #[tokio::test]
+    async fn a_detach_in_a_path_tree_removes_the_index_keys_and_keeps_the_ordinal() {
+        let g = pathed(0);
+        grown(&g, &[("a", "b"), ("a", "c")]).await;
+        g.remove_edge("a", "has", "c").await.unwrap();
+
+        assert_eq!(position(&g, "c").await, crate::keys::Position::default());
+        assert_eq!(position(&g, "a").await.next, 2);
+        g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(position(&g, "c").await.path, "12");
+    }
+
+    /// Given an attach of c under a computed from a read
+    /// When b is attached under a after that read
+    /// Then the attach of c conflicts and writes nothing, and succeeds when read again.
+    #[tokio::test]
+    async fn a_sibling_attached_since_the_read_conflicts_in_a_path_tree() {
+        let g = pathed(0);
+        for id in ["a", "b", "c"] {
+            g.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        let keys = vec![
+            crate::keys::vertex_key(&v("a")),
+            crate::keys::vertex_key(&v("c")),
+        ];
+        let stale = (g.storage.get_vertices)((keys, Read::Strong))
+            .await
+            .unwrap();
+        g.add_edge("a", "has", "b", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+
+        let edge = edge("a", "has", "c").unwrap();
+        let late = logic::add_edge_indexed(
+            &edge,
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |_| std::future::ready(Ok(stale)),
+            |w| (g.storage.put_edge)(w),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        assert_eq!(position(&g, "c").await, crate::keys::Position::default());
+        g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(position(&g, "c").await.path, "11");
+    }
+
+    /// Given a chain in a path tree, each level adding 2 bytes to the path
+    /// Then level 512 (1,024 bytes) is attached and level 513 is refused, far past the 96
+    /// levels a closure tree allows.
+    #[tokio::test]
+    async fn a_path_longer_than_a_sort_key_is_refused() {
+        let g = pathed(0);
+        let id = |i: usize| format!("n{i}");
+        g.add_vertex(id(0), "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        for i in 1..=513 {
+            g.add_vertex(id(i), "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+            let attached = g
+                .add_edge(id(i - 1), "has", id(i), [] as [(&str, Value); 0])
+                .await;
+            match i {
+                513 => assert_eq!(attached, Err(GraphError::PathTooLong(1026))),
+                _ => assert_eq!(attached, Ok(())),
+            }
+        }
+        assert_eq!(position(&g, "n512").await.path.len(), 1024);
     }
 
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a

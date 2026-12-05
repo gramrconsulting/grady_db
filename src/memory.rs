@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Read, Record, VertexDelete,
-    VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Position, Read, Record,
+    VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -185,6 +185,10 @@ impl Memory {
             if record(&mut items, &a.child).label != a.label {
                 return Err(StoreError::Conflict);
             }
+            let next = record(&mut items, &a.parent).position.next;
+            if a.index.as_ref().is_some_and(|i| i.ordinal != next) {
+                return Err(StoreError::Conflict);
+            }
         }
         if write.put.iter().any(|k| items.contains_key(k)) {
             return Err(StoreError::AlreadyExists);
@@ -196,8 +200,14 @@ impl Memory {
         for a in write.attach {
             let child = &mut record(&mut items, &a.child).trees;
             child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
-            let parent = &mut record(&mut items, &a.parent).trees;
-            parent.entry(a.tree).or_default().children += 1;
+            let parent = record(&mut items, &a.parent);
+            parent.trees.entry(a.tree).or_default().children += 1;
+            if let Some(i) = a.index {
+                parent.position.next += 1;
+                let child = &mut record(&mut items, &a.child).position;
+                (child.path, child.subtree, child.labels) = (i.path, i.subtree, i.labels);
+                (child.children, child.sibling) = (i.children, i.sibling);
+            }
             items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
         }
         Ok(())
@@ -254,6 +264,14 @@ impl Memory {
         for d in write.detach {
             let child = &mut record(&mut items, &d.child).trees;
             child.entry(d.tree.clone()).or_default().ancestors.clear();
+            if d.indexed {
+                let child = &mut record(&mut items, &d.child).position;
+                // The next ordinal stays: a path is never given to another vertex.
+                *child = Position {
+                    next: child.next,
+                    ..Position::default()
+                };
+            }
             let parent = &mut record(&mut items, &d.parent).trees;
             parent.entry(d.tree).or_default().children -= 1;
             for k in d.closure {

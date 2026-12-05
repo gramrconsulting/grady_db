@@ -18,8 +18,9 @@ use aws_sdk_dynamodb::types::{
 use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Read,
-    Record, Stay, VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
+    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, Key, KeyRange, Place, Position,
+    Read, Record, Stay, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
+    ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -128,6 +129,16 @@ const UP: &str = "up#";
 /// The vertex attribute counting its children in a tree; absent until it has had one.
 const KIDS: &str = "kids#";
 
+/// The vertex attributes of the path-indexed tree: the path (sort key of the `subtree` and
+/// `labels` GSIs), their partition keys, the partition and sort key of the `children` GSI,
+/// and the next child's ordinal. All but the last are absent while the vertex has no parent.
+const PATH: &str = "path";
+const SUBTREE: &str = "sub";
+const LABELS: &str = "lab";
+const CHILDREN: &str = "kid";
+const SIBLING: &str = "sib";
+const NEXT: &str = "nxt";
+
 /// Adds `n` to the degree of the vertex at `key`, which must exist, and applies the parts of
 /// `attach`, `detach` and `stay` that concern it, under their conditions. Returns the old item
 /// when a condition fails.
@@ -175,6 +186,31 @@ fn vertex_update(
             names.insert(up, format!("{UP}{}", a.tree));
             names.insert(kids, format!("{KIDS}{}", a.tree));
         }
+        if let Some(index) = a.index.as_ref().filter(|_| a.child == *key) {
+            let keys = [
+                (PATH, &index.path),
+                (SUBTREE, &index.subtree),
+                (LABELS, &index.labels),
+                (CHILDREN, &index.children),
+                (SIBLING, &index.sibling),
+            ];
+            for (name, value) in keys {
+                set.push(format!("#{name} = :{name}"));
+                names.insert(format!("#{name}"), name.to_owned());
+                values.insert(format!(":{name}"), AttributeValue::S(value.clone()));
+            }
+        }
+        if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
+            add.push(format!("#{NEXT} :one"));
+            names.insert(format!("#{NEXT}"), NEXT.to_owned());
+            match index.ordinal {
+                0 => conditions.push(format!("attribute_not_exists(#{NEXT})")),
+                n => {
+                    conditions.push(format!("#{NEXT} = :{NEXT}"));
+                    values.insert(format!(":{NEXT}"), number(n as i64));
+                }
+            }
+        }
     }
     for (i, d) in detach.iter().enumerate() {
         let (up, kids) = (format!("#du{i}"), format!("#dk{i}"));
@@ -199,6 +235,12 @@ fn vertex_update(
         // DynamoDB refuses a name the expressions do not use: the parent's ancestors here.
         if d.child == *key {
             names.insert(up, format!("{UP}{}", d.tree));
+        }
+        if d.indexed && d.child == *key {
+            for name in [PATH, SUBTREE, LABELS, CHILDREN, SIBLING] {
+                remove.push(format!("#{name}"));
+                names.insert(format!("#{name}"), name.to_owned());
+            }
         }
         if d.child == *key || d.parent == *key {
             names.insert(kids, format!("{KIDS}{}", d.tree));
@@ -709,12 +751,28 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
                 trees.entry(tree.to_owned()).or_default().children = number(name)?;
             }
         }
+        let text = |name| match item.get(name) {
+            Some(value) => value.as_s().ok().cloned(),
+            None => Some(String::new()),
+        };
+        let position = Position {
+            path: text(PATH)?,
+            subtree: text(SUBTREE)?,
+            labels: text(LABELS)?,
+            children: text(CHILDREN)?,
+            sibling: text(SIBLING)?,
+            next: match item.contains_key(NEXT) {
+                true => number(NEXT)?,
+                false => 0,
+            },
+        };
         Some(Record {
             label,
             properties,
             degree,
             revision,
             trees,
+            position,
         })
     };
     record().ok_or_else(|| StoreError::Other(format!("malformed vertex item: {item:?}")))

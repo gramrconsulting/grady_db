@@ -328,6 +328,16 @@ pub struct Tree {
 /// The caller's tree declaration: a plain value passed to each call, never stored.
 pub type Trees = BTreeMap<TreeName, Tree>;
 
+/// The one declared tree of a table that is indexed by path instead of closure items: its
+/// descendants and children are read from three GSIs the table must have (see
+/// docs/storage-layout.md), eventually consistent. Each vertex `partition_depth` levels below a
+/// root shares an index partition with everything under it; 0 is one partition per root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathIndex {
+    pub tree: TreeName,
+    pub partition_depth: usize,
+}
+
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Edge {

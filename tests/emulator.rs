@@ -13,7 +13,7 @@ use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
 use grady_db::domain::{
     Direction, Edge, EdgeWithProperties, Float, IndexKind, Indexes, Label, Order, Parent,
-    Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
+    PathIndex, Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
@@ -22,12 +22,12 @@ use grady_db::dynamodb::{
 };
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
-    EdgeItem, EdgeWrite, Key, Place, Read, VertexDelete, VertexUpdate, closure_prefix, edge_key,
-    range_key, vertex_key,
+    EdgeItem, EdgeWrite, Key, Place, Position, Read, VertexDelete, VertexUpdate, closure_prefix,
+    edge_key, escape, range_key, vertex_key,
 };
 use grady_db::logic::{
-    GraphError, StoreError, add_edge, add_vertex, delete_vertex, edges, get_vertex, remove_edge,
-    update_edge, update_vertex,
+    GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
+    get_vertex, remove_edge, remove_edge_indexed, update_edge, update_vertex,
 };
 use grady_db::traversal::{self, Element, Labels, Repeat, Traversal, ids, vertices};
 
@@ -1989,6 +1989,113 @@ async fn an_attach_of_100_operations_is_written() {
         attach(&client, &table, &edge("c96", "has_", "c97")).await,
         Err(GraphError::TransactionTooLarge(101))
     );
+}
+
+/// The org tree indexed by path, one index partition per child of a root.
+fn org_index() -> PathIndex {
+    PathIndex {
+        tree: org(),
+        partition_depth: 1,
+    }
+}
+
+async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
+    unthrottled(async || {
+        let read = |keys| get_vertices(client, table, keys, Read::Strong);
+        let write = |w| put_edge(client, table, w);
+        let (trees, index) = (org_tree(), org_index());
+        add_edge_indexed(e, &Properties::new(), &trees, Some(&index), read, write).await
+    })
+    .await
+}
+
+async fn detach_path(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
+    unthrottled(async || {
+        let read = |keys| get_vertices(client, table, keys, Read::Strong);
+        let write = |w| delete_edge(client, table, w);
+        remove_edge_indexed(e, &org_tree(), Some(&org_index()), read, write).await
+    })
+    .await
+}
+
+/// The position in the path-indexed tree stored on `id`'s vertex item.
+async fn position(client: &Client, table: &str, id: &str) -> Position {
+    let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong);
+    record.await.unwrap().unwrap().position
+}
+
+/// Given acme, north, hall, m1 and zeta in DynamoDB and the org tree indexed by path
+/// When acme has_site north, north has_building hall and acme has_sensor m1 are added
+/// Then each child's item holds its path and index keys, acme its next ordinal, and no closure
+/// item is written; an attach computed before m1 was detached and attached again conflicts and
+/// writes nothing; detached, m1 holds no index key.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
+    let (client, table) = plant("path-attach").await;
+    for (source, label, target) in [
+        ("acme", "has_site", "north"),
+        ("north", "has_building", "hall"),
+        ("acme", "has_sensor", "m1"),
+    ] {
+        attach_path(&client, &table, &edge(source, label, target))
+            .await
+            .unwrap();
+    }
+
+    let id = |id: &str| escape(&ns(id));
+    let keys = |p: Position| [p.path, p.subtree, p.labels, p.children, p.sibling];
+    let acme = id("acme");
+    assert_eq!(
+        keys(position(&client, &table, "north").await),
+        [
+            "10".to_owned(),
+            format!("S#{acme}#10"),
+            format!("L#{acme}#10#site"),
+            format!("K#{acme}"),
+            format!("site#{}", id("north"))
+        ]
+    );
+    assert_eq!(
+        keys(position(&client, &table, "hall").await),
+        [
+            "1010".to_owned(),
+            format!("S#{acme}#10"),
+            format!("L#{acme}#10#building"),
+            format!("K#{}", id("north")),
+            format!("building#{}", id("hall"))
+        ]
+    );
+    assert_eq!(position(&client, &table, "m1").await.path, "11");
+    let root = position(&client, &table, "acme").await;
+    assert_eq!((root.path.as_str(), root.next), ("", 2));
+    assert_eq!(closure(&client, &table, "acme", None).await, [""; 0]);
+    assert_eq!(
+        place(&client, &table, "hall").await.ancestors,
+        [ns("acme"), ns("north")]
+    );
+
+    let stale_keys = vec![vertex_key(&v("acme")), vertex_key(&v("zeta"))];
+    let stale = get_vertices(&client, &table, stale_keys, Read::Strong)
+        .await
+        .unwrap();
+    let sensor = edge("acme", "has_sensor", "m1");
+    detach_path(&client, &table, &sensor).await.unwrap();
+    assert_eq!(position(&client, &table, "m1").await, Position::default());
+    attach_path(&client, &table, &sensor).await.unwrap();
+    assert_eq!(position(&client, &table, "m1").await.path, "12");
+    let late = add_edge_indexed(
+        &edge("acme", "has_company", "zeta"),
+        &Properties::new(),
+        &org_tree(),
+        Some(&org_index()),
+        |_| std::future::ready(Ok(stale)),
+        |w| put_edge(&client, &table, w),
+    )
+    .await;
+    assert_eq!(late, Err(GraphError::Conflict));
+    assert_eq!(position(&client, &table, "zeta").await, Position::default());
+    assert_eq!(position(&client, &table, "acme").await.next, 3);
 }
 
 async fn detach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {

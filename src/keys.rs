@@ -48,6 +48,36 @@ pub struct Record {
     /// Its place in each tree it was ever attached in or under, by tree name: storage
     /// bookkeeping, not a property.
     pub trees: BTreeMap<String, Place>,
+    /// Its place in the path-indexed tree: storage bookkeeping, not a property.
+    pub position: Position,
+}
+
+/// Where a vertex stands in the path-indexed tree, as stored. The four index keys are empty
+/// while it has no parent there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Position {
+    /// Its path below its root: the sort key of the subtree and label indexes.
+    pub path: String,
+    /// The partition keys of the subtree, label and children indexes.
+    pub subtree: String,
+    pub labels: String,
+    pub children: String,
+    /// Its sort key in the children index.
+    pub sibling: String,
+    /// The ordinal its next child gets; never reused, so a path never names two vertices.
+    pub next: u64,
+}
+
+/// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
+/// `next` as read, which must still hold and then moves on by one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Indexed {
+    pub path: String,
+    pub subtree: String,
+    pub labels: String,
+    pub children: String,
+    pub sibling: String,
+    pub ordinal: u64,
 }
 
 /// Where a vertex stands in one tree, as stored.
@@ -89,6 +119,8 @@ pub struct Attach {
     pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
+    /// Set in the path-indexed tree, which has no closure items.
+    pub index: Option<Indexed>,
 }
 
 /// One atomic write: both `keys` exist, and on each the properties in `changes` are set
@@ -121,6 +153,8 @@ pub struct Detach {
     pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
+    /// In the path-indexed tree: the child's index keys go too.
+    pub indexed: bool,
 }
 
 /// Part of an edge delete: `child` was read not hanging under the edge in `tree`, so it stays
