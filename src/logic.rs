@@ -30,6 +30,9 @@ pub enum StoreError {
     Throttled,
     #[error("required item {0:?} does not exist")]
     Missing(Key),
+    /// The vertex no longer has the place in the path-indexed tree the write was made for.
+    #[error("the vertex moved in the path-indexed tree")]
+    Moved,
     #[error("storage: {0}")]
     Other(String),
 }

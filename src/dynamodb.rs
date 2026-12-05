@@ -19,9 +19,9 @@ use aws_sdk_dynamodb::types::{
 use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem,
-    IndexKeys, IndexQuery, IndexedEdge, Key, KeyRange, Place, Position, Read, Record, Stay,
-    TreeIndex, TreePath, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
+    Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
+    IndexItem, IndexKeys, IndexQuery, IndexedEdge, Key, KeyRange, Place, Position, Read, Record,
+    Stay, TreeIndex, TreePath, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
     ancestors_from_list,
 };
 use crate::logic::StoreError;
@@ -70,6 +70,7 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         .put_edge(port!(put_edge))
         .update_edge(port!(update_edge))
         .delete_edge(port!(delete_edge))
+        .reindex_edges(port!(reindex_edges))
         .build()
 }
 
@@ -551,6 +552,39 @@ pub async fn delete_edge(
             StoreError::Missing(write.degree[i - 2].0.clone())
         }
         Refusal::Condition(..) => StoreError::Conflict,
+        Refusal::Store(e) => e,
+    })
+}
+
+/// Re-indexes out-edges in one transaction: a ConditionCheck that the source still has the path
+/// and partition of `keys` (no path for `None`), then one update per edge. Nothing is written
+/// when it is refused: `Moved` if the source is not as given (or gone), else `Missing` naming
+/// the first absent edge.
+pub async fn reindex_edges(
+    client: &Client,
+    table: &str,
+    write: EdgeReindex,
+) -> Result<(), StoreError> {
+    let check = ConditionCheck::builder()
+        .table_name(table)
+        .set_key(Some(key_item(write.source.clone())))
+        .expression_attribute_names(PATH, PATH);
+    let check = match &write.keys {
+        None => check.condition_expression(format!("attribute_not_exists({PATH})")),
+        Some(keys) => check
+            .condition_expression(format!("{PATH} = :p AND {SUBTREE} = :s"))
+            .expression_attribute_names(SUBTREE, SUBTREE)
+            .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned()))
+            .expression_attribute_values(":s", AttributeValue::S(keys.subtree.clone())),
+    };
+    let check = check.build().map_err(other)?;
+    let mut items = vec![TransactWriteItem::builder().condition_check(check).build()];
+    for (key, keys) in &write.edges {
+        items.push(edge_reindex(table, key, keys.as_ref())?);
+    }
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(0, _) => StoreError::Moved,
+        Refusal::Condition(i, _) => StoreError::Missing(write.edges[i - 1].0.clone()),
         Refusal::Store(e) => e,
     })
 }

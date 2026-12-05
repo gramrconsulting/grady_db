@@ -108,6 +108,17 @@ pub struct Reindex {
     pub edges: Vec<(Key, Option<EdgeIndexKeys>)>,
 }
 
+/// One atomic write after an attach or detach, for out-edges its transaction had no room for:
+/// the vertex `source` still has the path and partition of `keys` (`None`: no index keys),
+/// and each out-edge item in `edges` exists and gets its keys in the labels index (`Some`) or
+/// loses them (`None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeReindex {
+    pub source: Key,
+    pub keys: Option<IndexKeys>,
+    pub edges: Vec<(Key, Option<EdgeIndexKeys>)>,
+}
+
 /// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
 /// path (`above`, `None` for a root) and `next` as read, which must both still hold; `next`
 /// then moves on by one.

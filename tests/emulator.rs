@@ -18,13 +18,13 @@ use grady_db::domain::{
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
     get_vertices, put_edge, put_vertex, query_edges, query_index, query_prefix, query_range,
-    update_edge as db_update_edge, update_vertex as db_update_vertex,
+    reindex_edges, update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
-    EdgeItem, EdgeWrite, IndexQuery, Key, Place, Position, Read, TreeIndex, VertexDelete,
-    VertexUpdate, closure_prefix, edge_key, edge_partition, edge_prefix, escape, range_key,
-    vertex_key,
+    EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexQuery, Key, Place, Position, Read,
+    TreeIndex, TreePath, VertexDelete, VertexUpdate, closure_prefix, edge_key, edge_partition,
+    edge_prefix, escape, range_key, vertex_key,
 };
 use grady_db::logic::{
     GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
@@ -2699,6 +2699,95 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
     assert_eq!(path_of(&client, &table, "hall").await, "1010");
+}
+
+/// The `#lab` and `#path` attributes of the item at `key`, read strongly.
+async fn edge_index_of(client: &Client, table: &str, key: Key) -> (Option<String>, Option<String>) {
+    let item = client
+        .get_item()
+        .table_name(table)
+        .set_key(Some(HashMap::from([
+            ("#pk".to_owned(), AttributeValue::S(key.pk)),
+            ("#sk".to_owned(), AttributeValue::S(key.sk)),
+        ])))
+        .consistent_read(true)
+        .send()
+        .await
+        .unwrap()
+        .item
+        .expect("the item exists");
+    let text = |name| {
+        item.get(name)
+            .map(|a: &AttributeValue| a.as_s().unwrap().clone())
+    };
+    (text("#lab"), text("#path"))
+}
+
+/// Given north under acme in DynamoDB (path 10, heading its partition) with a weight edge to
+/// zeta indexed as E#north#weight at 10
+/// When the edge re-index port is given that edge with north's keys as they are not (none),
+/// then with an edge to m1 that does not exist, then right, removing the keys, then setting them
+/// Then the first is Moved and the second Missing(north -> m1), each writing nothing; the third
+/// removes both attributes from the edge item, the fourth writes them back.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
+    let (client, table) = plant("edge-port").await;
+    let weighted = PathIndex {
+        edge_labels: Labels::from(Label::parse("weight").unwrap()),
+        ..org_index()
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(weighted)
+        .build();
+    let none = [] as [(&str, Value); 0];
+    for (source, label, target) in [("acme", "has_site", "north"), ("north", "weight", "zeta")] {
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let out = |target| edge_key(Direction::Out, &edge("north", "weight", target));
+    let keys = position(&client, &table, "north").await.keys;
+    let write = |keys, edges| EdgeReindex {
+        source: vertex_key(&v("north")),
+        keys,
+        edges,
+    };
+    let indexed = (
+        Some(format!("E#{}#weight", ns("north"))),
+        Some("10".to_owned()),
+    );
+    let reindex = async |w: EdgeReindex| loop {
+        match reindex_edges(&client, &table, w.clone()).await {
+            Err(StoreError::Throttled) => tokio::time::sleep(Duration::from_millis(200)).await,
+            result => return result,
+        }
+    };
+
+    let moved = reindex(write(None, vec![(out("zeta"), None)])).await;
+    assert_eq!(moved, Err(StoreError::Moved));
+    let both = vec![(out("zeta"), None), (out("m1"), None)];
+    let missing = reindex(write(keys.clone(), both)).await;
+    assert_eq!(missing, Err(StoreError::Missing(out("m1"))));
+    assert_eq!(edge_index_of(&client, &table, out("zeta")).await, indexed);
+    let removed = reindex(write(keys.clone(), vec![(out("zeta"), None)])).await;
+    assert_eq!(removed, Ok(()));
+    assert_eq!(
+        edge_index_of(&client, &table, out("zeta")).await,
+        (None, None)
+    );
+    let set = EdgeIndexKeys {
+        labels: format!("E#{}#weight", ns("north")),
+        path: TreePath::parse("10").unwrap(),
+    };
+    let back = reindex(write(keys, vec![(out("zeta"), Some(set))])).await;
+    assert_eq!(back, Ok(()));
+    assert_eq!(edge_index_of(&client, &table, out("zeta")).await, indexed);
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with

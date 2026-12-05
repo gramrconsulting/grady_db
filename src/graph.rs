@@ -13,8 +13,8 @@ use crate::domain::{
     Predicate, Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange, Read,
-    Record, TreePath, VertexDelete, VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange,
+    Read, Record, TreePath, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
 use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
@@ -75,6 +75,9 @@ pub struct Storage {
     /// Deletes an edge (`dynamodb::delete_edge`).
     #[builder(setter(transform = |f: impl Fn(EdgeDelete) -> Stored<()> + Send + Sync + 'static| Box::new(f) as Port<EdgeDelete, ()>))]
     pub delete_edge: Port<EdgeDelete, ()>,
+    /// Re-indexes out-edges of a vertex that has not moved since (`dynamodb::reindex_edges`).
+    #[builder(setter(transform = |f: impl Fn(EdgeReindex) -> Stored<()> + Send + Sync + 'static| Box::new(f) as Port<EdgeReindex, ()>))]
+    pub reindex_edges: Port<EdgeReindex, ()>,
 }
 
 /// A plain argument: text, a Rust literal or an already parsed value, parsed when it is used.
@@ -1074,6 +1077,8 @@ mod tests {
         writes: AtomicUsize,
         /// Tree index queries; not part of `take`.
         index: AtomicUsize,
+        /// Re-index writes after an attach or detach; not part of `take`.
+        reindexes: AtomicUsize,
     }
 
     impl Calls {
@@ -1125,6 +1130,7 @@ mod tests {
             put_edge: counting(s.put_edge, calls, |c| &c.writes),
             update_edge: counting(s.update_edge, calls, |c| &c.writes),
             delete_edge: counting(s.delete_edge, calls, |c| &c.writes),
+            reindex_edges: counting(s.reindex_edges, calls, |c| &c.reindexes),
         }
     }
 
@@ -2133,6 +2139,57 @@ mod tests {
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
         assert_eq!(path_of(&g, "x").await, "1012");
+    }
+
+    /// Given the weighted forest, a at path 10 heading its partition with a weight edge to m1
+    /// When the edge re-index port is given a's edge with a's keys as they are not (none), then
+    /// with an edge to m9 that does not exist, then right, removing the edge's keys, then
+    /// setting them to E#a#weight and 10 again
+    /// Then the first is Moved and the second Missing(a -> m9), each writing nothing; the third
+    /// takes a's edge out of a's subtree, the fourth puts it back.
+    #[tokio::test]
+    async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_and_existing_edges() {
+        use crate::keys::{EdgeIndexKeys, EdgeReindex, edge_key};
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let from_a = async || {
+            let found = g.v_unchecked(["a"]).subtree_out_e("org", "weight");
+            sourced(found.edges_with_paths().await.unwrap())
+        };
+        let all = [
+            at("a", "m1", "10"),
+            at("c", "m2", "1010"),
+            at("e", "m3", "101010"),
+        ];
+        let keys = position(&g, "a").await.keys;
+        let out = |target: &str| {
+            edge_key(
+                crate::domain::Direction::Out,
+                &edge("a", "weight", target).unwrap(),
+            )
+        };
+        let write = |keys, edges| EdgeReindex {
+            source: crate::keys::vertex_key(&v("a")),
+            keys,
+            edges,
+        };
+
+        let moved = (g.storage.reindex_edges)(write(None, vec![(out("m1"), None)])).await;
+        assert_eq!(moved, Err(StoreError::Moved));
+        let both = vec![(out("m1"), None), (out("m9"), None)];
+        let missing = (g.storage.reindex_edges)(write(keys.clone(), both)).await;
+        assert_eq!(missing, Err(StoreError::Missing(out("m9"))));
+        assert_eq!(from_a().await, all);
+        let removed = (g.storage.reindex_edges)(write(keys.clone(), vec![(out("m1"), None)]));
+        assert_eq!(removed.await, Ok(()));
+        assert_eq!(from_a().await, all[1..]);
+        let set = EdgeIndexKeys {
+            labels: "E#a#weight".to_owned(),
+            path: TreePath::parse("10").unwrap(),
+        };
+        let back = (g.storage.reindex_edges)(write(keys, vec![(out("m1"), Some(set))]));
+        assert_eq!(back.await, Ok(()));
+        assert_eq!(from_a().await, all);
     }
 
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a

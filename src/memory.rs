@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Indexed,
-    Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, VertexDelete, VertexUpdate,
-    VertexWrite,
+    EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys,
+    IndexQuery, Indexed, Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, VertexDelete,
+    VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -55,6 +55,7 @@ impl Memory {
             .put_edge(self.port(Self::put_edge))
             .update_edge(self.port(Self::update_edge))
             .delete_edge(self.port(Self::delete_edge))
+            .reindex_edges(self.port(Self::reindex_edges))
             .build()
     }
 
@@ -272,7 +273,7 @@ impl Memory {
                 parent.position.next += 1;
                 record(&mut items, &a.child).position.keys = Some(i.keys);
             }
-            reindexed(&mut items, a.reindex);
+            reindexed(&mut items, a.reindex.into_iter().flat_map(|r| r.edges));
             items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
         }
         Ok(())
@@ -350,13 +351,31 @@ impl Memory {
                 // The next ordinal stays: a path is never given to another vertex.
                 record(&mut items, &d.child).position.keys = None;
             }
-            reindexed(&mut items, d.reindex);
+            reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));
             let parent = &mut record(&mut items, &d.parent).trees;
             parent.entry(d.tree).or_default().children -= 1;
             for k in d.closure {
                 items.remove(&k);
             }
         }
+        Ok(())
+    }
+
+    fn reindex_edges(&self, write: EdgeReindex) -> Result<(), StoreError> {
+        let mut items = self.items();
+        let keys = match items.get(&write.source) {
+            Some(Item::Vertex(record)) => record.position.keys.as_ref(),
+            _ => return Err(StoreError::Moved),
+        };
+        let place = |k: &IndexKeys| (k.path.clone(), k.subtree.clone());
+        if keys.map(place) != write.keys.as_ref().map(place) {
+            return Err(StoreError::Moved);
+        }
+        let edge = |k| matches!(items.get(k), Some(Item::Edge(..)));
+        if let Some((missing, _)) = write.edges.iter().find(|(k, _)| !edge(k)) {
+            return Err(StoreError::Missing(missing.clone()));
+        }
+        reindexed(&mut items, write.edges);
         Ok(())
     }
 }
@@ -397,9 +416,12 @@ fn holds(items: &BTreeMap<Key, Item>, child: &Key, reindex: &Reindex) -> bool {
     degree == reindex.degree && reindex.edges.iter().all(|(k, _)| edge(k))
 }
 
-/// Gives each edge of `reindex` its keys in the labels index, or takes them away.
-fn reindexed(items: &mut BTreeMap<Key, Item>, reindex: Option<Reindex>) {
-    for (key, keys) in reindex.into_iter().flat_map(|r| r.edges) {
+/// Gives each edge its keys in the labels index, or takes them away.
+fn reindexed(
+    items: &mut BTreeMap<Key, Item>,
+    edges: impl IntoIterator<Item = (Key, Option<EdgeIndexKeys>)>,
+) {
+    for (key, keys) in edges {
         if let Some(Item::Edge(_, slot)) = items.get_mut(&key) {
             *slot = keys;
         }
