@@ -402,6 +402,7 @@ where
     Fut: Future<Output = Result<(), StoreError>>,
 {
     let no_edges = |_| std::future::ready(Ok(Vec::new()));
+    let no_reindex = |_| std::future::ready(Ok(()));
     add_edge_indexed(
         edge,
         properties,
@@ -410,6 +411,7 @@ where
         get_vertices_fn,
         no_edges,
         put_edge_fn,
+        no_reindex,
     )
     .await
 }
@@ -426,13 +428,18 @@ where
 /// it was read, else [`GraphError::Conflict`].
 ///
 /// When `index` declares edge labels, an attach also gives the child's out-edges of those labels
-/// their keys, in the same transaction: they are read with `query_edges_fn` (strongly
-/// consistent, one query per label prefix, none when the child has no edge), and the write holds
-/// only if the child's degree is as read. More than 96 such edges are refused
-/// ([`GraphError::TransactionTooLarge`]): remove some, attach, and add them again.
+/// their keys: they are read with `query_edges_fn` (strongly consistent, one query per label
+/// prefix, none when the child has no edge), and the write holds only if the child's degree is
+/// as read and each of them still exists. The edges that fit go in the attach's transaction (96
+/// beside the 4 operations of the edge); the rest follow once it is done, with
+/// `reindex_edges_fn`, as in [`reindex_out_edges`], and keep their old keys until then. An
+/// edge removed in between is left out, and a child moved again in between is left to that
+/// move. If a follow-up fails, the attach stays and [`GraphError::ReindexIncomplete`] names the
+/// child: run [`reindex_out_edges`] on it.
 // shortcut: concurrent attaches under one parent conflict on its next ordinal; take the ordinal
 // with an atomic counter update first when a parent is written by many at once.
-pub async fn add_edge_indexed<G, GF, E, EF, F, Fut>(
+#[allow(clippy::too_many_arguments)]
+pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
     edge: &Edge,
     properties: &Properties,
     trees: &Trees,
@@ -440,6 +447,7 @@ pub async fn add_edge_indexed<G, GF, E, EF, F, Fut>(
     get_vertices_fn: G,
     query_edges_fn: E,
     put_edge_fn: F,
+    reindex_edges_fn: R,
 ) -> Result<(), GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
@@ -448,6 +456,8 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
+    R: Fn(EdgeReindex) -> RF,
+    RF: Future<Output = Result<(), StoreError>>,
 {
     let source = vertex_key(&edge.source);
     let roles = tree_roles(edge, trees);
@@ -460,7 +470,7 @@ where
         // Outside any tree only the source's place is needed.
         (source_only, _) => read_ends(edge, source_only, get_vertices_fn).await?,
     };
-    let attach = match roles.is_empty() {
+    let mut attach = match roles.is_empty() {
         true => Vec::new(),
         false => attaching(edge, &roles, index, &read, &query_edges_fn).await?,
     };
@@ -468,19 +478,19 @@ where
         true => Some(indexed_edge(edge, &read, &attach)?),
         false => None,
     };
-    // The two edge items and two vertex updates, plus one closure item per ancestor and one
-    // update per out-edge of the child given its keys.
-    let reindexed = attach
-        .iter()
-        .flat_map(|a| &a.reindex)
-        .map(|r| r.edges.len());
-    let closure = attach.iter().map(|a| a.closure.len());
-    // shortcut: a child with more than 96 declared out-edges cannot be attached or detached, as
-    // its edges follow it in one transaction; split the re-index into steps if one ever must.
-    let operations = 4 + closure.sum::<usize>() + reindexed.sum::<usize>();
+    // The two edge items and two vertex updates, plus one closure item per ancestor; the
+    // child's out-edges given keys fill the rest, and those beyond it follow.
+    let operations = 4 + attach.iter().map(|a| a.closure.len()).sum::<usize>();
     if !attach.is_empty() && operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
+    let room = MAX_TRANSACTION - operations;
+    let later: Vec<EdgeReindex> = (attach.iter_mut())
+        .filter_map(|a| {
+            let keys = a.index.as_ref().map(|i| &i.keys);
+            (a.reindex.as_mut()).map(|r| overflow(r, &a.child, keys, room))
+        })
+        .collect();
     let write = EdgeWrite {
         put: edge_keys(edge),
         properties: stored(properties),
@@ -493,7 +503,8 @@ where
         StoreError::Missing(key) if key == source => GraphError::VertexMissing(edge.source.clone()),
         StoreError::Missing(_) => GraphError::VertexMissing(edge.target.clone()),
         e => storage(e),
-    })
+    })?;
+    followed(edge, later, &reindex_edges_fn).await
 }
 
 /// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
@@ -519,20 +530,24 @@ where
     Fut: Future<Output = Result<(), StoreError>>,
 {
     let no_edges = |_| std::future::ready(Ok(Vec::new()));
-    remove_edge_indexed(edge, trees, None, get_vertices_fn, no_edges, delete_edge_fn).await
+    let no_reindex = |_| std::future::ready(Ok(()));
+    let get = get_vertices_fn;
+    remove_edge_indexed(edge, trees, None, get, no_edges, delete_edge_fn, no_reindex).await
 }
 
 /// [`remove_edge`] where the tree `index` names is indexed by path: a detach there removes the
 /// child's index keys with its ancestors. The parent's next ordinal stays, so the path is not
 /// given to another child. When `index` declares edge labels, the child's out-edges of those
-/// labels lose their keys in the same transaction, read and guarded as in [`add_edge_indexed`].
-pub async fn remove_edge_indexed<G, GF, E, EF, F, Fut>(
+/// labels lose their keys, read, guarded and split between the transaction and follow-ups with
+/// `reindex_edges_fn` as in [`add_edge_indexed`].
+pub async fn remove_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
     edge: &Edge,
     trees: &Trees,
     index: Option<&PathIndex>,
     get_vertices_fn: G,
     query_edges_fn: E,
     delete_edge_fn: F,
+    reindex_edges_fn: R,
 ) -> Result<(), GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
@@ -541,23 +556,24 @@ where
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     F: FnOnce(EdgeDelete) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
+    R: Fn(EdgeReindex) -> RF,
+    RF: Future<Output = Result<(), StoreError>>,
 {
     let delete = edge_keys(edge);
     let roles = tree_roles(edge, trees);
-    let (detach, stay) = match roles.is_empty() {
+    let (mut detach, stay) = match roles.is_empty() {
         true => (Vec::new(), Vec::new()),
         false => detaching(edge, &roles, index, get_vertices_fn, &query_edges_fn).await?,
     };
-    // As in an attach; a detach writes no closure item beyond those the attach did.
-    let reindexed = detach
-        .iter()
-        .flat_map(|d| &d.reindex)
-        .map(|r| r.edges.len());
-    let closure = detach.iter().map(|d| d.closure.len());
-    let operations = 4 + closure.sum::<usize>() + reindexed.sum::<usize>();
+    // As in an attach; a detach deletes no closure item beyond those the attach wrote.
+    let operations = 4 + detach.iter().map(|d| d.closure.len()).sum::<usize>();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
+    let room = MAX_TRANSACTION - operations;
+    let later: Vec<EdgeReindex> = (detach.iter_mut())
+        .filter_map(|d| (d.reindex.as_mut()).map(|r| overflow(r, &d.child, None, room)))
+        .collect();
     let write = EdgeDelete {
         delete: delete.clone(),
         degree: degree_changes(edge),
@@ -567,7 +583,8 @@ where
     delete_edge_fn(write).await.map_err(|e| match e {
         StoreError::Missing(key) if delete.contains(&key) => GraphError::EdgeMissing(edge.clone()),
         e => storage(e),
-    })
+    })?;
+    followed(edge, later, &reindex_edges_fn).await
 }
 
 /// Sets (`Some`) or removes (`None`) properties of `edge` on both its items. There is no read:
@@ -859,8 +876,12 @@ where
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
     let keys = record.position.keys.as_ref();
     let found = reindexing(index, vertex, &record, keys, None, &query_edges_fn).await?;
-    let edges = found.map(|r| r.edges).unwrap_or_default();
-    in_chunks(&source, keys, edges, &reindex_edges_fn)
+    let write = EdgeReindex {
+        source,
+        keys: keys.cloned(),
+        edges: found.map(|r| r.edges).unwrap_or_default(),
+    };
+    in_chunks(&write, &reindex_edges_fn)
         .await
         .map_err(|e| match e {
             StoreError::Moved => GraphError::Conflict,
@@ -868,34 +889,68 @@ where
         })
 }
 
-/// Writes the index keys of `edges`, out-edges of `source` at the place `keys`, in chunks
-/// that hold only while the source is there (`StoreError::Moved` once it is not). An edge
-/// gone since is left out. One chunk after another: DynamoDB cancels transactions that run at
-/// once on one item, and every chunk checks the source.
-async fn in_chunks<R, RF>(
-    source: &Key,
-    keys: Option<&IndexKeys>,
-    edges: Vec<(Key, Option<EdgeIndexKeys>)>,
-    reindex_edges_fn: &R,
-) -> Result<(), StoreError>
+/// Applies `write` in chunks of 99 edges, each holding only while its source is still at
+/// `write.keys` (`StoreError::Moved` once it is not). An edge gone since is left out. One chunk
+/// after another: DynamoDB cancels transactions that run at once on one item, and every chunk
+/// checks the source.
+async fn in_chunks<R, RF>(write: &EdgeReindex, reindex_edges_fn: &R) -> Result<(), StoreError>
 where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
-    for chunk in edges.chunks(REINDEX_CHUNK) {
+    for chunk in write.edges.chunks(REINDEX_CHUNK) {
         let mut chunk = chunk.to_vec();
         while !chunk.is_empty() {
-            let write = EdgeReindex {
-                source: source.clone(),
-                keys: keys.cloned(),
+            let part = EdgeReindex {
                 edges: chunk.clone(),
+                ..write.clone()
             };
-            match reindex_edges_fn(write).await {
+            match reindex_edges_fn(part).await {
                 Ok(()) => break,
                 Err(StoreError::Missing(gone)) if chunk.iter().any(|(k, _)| *k == gone) => {
                     chunk.retain(|(k, _)| *k != gone)
                 }
                 Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Leaves in `reindex` the edges that fit in `room` operations and returns the rest, out-edges
+/// of `source` getting the keys of its place `keys`, as a write of their own.
+fn overflow(
+    reindex: &mut Reindex,
+    source: &Key,
+    keys: Option<&IndexKeys>,
+    room: usize,
+) -> EdgeReindex {
+    let rest = reindex.edges.split_off(room.min(reindex.edges.len()));
+    EdgeReindex {
+        source: source.clone(),
+        keys: keys.cloned(),
+        edges: rest,
+    }
+}
+
+/// Re-indexes the out-edges the transaction of `edge`'s attach or detach had no room for, once
+/// it is done. A source moved again since is left to that move, which re-indexes all its edges.
+async fn followed<R, RF>(
+    edge: &Edge,
+    later: Vec<EdgeReindex>,
+    reindex_edges_fn: &R,
+) -> Result<(), GraphError>
+where
+    R: Fn(EdgeReindex) -> RF,
+    RF: Future<Output = Result<(), StoreError>>,
+{
+    for write in later {
+        match in_chunks(&write, reindex_edges_fn).await {
+            Ok(()) | Err(StoreError::Moved) => {}
+            Err(e) => {
+                let source = vertex_key(&edge.source) == write.source;
+                let child = if source { &edge.source } else { &edge.target };
+                return Err(GraphError::ReindexIncomplete(child.clone(), e));
             }
         }
     }

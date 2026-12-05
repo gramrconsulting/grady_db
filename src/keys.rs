@@ -101,7 +101,8 @@ pub struct IndexedEdge {
 /// Part of an [`Attach`] or [`Detach`] in the path-indexed tree whose index declares edge
 /// labels: the child still counts `degree` edge items as read, and each of its out-edge items
 /// of those labels in `edges` still exists and gets its keys in the labels index (`Some`) or
-/// loses them (`None`).
+/// loses them (`None`). Only the edges that fit in the transaction; the rest follow as
+/// [`EdgeReindex`] writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reindex {
     pub degree: u64,

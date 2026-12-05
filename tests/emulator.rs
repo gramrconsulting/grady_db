@@ -2193,6 +2193,7 @@ async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
             read,
             edges,
             write,
+            |w| reindex_edges(client, table, w),
         )
         .await
     })
@@ -2205,7 +2206,10 @@ async fn detach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
         let edges = |k| query_edges(client, table, k, Read::Strong);
         let write = |w| delete_edge(client, table, w);
         let (trees, index) = (org_tree(), org_index());
-        remove_edge_indexed(e, &trees, Some(&index), read, edges, write).await
+        remove_edge_indexed(e, &trees, Some(&index), read, edges, write, |w| {
+            reindex_edges(client, table, w)
+        })
+        .await
     })
     .await
 }
@@ -2299,6 +2303,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2320,6 +2325,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2439,6 +2445,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2519,6 +2526,7 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2679,6 +2687,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
         |_| std::future::ready(Ok(read)),
         |_| std::future::ready(Ok(edges.clone())),
         |w| put_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2695,6 +2704,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
         |_| std::future::ready(Ok(read)),
         |_| std::future::ready(Ok(edges.clone())),
         |w| delete_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2788,6 +2798,196 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     let back = reindex(write(keys, vec![(out("zeta"), Some(set))])).await;
     assert_eq!(back, Ok(()));
     assert_eq!(edge_index_of(&client, &table, out("zeta")).await, indexed);
+}
+
+/// North under acme in DynamoDB, the org tree indexed by path with "weight" declared, and z, a
+/// node outside the tree, with weight edges to the sensors s0..s249; and its handle.
+async fn fanned(test: &str) -> (Client, String, Graph, PathIndex) {
+    let (client, table) = plant(test).await;
+    let weighted = PathIndex {
+        edge_labels: Labels::from(Label::parse("weight").unwrap()),
+        ..org_index()
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(weighted.clone())
+        .build();
+    let none = [] as [(&str, Value); 0];
+    unthrottled(async || {
+        g.add_edge(ns("acme"), "has_site", ns("north"), none.clone())
+            .await
+    })
+    .await
+    .unwrap();
+    add_v(&client, &table, &vertex("z", "node", &[]))
+        .await
+        .unwrap();
+    let sensors = stream::iter(0..250).map(async |i| {
+        let sensor = format!("s{i}");
+        add_v(&client, &table, &vertex(&sensor, "sensor", &[]))
+            .await
+            .unwrap();
+        unthrottled(async || {
+            g.add_edge(ns("z"), "weight", ns(&sensor), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    });
+    sensors.buffer_unordered(16).collect::<Vec<_>>().await;
+    (client, table, g, weighted)
+}
+
+/// The `#lab` and `#path` of z's weight edge item to each sensor in `targets`.
+async fn fan_index(
+    client: &Client,
+    table: &str,
+    targets: impl Iterator<Item = String>,
+) -> Vec<(Option<String>, Option<String>)> {
+    let mut found = Vec::new();
+    for target in targets {
+        let key = edge_key(Direction::Out, &edge("z", "weight", &target));
+        found.push(edge_index_of(client, table, key).await);
+    }
+    found
+}
+
+fn sensors() -> impl Iterator<Item = String> {
+    (0..250).map(|i| format!("s{i}"))
+}
+
+/// Given z with weight edges to 250 sensors in DynamoDB, outside the tree
+/// When z is attached under north (path 10, heading its partition), then detached
+/// Then attached, every edge item carries #lab E#north#weight and #path 1010, z's first child
+/// path, and all 250 are found from z, after 2 re-index writes beside the attach (96 edges in
+/// it, then 99 and 55); detached, no edge item carries either attribute, after 2 again.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
+    let (client, table, g, weighted) = fanned("edge-fan").await;
+    let writes = Cell::new(0);
+    let reindex = |w| {
+        writes.set(writes.get() + 1);
+        reindex_edges(&client, &table, w)
+    };
+    let has = edge("north", "has_building", "z");
+
+    let attached = add_edge_indexed(
+        &has,
+        &Properties::new(),
+        &org_tree(),
+        Some(&weighted),
+        |k| get_vertices(&client, &table, k, Read::Strong),
+        |k| query_edges(&client, &table, k, Read::Strong),
+        |w| put_edge(&client, &table, w),
+        reindex,
+    )
+    .await;
+    assert_eq!(attached, Ok(()));
+    assert_eq!(writes.replace(0), 2);
+    let indexed = (
+        Some(format!("E#{}#weight", ns("north"))),
+        Some("1010".to_owned()),
+    );
+    let found = fan_index(&client, &table, sensors()).await;
+    assert_eq!(found, vec![indexed; 250]);
+    let count = async || {
+        let found = g.v_unchecked([ns("z")]).subtree_out_e("org", "weight");
+        found.count().await
+    };
+    assert_eventually(count, Ok(250)).await;
+
+    let detached = remove_edge_indexed(
+        &has,
+        &org_tree(),
+        Some(&weighted),
+        |k| get_vertices(&client, &table, k, Read::Strong),
+        |k| query_edges(&client, &table, k, Read::Strong),
+        |w| delete_edge(&client, &table, w),
+        reindex,
+    )
+    .await;
+    assert_eq!(detached, Ok(()));
+    assert_eq!(writes.get(), 2);
+    let found = fan_index(&client, &table, sensors()).await;
+    assert_eq!(found, vec![(None, None); 250]);
+}
+
+/// Given z with weight edges to 250 sensors in DynamoDB, outside the tree
+/// When z is attached under north while, before its first follow-up, another writer removes the
+/// first edge that follow-up carries; and later detached while, before its first follow-up,
+/// another writer attaches z under north again
+/// Then the attach succeeds and the 249 edges left carry #path 1010; the detach succeeds, its
+/// follow-up is refused (z moved) and the rest skipped, so the 249 edges carry the re-attach's
+/// path 1011, not removed keys.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
+    let (client, table, g, weighted) = fanned("edge-follow").await;
+    let none = [] as [(&str, Value); 0];
+    let has = edge("north", "has_building", "z");
+    let gone = RefCell::new(None);
+    let removing = async |w: EdgeReindex| {
+        if gone.borrow().is_none() {
+            let target = w.edges[0].0.sk.rsplit('#').next().unwrap().to_owned();
+            unthrottled(async || g.remove_edge(ns("z"), "weight", target.as_str()).await)
+                .await
+                .unwrap();
+            *gone.borrow_mut() = Some(target);
+        }
+        reindex_edges(&client, &table, w).await
+    };
+
+    let attached = add_edge_indexed(
+        &has,
+        &Properties::new(),
+        &org_tree(),
+        Some(&weighted),
+        |k| get_vertices(&client, &table, k, Read::Strong),
+        |k| query_edges(&client, &table, k, Read::Strong),
+        |w| put_edge(&client, &table, w),
+        removing,
+    )
+    .await;
+    assert_eq!(attached, Ok(()));
+    let gone = gone.borrow().clone().unwrap();
+    let left = || sensors().filter(|s| ns(s) != gone);
+    let at = |path: &str| {
+        (
+            Some(format!("E#{}#weight", ns("north"))),
+            Some(path.to_owned()),
+        )
+    };
+    let found = fan_index(&client, &table, left()).await;
+    assert_eq!(found, vec![at("1010"); 249]);
+
+    let moved = Cell::new(false);
+    let moving = async |w| {
+        if !moved.replace(true) {
+            unthrottled(async || {
+                g.add_edge(ns("north"), "has_building", ns("z"), none.clone())
+                    .await
+            })
+            .await
+            .unwrap();
+        }
+        reindex_edges(&client, &table, w).await
+    };
+    let detached = remove_edge_indexed(
+        &has,
+        &org_tree(),
+        Some(&weighted),
+        |k| get_vertices(&client, &table, k, Read::Strong),
+        |k| query_edges(&client, &table, k, Read::Strong),
+        |w| delete_edge(&client, &table, w),
+        moving,
+    )
+    .await;
+    assert_eq!(detached, Ok(()));
+    assert_eq!(path_of(&client, &table, "z").await, "1011");
+    let found = fan_index(&client, &table, left()).await;
+    assert_eq!(found, vec![at("1011"); 249]);
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with

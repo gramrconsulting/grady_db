@@ -326,13 +326,14 @@ impl Graph {
         let (edge, properties): (Edge, Properties) =
             (|| Ok((edge(source, label, target)?, keyed(properties)?)))()
                 .map_err(GraphError::Invalid)?;
-        let (get, edges, put) = (
+        let (get, edges, put, reindex) = (
             |k| (self.storage.get_vertices)((k, Read::Strong)),
             |k| (self.storage.query_edges)((k, Read::Strong)),
             |w| (self.storage.put_edge)(w),
+            |w| (self.storage.reindex_edges)(w),
         );
         let (trees, index) = (&self.trees, self.path_index.as_ref());
-        logic::add_edge_indexed(&edge, &properties, trees, index, get, edges, put).await
+        logic::add_edge_indexed(&edge, &properties, trees, index, get, edges, put, reindex).await
     }
 
     /// Sets (`Some`) or removes (`None`) edge properties, as [`logic::update_edge`].
@@ -357,13 +358,14 @@ impl Graph {
         target: impl Arg<VertexId>,
     ) -> Result<(), GraphError> {
         let edge = edge(source, label, target).map_err(GraphError::Invalid)?;
-        let (get, edges, delete) = (
+        let (get, edges, delete, reindex) = (
             |k| (self.storage.get_vertices)((k, Read::Strong)),
             |k| (self.storage.query_edges)((k, Read::Strong)),
             |w| (self.storage.delete_edge)(w),
+            |w| (self.storage.reindex_edges)(w),
         );
-        let index = self.path_index.as_ref();
-        logic::remove_edge_indexed(&edge, &self.trees, index, get, edges, delete).await
+        let (trees, index) = (&self.trees, self.path_index.as_ref());
+        logic::remove_edge_indexed(&edge, trees, index, get, edges, delete, reindex).await
     }
 
     /// Re-indexes a vertex's declared out-edges from its current place, as
@@ -1388,6 +1390,7 @@ mod tests {
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
@@ -1429,6 +1432,7 @@ mod tests {
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
@@ -1879,6 +1883,7 @@ mod tests {
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
@@ -1977,23 +1982,18 @@ mod tests {
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
         assert_eq!(position(&g, "x").await, crate::keys::Position::default());
     }
 
-    /// Given z, outside the tree, with weight edges to 97 sensors
-    /// When z is attached under a
-    /// Then it is refused: 4 operations and 97 edge updates exceed 100. With one edge removed
-    /// it attaches (100 operations); given its 97th edge again, its detach is refused alike.
-    #[tokio::test]
-    async fn an_attach_or_detach_with_more_than_96_declared_edges_is_refused() {
-        let calls = Arc::new(Calls::default());
-        let g = weighted(&calls).await;
+    /// Adds z, a node outside the tree, with weight edges to the sensors n0..n<count>.
+    async fn fanned(g: &Graph, count: usize) {
         let none = [] as [(&str, Value); 0];
         g.add_vertex("z", "node", none.clone()).await.unwrap();
-        for i in 0..97 {
+        for i in 0..count {
             let sensor = format!("n{i}");
             g.add_vertex(sensor.as_str(), "sensor", none.clone())
                 .await
@@ -2002,22 +2002,173 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
 
-        let refused = g.add_edge("a", "has", "z", none.clone()).await;
-        assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
-        g.remove_edge("z", "weight", "n96").await.unwrap();
+    /// The weight edges found from `id`'s subtree, as (source, target, path), sorted.
+    async fn weights_from(g: &Graph, id: &str) -> Vec<(String, String, Option<String>)> {
+        let found = g.v_unchecked([id]).subtree_out_e("org", "weight");
+        sourced(found.edges_with_paths().await.unwrap())
+    }
+
+    /// z's weight edges to n0..n<count>, each at `path`, sorted.
+    fn fanned_at(count: usize, path: &str) -> Vec<(String, String, Option<String>)> {
+        sorted(
+            (0..count)
+                .map(|i| at("z", &format!("n{i}"), path))
+                .collect(),
+        )
+    }
+
+    /// Given z, outside the tree, with weight edges to 250 sensors
+    /// When z is attached under a, then detached
+    /// Then attached, all 250 edges are found from z at z's path 1012 (after c 1010 and d 1011)
+    /// and from a beside a's, c's and e's; the attach read both ends, queried z's weight edges
+    /// once and wrote once with 96 edges, then re-indexed the other 154 in 2 writes (99 and 55).
+    /// Detached, none is found from a or z, for the same calls; z keeps its 250 edges.
+    #[tokio::test]
+    async fn a_vertex_with_250_declared_edges_attaches_and_detaches() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        fanned(&g, 250).await;
+        let spent = || (calls.take(), calls.reindexes.swap(0, SeqCst));
+        spent();
+        let none = [] as [(&str, Value); 0];
+        let own = [
+            at("a", "m1", "10"),
+            at("c", "m2", "1010"),
+            at("e", "m3", "101010"),
+        ];
+
         g.add_edge("a", "has", "z", none.clone()).await.unwrap();
-        let found = g
-            .v_unchecked(["z"])
-            .subtree_out_e("org", "weight")
-            .count()
-            .await;
-        assert_eq!(found, Ok(96));
-        g.add_edge("z", "weight", "n96", none.clone())
-            .await
-            .unwrap();
-        let refused = g.remove_edge("a", "has", "z").await;
-        assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], 2));
+        assert_eq!(weights_from(&g, "z").await, fanned_at(250, "1012"));
+        let mut under_a = fanned_at(250, "1012");
+        under_a.extend(own.clone());
+        assert_eq!(weights_from(&g, "a").await, sorted(under_a));
+        spent();
+        g.remove_edge("a", "has", "z").await.unwrap();
+        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], 2));
+        assert_eq!(weights_from(&g, "a").await, own);
+        assert_eq!(weights_from(&g, "z").await, []);
+        assert_eq!(g.v(["z"]).out_e("weight").count().await, Ok(250));
+    }
+
+    /// Given z with weight edges to 250 sensors, attached under a by a write whose follow-ups
+    /// start only after another writer detached z again
+    /// When the follow-ups run
+    /// Then the attach succeeds, its first follow-up is refused (z moved) and the rest skipped,
+    /// so none of z's edges is left at the attach's path 1012: 1 failed re-index write and the
+    /// detach's own 2.
+    #[tokio::test]
+    async fn a_follow_up_does_not_overwrite_a_source_moved_again() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        fanned(&g, 250).await;
+        calls.reindexes.swap(0, SeqCst);
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let reindex = |w| async {
+            if first.swap(false, SeqCst) {
+                g.remove_edge("a", "has", "z").await.unwrap();
+            }
+            (g.storage.reindex_edges)(w).await
+        };
+
+        let attached = logic::add_edge_indexed(
+            &edge("a", "has", "z").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            reindex,
+        )
+        .await;
+        assert_eq!(attached, Ok(()));
+        assert_eq!(calls.reindexes.swap(0, SeqCst), 3);
+        assert_eq!(position(&g, "z").await.keys, None);
+        let own = [
+            at("a", "m1", "10"),
+            at("c", "m2", "1010"),
+            at("e", "m3", "101010"),
+        ];
+        assert_eq!(weights_from(&g, "a").await, own);
+    }
+
+    /// Given z with weight edges to 250 sensors, attached under a by a write whose first
+    /// follow-up first lets another writer remove the first edge it carries
+    /// When the follow-ups run
+    /// Then the attach succeeds: the chunk refused for the missing edge is written again without
+    /// it (3 re-index writes), and the other 249 edges are found from z at 1012.
+    #[tokio::test]
+    async fn an_edge_removed_before_its_follow_up_does_not_fail_the_attach() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        fanned(&g, 250).await;
+        calls.reindexes.swap(0, SeqCst);
+        let gone = std::sync::Mutex::new(None);
+        let reindex = |w: crate::keys::EdgeReindex| async {
+            let first = gone.lock().unwrap().is_none();
+            if first {
+                let key = &w.edges[0].0;
+                let target = key.sk.rsplit('#').next().unwrap().to_owned();
+                g.remove_edge("z", "weight", target.as_str()).await.unwrap();
+                *gone.lock().unwrap() = Some(target);
+            }
+            (g.storage.reindex_edges)(w).await
+        };
+
+        let attached = logic::add_edge_indexed(
+            &edge("a", "has", "z").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            reindex,
+        )
+        .await;
+        assert_eq!(attached, Ok(()));
+        assert_eq!(calls.reindexes.swap(0, SeqCst), 3);
+        let gone = gone.lock().unwrap().clone().unwrap();
+        let expected: Vec<_> = (fanned_at(250, "1012").into_iter())
+            .filter(|(_, target, _)| *target != gone)
+            .collect();
+        assert_eq!(expected.len(), 249);
+        assert_eq!(weights_from(&g, "z").await, expected);
+    }
+
+    /// Given z with weight edges to 250 sensors, attached under a while the first re-index
+    /// write after the attach is throttled
+    /// When the attach returns, and z's out-edges are re-indexed
+    /// Then the attach is done but reported as ReindexIncomplete(z, Throttled), with the 96
+    /// edges of its transaction at 1012 and the rest not; the re-index then finds all 250.
+    #[tokio::test]
+    async fn a_failed_follow_up_is_reported_and_repaired_by_a_reindex() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        fanned(&g, 250).await;
+
+        let attached = logic::add_edge_indexed(
+            &edge("a", "has", "z").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            |_| std::future::ready(Err(StoreError::Throttled)),
+        )
+        .await;
+        assert_eq!(
+            attached,
+            Err(GraphError::ReindexIncomplete(v("z"), StoreError::Throttled))
+        );
+        assert_eq!(path_of(&g, "z").await, "1012");
+        assert_eq!(weights_from(&g, "z").await.len(), 96);
+        g.reindex_out_edges("z").await.unwrap();
+        assert_eq!(weights_from(&g, "z").await, fanned_at(250, "1012"));
     }
 
     /// Given a tree "part" whose edges "in" point from child to parent, path-indexed with "in"
@@ -2135,6 +2286,7 @@ mod tests {
             |_| std::future::ready(Ok(read)),
             |_| std::future::ready(Ok(edges.clone())),
             |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
@@ -2151,6 +2303,7 @@ mod tests {
             |_| std::future::ready(Ok(read)),
             |_| std::future::ready(Ok(edges.clone())),
             |w| (g.storage.delete_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
