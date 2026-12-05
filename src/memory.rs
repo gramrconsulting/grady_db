@@ -172,7 +172,12 @@ impl Memory {
         if record.revision != write.revision || record.born != write.born {
             return Err(StoreError::Conflict);
         }
-        record.properties = write.properties;
+        for (name, value) in write.changes {
+            match value {
+                Some(value) => record.properties.insert(name, value),
+                None => record.properties.remove(&name),
+            };
+        }
         record.revision += 1;
         for k in write.delete {
             items.remove(&k);

@@ -697,7 +697,7 @@ async fn a_stale_update_is_refused_by_the_adapter() {
         key: vertex_key(&v(id)),
         revision: 0,
         born: born.clone(),
-        properties: [(key("age").as_str().to_owned(), Value::Int(50))].into(),
+        changes: [(key("age").as_str().to_owned(), Some(Value::Int(50)))].into(),
         delete: vec![],
         put: vec![Key {
             pk: format!("P#{}#I#50", key("age").as_str()),
@@ -978,14 +978,13 @@ async fn edges_beyond_one_query_page_are_all_read() {
     for chunk in targets.chunks(25) {
         let writes = chunk.iter().map(|target| {
             let item = edge_key(Direction::Out, &edge("hub", "links", target));
-            let props = [(
-                key("rank").as_str().to_owned(),
-                AttributeValue::N(rank(target).to_string()),
-            )];
             let put = PutRequest::builder()
                 .item("#pk", AttributeValue::S(item.pk))
                 .item("#sk", AttributeValue::S(item.sk))
-                .item("props", AttributeValue::M(props.into()))
+                .item(
+                    key("rank").as_str(),
+                    AttributeValue::N(rank(target).to_string()),
+                )
                 .build()
                 .unwrap();
             WriteRequest::builder().put_request(put).build()
@@ -2807,6 +2806,97 @@ async fn nested_values_round_trip_and_are_replaced_whole() {
         read_props(&client, &table, Direction::Out, "north", None).await,
         vec![expected]
     );
+}
+
+/// Given acme over east in the path-indexed tree, east and the edge with properties
+/// named like grady's own attributes (pk, sk, label, path, degree, revision, born, props), then
+/// each reads back as written: from its item, from the children GSI and from both edge items;
+/// after east's "label" property is set and its "path" property removed, it reads back so,
+/// with its real label and tree path unchanged, each property a top-level attribute.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn properties_named_like_grady_attributes_round_trip() {
+    let (client, table) = plant("named-alike").await;
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(org_index())
+        .build();
+    let alike = |i: i64| {
+        let names = [
+            "pk", "sk", "label", "path", "degree", "revision", "born", "props",
+        ];
+        names.map(|n| (n, Value::Int(i)))
+    };
+    // Not namespaced, as no index partition is involved: these are the very names.
+    let plain = |i| {
+        alike(i)
+            .map(|(n, value)| (PropertyKey::parse(n).unwrap(), value))
+            .into()
+    };
+    g.add_vertex(ns("east"), "site", alike(1)).await.unwrap();
+    unthrottled(async || {
+        g.add_edge(ns("acme"), "has_site", ns("east"), alike(2))
+            .await
+    })
+    .await
+    .unwrap();
+    let east = Vertex {
+        id: v("east"),
+        label: Label::parse("site").unwrap(),
+        properties: plain(1),
+    };
+
+    assert_eq!(g.get_vertex(ns("east")).await, Ok(Some(east.clone())));
+    let children = async || {
+        let found = g.v_unchecked([ns("acme")]).children("org", None).vertices();
+        found.await.unwrap()
+    };
+    // A GSI lags its table on real DynamoDB.
+    assert_eventually(children, vec![east.clone()]).await;
+    let has = EdgeWithProperties {
+        edge: edge("acme", "has_site", "east"),
+        properties: plain(2),
+    };
+    assert_eq!(
+        read_props(&client, &table, Direction::Out, "acme", None).await,
+        vec![has.clone()]
+    );
+    assert_eq!(
+        read_props(&client, &table, Direction::In, "east", None).await,
+        vec![has]
+    );
+
+    let changes = [("label", Some(Value::Int(3))), ("path", None)];
+    g.update_vertex(ns("east"), changes).await.unwrap();
+    let mut east = east;
+    let named = |n| PropertyKey::parse(n).unwrap();
+    east.properties.insert(named("label"), Value::Int(3));
+    east.properties.remove(&named("path"));
+    assert_eq!(g.get_vertex(ns("east")).await, Ok(Some(east)));
+    assert_eq!(path_of(&client, &table, "east").await, "10");
+    let raw = client
+        .get_item()
+        .table_name(&table)
+        .set_key(Some(HashMap::from([
+            (
+                "#pk".to_owned(),
+                AttributeValue::S(format!("V#{}", ns("east"))),
+            ),
+            ("#sk".to_owned(), AttributeValue::S("V".into())),
+        ])));
+    let raw = raw
+        .consistent_read(true)
+        .send()
+        .await
+        .unwrap()
+        .item
+        .unwrap();
+    let n = |n: i64| AttributeValue::N(n.to_string());
+    assert_eq!(raw.get("label"), Some(&n(3)));
+    assert_eq!(raw.get("props"), Some(&n(1)));
+    assert_eq!(raw.get("path"), None);
+    assert_eq!(raw.get("#label"), Some(&AttributeValue::S("site".into())));
 }
 
 /// Given a graph handle over the table declaring "name" for equality, "level" for ranges and

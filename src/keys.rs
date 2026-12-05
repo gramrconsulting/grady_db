@@ -1,13 +1,14 @@
 //! Key layout of every item. Pure: no DynamoDB types.
 //!
-//! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `label`, `props`, `degree`, `revision`,
-//!   and per tree `up#<tree>` and `kids#<tree>`
+//! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `#label`, `#degree`, `#revision`, `#born`,
+//!   per tree `#up#<tree>` and `#kids#<tree>`, and one per property
 //! - Index:    pk = `P#<property key>#<S|I|F|B>#<value>`, sk = `V#<id>`, for declared property keys
 //! - Range:    pk = `R#<property key>#<S|I|F>`, sk = `<ordered value>\0<id>`, for range-declared keys
-//! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, attribute `props`
-//! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, attribute `props` (a copy)
+//! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
+//! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
 //!
+//! The keys are the attributes `#pk` and `#sk`; every attribute grady owns starts with `#`.
 //! Every vertex id in a key, and in the joined ancestor list, is [`escape`]d: it holds no `#`.
 
 use std::collections::BTreeMap;
@@ -175,14 +176,14 @@ pub struct Stay {
 
 /// One atomic write: the vertex item at `key` is still at `revision` and was `born` as read
 /// (a re-added vertex restarts its revision, so the revision alone does not tell it apart); its
-/// properties become `properties` and its revision moves on, the `delete` index items go and
-/// the `put` ones come.
+/// properties in `changes` are set (`Some`) or removed (`None`), others stay, and its revision
+/// moves on; the `delete` index items go and the `put` ones come.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexUpdate {
     pub key: Key,
     pub revision: u64,
     pub born: String,
-    pub properties: BTreeMap<String, Value>,
+    pub changes: BTreeMap<String, Option<Value>>,
     pub delete: Vec<Key>,
     pub put: Vec<Key>,
 }

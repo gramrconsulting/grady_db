@@ -12,7 +12,7 @@ use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{
-    AttributeValue, CancellationReason, Delete, KeysAndAttributes, Put,
+    AttributeValue, CancellationReason, ConditionCheck, Delete, KeysAndAttributes, Put,
     ReturnValuesOnConditionCheckFailure, TransactWriteItem, Update,
 };
 
@@ -337,7 +337,7 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
     }
     for key in &write.put {
         let mut item = key_item(key.clone());
-        item.insert("props".into(), props_attr(write.properties.clone()));
+        item.extend(attributes(write.properties.clone()));
         let put = Put::builder()
             .table_name(table)
             .set_item(Some(item))
@@ -360,9 +360,48 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
     })
 }
 
-/// Applies an edge update in one transaction: each change is its own `SET` or `REMOVE` on
-/// `props`, so other properties are left alone. Nothing is written when it is refused:
-/// `Missing` naming the first absent key.
+/// An update's clauses and placeholders, a property key being a placeholder's value as it may
+/// be a reserved word or hold any character.
+#[derive(Default)]
+struct Clauses {
+    set: Vec<String>,
+    remove: Vec<String>,
+    names: HashMap<String, String>,
+    values: HashMap<String, AttributeValue>,
+}
+
+impl Clauses {
+    /// One `SET` (`Some`) or `REMOVE` (`None`) of a top-level property attribute per change.
+    fn of(changes: BTreeMap<String, Option<Value>>) -> Self {
+        let mut clauses = Self::default();
+        for (i, (key, value)) in changes.into_iter().enumerate() {
+            clauses.names.insert(format!("#p{i}"), key);
+            match value {
+                Some(value) => {
+                    clauses.values.insert(format!(":p{i}"), to_attr(value));
+                    clauses.set.push(format!("#p{i} = :p{i}"));
+                }
+                None => clauses.remove.push(format!("#p{i}")),
+            }
+        }
+        clauses
+    }
+
+    fn expression(&self) -> String {
+        let mut expression = Vec::new();
+        if !self.set.is_empty() {
+            expression.push(format!("SET {}", self.set.join(", ")));
+        }
+        if !self.remove.is_empty() {
+            expression.push(format!("REMOVE {}", self.remove.join(", ")));
+        }
+        expression.join(" ")
+    }
+}
+
+/// Applies an edge update in one transaction: each change is its own `SET` or `REMOVE` of a
+/// property attribute, so other properties are left alone; no change is a condition check.
+/// Nothing is written when it is refused: `Missing` naming the first absent key.
 // shortcut: all changes go in one update expression, which DynamoDB caps at 4 KB; very large
 // change sets fail as a storage error. Split them when that is needed.
 pub async fn update_edge(
@@ -370,46 +409,38 @@ pub async fn update_edge(
     table: &str,
     write: EdgeUpdate,
 ) -> Result<(), StoreError> {
-    let (mut set, mut remove) = (Vec::new(), Vec::new());
-    let (mut names, mut values) = (
-        HashMap::from([("#pk".to_owned(), PK.to_owned())]),
-        HashMap::new(),
-    );
-    // Placeholders, since a property key may be a reserved word or hold any character.
-    for (i, (key, value)) in write.changes.into_iter().enumerate() {
-        names.insert(format!("#p{i}"), key);
-        match value {
-            Some(value) => {
-                values.insert(format!(":p{i}"), to_attr(value));
-                set.push(format!("props.#p{i} = :p{i}"));
-            }
-            None => remove.push(format!("props.#p{i}")),
-        }
-    }
-    let mut expression = Vec::new();
-    if !set.is_empty() {
-        expression.push(format!("SET {}", set.join(", ")));
-    }
-    if !remove.is_empty() {
-        expression.push(format!("REMOVE {}", remove.join(", ")));
-    }
-    // No changes still checks that the edge exists.
-    let expression = match expression.join(" ") {
-        e if e.is_empty() => "SET props = props".to_owned(),
-        e => e,
-    };
+    let mut clauses = Clauses::of(write.changes);
+    clauses.names.insert("#pk".into(), PK.into());
+    let exists = "attribute_exists(#pk)";
     let mut items = Vec::new();
     for key in &write.keys {
-        let update = Update::builder()
-            .table_name(table)
-            .set_key(Some(key_item(key.clone())))
-            .update_expression(&expression)
-            .condition_expression("attribute_exists(#pk)")
-            .set_expression_attribute_names(Some(names.clone()))
-            .set_expression_attribute_values((!values.is_empty()).then(|| values.clone()))
-            .build()
-            .map_err(other)?;
-        items.push(TransactWriteItem::builder().update(update).build());
+        let key = Some(key_item(key.clone()));
+        let names = Some(clauses.names.clone());
+        let item = match clauses.expression() {
+            e if e.is_empty() => {
+                let check = ConditionCheck::builder()
+                    .table_name(table)
+                    .set_key(key)
+                    .condition_expression(exists)
+                    .set_expression_attribute_names(names)
+                    .build()
+                    .map_err(other)?;
+                TransactWriteItem::builder().condition_check(check).build()
+            }
+            e => {
+                let update = Update::builder()
+                    .table_name(table)
+                    .set_key(key)
+                    .update_expression(e)
+                    .condition_expression(exists)
+                    .set_expression_attribute_names(names)
+                    .set_expression_attribute_values(Some(clauses.values.clone()))
+                    .build()
+                    .map_err(other)?;
+                TransactWriteItem::builder().update(update).build()
+            }
+        };
+        items.push(item);
     }
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(i, _) => StoreError::Missing(write.keys[i].clone()),
@@ -512,7 +543,7 @@ pub async fn query_index(
         Some(IndexItem {
             key: key_of(item).ok()?,
             label: text(LABEL)?,
-            properties: props_of(item.get("props")?)?,
+            properties: properties_of(item)?,
             path: TreePath::parse(&text(PATH)?)?,
         })
     };
@@ -534,7 +565,7 @@ pub async fn query_edges(
 }
 
 fn edge_item_of(item: &Item) -> Result<EdgeItem, StoreError> {
-    let properties = item.get("props").and_then(props_of);
+    let properties = properties_of(item);
     let properties =
         properties.ok_or_else(|| StoreError::Other(format!("malformed edge item: {item:?}")))?;
     Ok(EdgeItem {
@@ -604,7 +635,23 @@ fn key_of(item: &Item) -> Result<Key, StoreError> {
     }
 }
 
-/// A stored `props` map; `None` if it is not a map of supported values.
+/// The properties of a vertex or edge item: every attribute not named with `#`; `None` if one
+/// is not a supported value.
+fn properties_of(item: &Item) -> Option<BTreeMap<String, Value>> {
+    (item.iter())
+        .filter(|(name, _)| !name.starts_with('#'))
+        .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
+        .collect()
+}
+
+/// Properties as item attributes, one each.
+fn attributes(
+    properties: BTreeMap<String, Value>,
+) -> impl Iterator<Item = (String, AttributeValue)> {
+    properties.into_iter().map(|(k, v)| (k, to_attr(v)))
+}
+
+/// A stored map value; `None` if it is not a map of supported values.
 fn props_of(attr: &AttributeValue) -> Option<BTreeMap<String, Value>> {
     (attr.as_m().ok()?.iter())
         .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
@@ -663,7 +710,7 @@ pub async fn put_vertex(
     let (key, record, index) = write.record(stamp());
     let mut item = key_item(key);
     item.insert(LABEL.into(), AttributeValue::S(record.label));
-    item.insert("props".into(), props_attr(record.properties));
+    item.extend(attributes(record.properties));
     let number = |n: u64| AttributeValue::N(n.to_string());
     item.insert(DEGREE.into(), number(record.degree));
     item.insert(REVISION.into(), number(record.revision));
@@ -712,12 +759,7 @@ pub async fn put_vertex(
 }
 
 fn props_attr(properties: BTreeMap<String, Value>) -> AttributeValue {
-    AttributeValue::M(
-        properties
-            .into_iter()
-            .map(|(k, v)| (k, to_attr(v)))
-            .collect(),
-    )
+    AttributeValue::M(attributes(properties).collect())
 }
 
 fn put_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
@@ -738,25 +780,29 @@ fn delete_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
     Ok(TransactWriteItem::builder().delete(delete).build())
 }
 
-/// Applies a vertex update in one transaction: properties and revision on the vertex item
-/// (its degree untouched), index items deleted and put. Nothing is written when it is refused:
+/// Applies a vertex update in one transaction: each changed property set or removed and the
+/// revision moved on, on the vertex item (its degree untouched), index items deleted and put. Nothing is written when it is refused:
 /// `Missing` if the vertex is gone, `Conflict` if its revision or creation stamp differ from the
 /// write's.
+// shortcut: all changes go in one update expression, capped at 4 KB, as in `update_edge`.
 pub async fn update_vertex(
     client: &Client,
     table: &str,
     write: VertexUpdate,
 ) -> Result<(), StoreError> {
     let number = |n: u64| AttributeValue::N(n.to_string());
+    let mut clauses = Clauses::of(write.changes);
+    clauses.set.push(format!("{REVISION} = :next"));
     let update = Update::builder()
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
-        .update_expression("SET props = :props, #revision = :next")
+        .update_expression(clauses.expression())
         .condition_expression("#revision = :revision AND #born = :born")
+        .set_expression_attribute_names(Some(clauses.names))
+        .set_expression_attribute_values(Some(clauses.values))
         .expression_attribute_names(REVISION, REVISION)
         .expression_attribute_names(BORN, BORN)
         .expression_attribute_values(":born", AttributeValue::S(write.born))
-        .expression_attribute_values(":props", props_attr(write.properties))
         .expression_attribute_values(":next", number(write.revision + 1))
         .expression_attribute_values(":revision", number(write.revision))
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
@@ -839,7 +885,7 @@ pub async fn get_vertex(
 fn record_of(item: &Item) -> Result<Record, StoreError> {
     let record = || {
         let label = item.get(LABEL)?.as_s().ok()?.clone();
-        let properties = props_of(item.get("props")?)?;
+        let properties = properties_of(item)?;
         let number = |name| item.get(name)?.as_n().ok()?.parse().ok();
         let (degree, revision) = (number(DEGREE)?, number(REVISION)?);
         let born = item.get(BORN)?.as_s().ok()?.clone();

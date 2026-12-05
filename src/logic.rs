@@ -176,23 +176,21 @@ where
         return Err(GraphError::VertexMissing(id.clone()));
     };
     let (revision, born) = (record.revision, record.born.clone());
-    let mut properties = parse_vertex(id, record)?.properties;
-    let (mut delete, mut put) = (Vec::new(), Vec::new());
+    let properties = parse_vertex(id, record)?.properties;
+    let (mut delete, mut put, mut changed) = (Vec::new(), Vec::new(), BTreeMap::new());
     for (k, new) in changes {
-        let old = match new {
-            Some(value) => properties.insert(k.clone(), value.clone()),
-            None => properties.remove(k),
-        };
-        if old.as_ref() != new.as_ref() {
+        let old = properties.get(k);
+        if old != new.as_ref() {
             delete.extend(old.iter().flat_map(|v| index_items(indexes, id, k, v)));
             put.extend(new.iter().flat_map(|v| index_items(indexes, id, k, v)));
+            changed.insert(k.as_str().to_owned(), new.clone());
         }
     }
     let write = VertexUpdate {
         key,
         revision,
         born,
-        properties: stored(&properties),
+        changes: changed,
         delete,
         put,
     };
@@ -862,7 +860,12 @@ mod tests {
             if record.revision != write.revision || record.born != write.born {
                 return Err(StoreError::Conflict);
             }
-            record.properties = write.properties;
+            for (name, value) in write.changes {
+                match value {
+                    Some(value) => record.properties.insert(name, value),
+                    None => record.properties.remove(&name),
+                };
+            }
             record.revision += 1;
             for k in write.delete {
                 items.remove(&k);
@@ -1940,7 +1943,7 @@ mod tests {
     }
 
     /// Given alice (age 42, name Al), both equality-indexed, when age is set to 42 again and
-    /// name to Bo, then the write replaces the name items only and keeps her age.
+    /// name to Bo, then the write changes and replaces the name items only and keeps her age.
     #[tokio::test]
     async fn an_unchanged_property_keeps_its_index_items() {
         let store = Store::default();
@@ -1964,8 +1967,8 @@ mod tests {
                 (write.delete.clone(), write.put.clone()),
                 (vec![name("Al")], vec![name("Bo")])
             );
-            let age = write.properties.get("age");
-            assert_eq!(age, Some(&Value::Int(42)));
+            let changed = write.changes.keys().collect::<Vec<_>>();
+            assert_eq!(changed, ["name"]);
             store.update_vertex(write)
         })
         .await

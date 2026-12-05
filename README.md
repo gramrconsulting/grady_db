@@ -27,7 +27,7 @@ aws dynamodb create-table --table-name graph \
   --billing-mode PAY_PER_REQUEST
 ```
 
-With a tree indexed by path, add its three GSIs (all keys strings; `path` is projected only where it is not the sort key):
+With a tree indexed by path, add its three GSIs (all keys strings, every attribute projected):
 
 ```sh
 aws dynamodb create-table --table-name graph \
@@ -38,11 +38,11 @@ aws dynamodb create-table --table-name graph \
   --billing-mode PAY_PER_REQUEST \
   --global-secondary-indexes '[
     {"IndexName":"subtree","KeySchema":[{"AttributeName":"#sub","KeyType":"HASH"},{"AttributeName":"#path","KeyType":"RANGE"}],
-     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["#label","props"]}},
+     "Projection":{"ProjectionType":"ALL"}},
     {"IndexName":"labels","KeySchema":[{"AttributeName":"#lab","KeyType":"HASH"},{"AttributeName":"#path","KeyType":"RANGE"}],
-     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["#label","props"]}},
+     "Projection":{"ProjectionType":"ALL"}},
     {"IndexName":"children","KeySchema":[{"AttributeName":"#kid","KeyType":"HASH"},{"AttributeName":"#sib","KeyType":"RANGE"}],
-     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["#label","props","#path"]}}]'
+     "Projection":{"ProjectionType":"ALL"}}]'
 ```
 
 An existing table gets them with `update-table`, one GSI at a time (DynamoDB creates one per request). With CloudFormation, add one per stack update, and not through a CDK hotswap deploy, which creates the index without recording it in the stack.

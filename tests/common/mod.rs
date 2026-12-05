@@ -80,14 +80,9 @@ pub async fn ensure_table(client: &Client) {
                 .build()
                 .unwrap()
         };
-        // The path is the sort key of the other two, so only children projects it.
-        let mut include = vec!["#label".to_owned(), "props".to_owned()];
-        if index == "children" {
-            include.push("#path".to_owned());
-        }
+        // Every attribute: properties are attributes of their own.
         let projection = Projection::builder()
-            .projection_type(ProjectionType::Include)
-            .set_non_key_attributes(Some(include))
+            .projection_type(ProjectionType::All)
             .build();
         request = request.global_secondary_indexes(
             GlobalSecondaryIndex::builder()
