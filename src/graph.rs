@@ -1341,6 +1341,45 @@ mod tests {
         assert_eq!(position(&g, "c").await.path, "11");
     }
 
+    /// Given p under r, and an attach of c under p computed from a read
+    /// When p is detached and attached under r again after that read (same ancestors, a new path)
+    /// Then the attach of c conflicts: its path would start with the path p no longer has.
+    #[tokio::test]
+    async fn a_parent_moved_since_the_read_conflicts_in_a_path_tree() {
+        let g = pathed(0);
+        grown(&g, &[("r", "p")]).await;
+        g.add_vertex("c", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let keys = vec![
+            crate::keys::vertex_key(&v("p")),
+            crate::keys::vertex_key(&v("c")),
+        ];
+        let stale = (g.storage.get_vertices)((keys, Read::Strong))
+            .await
+            .unwrap();
+        g.remove_edge("r", "has", "p").await.unwrap();
+        g.add_edge("r", "has", "p", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(position(&g, "p").await.path, "11");
+
+        let late = logic::add_edge_indexed(
+            &edge("p", "has", "c").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |_| std::future::ready(Ok(stale)),
+            |w| (g.storage.put_edge)(w),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        g.add_edge("p", "has", "c", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(position(&g, "c").await.path, "1110");
+    }
+
     /// Given a chain in a path tree, each level adding 2 bytes to the path
     /// Then level 512 (1,024 bytes) is attached and level 513 is refused, far past the 96
     /// levels a closure tree allows.

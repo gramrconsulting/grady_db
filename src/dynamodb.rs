@@ -211,6 +211,15 @@ fn vertex_update(
                     values.insert(format!(":{NEXT}"), number(n as i64));
                 }
             }
+            // The child's path extends the parent's as read: a parent moved since has another.
+            names.insert(format!("#{PATH}"), PATH.to_owned());
+            match index.above.as_str() {
+                "" => conditions.push(format!("attribute_not_exists(#{PATH})")),
+                above => {
+                    conditions.push(format!("#{PATH} = :above"));
+                    values.insert(":above".into(), AttributeValue::S(above.to_owned()));
+                }
+            }
         }
     }
     for (i, d) in detach.iter().enumerate() {
@@ -437,7 +446,7 @@ pub async fn query_prefix(
 /// Every vertex a tree index holds in the partition whose sort key starts with the prefix, with
 /// its label, properties and path, across all pages. A GSI read: eventually consistent only.
 /// The table needs the GSIs `subtree` (`sub`, `path`), `labels` (`lab`, `path`) and
-/// `children` (`kid`, `sib`), each projecting `label`, `props` and `path`.
+/// `children` (`kid`, `sib`), each projecting `label` and `props`, `children` also `path`.
 pub async fn query_index(
     client: &Client,
     table: &str,

@@ -288,7 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- The table needs three GSIs, each projecting `label`, `props` and `path` (`INCLUDE`): `subtree` (`sub`, `path`), `labels` (`lab`, `path`) and `children` (`kid`, `sib`), all string keys. See [docs/storage-layout.md](docs/storage-layout.md).
+- The table needs three GSIs with string keys, each projecting `label` and `props` (`INCLUDE`): `subtree` (`sub`, `path`), `labels` (`lab`, `path`) and `children` (`kid`, `sib`), which projects `path` too. See [docs/storage-layout.md](docs/storage-layout.md).
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
 - An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level while a parent has had at most 36 children.
 - Children of one parent attached at the same time conflict (`Conflict`): retry.

@@ -171,6 +171,7 @@ Every write that reads first plans its transaction from one strongly consistent 
 | | | the child's label (closure sort keys) | child `label = <read>` (closed here) |
 | | | the parent's ancestors (the child's ancestors, the closure partitions) | parent `up#t = <read>`, or absent |
 | | | the parent's label and child count | not used |
+| | | in the path-indexed tree: the parent's next ordinal and path (the child's path and index keys) | parent `nxt = <read>` and `path = <read>`, each absent if none |
 | `remove_edge` of no declared tree | none | nothing | both edge items `attribute_exists(pk)`, both vertices exist |
 | `remove_edge`, per declared tree, child hanging under the edge | the child | the decision to detach, the ancestors (closure items deleted) | child `up#t = <read>` |
 | | | the child has no children | child `kids#t` absent or 0 |

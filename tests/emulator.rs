@@ -2218,6 +2218,28 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     assert_eq!(late, Err(GraphError::Conflict));
     assert_eq!(position(&client, &table, "zeta").await, Position::default());
     assert_eq!(position(&client, &table, "acme").await.next, 3);
+
+    // m1, read under its path 12, is moved to 13 (same ancestors) before zeta attaches under it.
+    let stale_keys = vec![vertex_key(&v("m1")), vertex_key(&v("zeta"))];
+    let stale = get_vertices(&client, &table, stale_keys, Read::Strong)
+        .await
+        .unwrap();
+    detach_path(&client, &table, &sensor).await.unwrap();
+    attach_path(&client, &table, &sensor).await.unwrap();
+    let late = add_edge_indexed(
+        &edge("m1", "has_company", "zeta"),
+        &Properties::new(),
+        &org_tree(),
+        Some(&org_index()),
+        |_| std::future::ready(Ok(stale)),
+        |w| put_edge(&client, &table, w),
+    )
+    .await;
+    assert_eq!(late, Err(GraphError::Conflict));
+    attach_path(&client, &table, &edge("m1", "has_company", "zeta"))
+        .await
+        .unwrap();
+    assert_eq!(position(&client, &table, "zeta").await.path, "1310");
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with

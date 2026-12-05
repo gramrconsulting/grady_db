@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange, Place,
-    Position, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Indexed, Key, KeyRange,
+    Place, Position, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -210,8 +210,9 @@ impl Memory {
             if record(&mut items, &a.child).label != a.label {
                 return Err(StoreError::Conflict);
             }
-            let next = record(&mut items, &a.parent).position.next;
-            if a.index.as_ref().is_some_and(|i| i.ordinal != next) {
+            let parent = &record(&mut items, &a.parent).position;
+            let moved = |i: &Indexed| i.ordinal != parent.next || i.above != parent.path;
+            if a.index.as_ref().is_some_and(moved) {
                 return Err(StoreError::Conflict);
             }
         }

@@ -662,6 +662,7 @@ fn indexed(
         labels: label_partition(root, &path, depth, label).ok_or_else(corrupt)?,
         children: children_partition(above),
         sibling: children_sort(label, child),
+        above: parent.position.path.clone(),
         path,
         ordinal,
     })

@@ -435,7 +435,11 @@ async fn create_table(client: &Client, table: &str) {
         );
     }
     for (index, hash, range) in INDEXES {
-        let include = ["label", "props", "path"].map(str::to_owned).to_vec();
+        // The path is the sort key of the other two, so only children projects it.
+        let mut include = vec!["label".to_owned(), "props".to_owned()];
+        if index == "children" {
+            include.push("path".to_owned());
+        }
         let projection = Projection::builder()
             .projection_type(ProjectionType::Include)
             .set_non_key_attributes(Some(include))

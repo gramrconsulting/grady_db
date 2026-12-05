@@ -82,7 +82,7 @@ One declared tree of a table may be indexed by path (`PathIndex`) instead of clo
 - `nxt` only grows: a detached child's ordinal is not given out again, so a path never names two vertices.
 - A vertex `partition_depth` levels below a root and everything under it share `sub` (and `lab` per label); a vertex above that depth has a partition of its own. The root's id is in the key, so two roots never share one.
 
-The table must have three GSIs, each with string keys and projecting `label`, `props` and `path` (`INCLUDE`):
+The table must have three GSIs, each with string keys and projecting `label` and `props` (`INCLUDE`); `children` projects `path` too, which is the sort key of the other two:
 
 | GSI | Partition key | Sort key | Answers |
 |---|---|---|---|
@@ -122,7 +122,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 - Attach (`add_edge` of an edge whose label is in a declared tree): both ends are read first (one BatchGetItem). The child's update sets `up#<tree>` under the condition that it has no `up#<tree>`, no or zero `kids#<tree>`, and its `label` as read (the closure items carry it). The parent's update adds 1 to `kids#<tree>` under the condition that its `up#<tree>` is as read (or absent). One closure item per ancestor of the child, the parent included. Operations: 2 edge items + 2 vertex updates + one per ancestor, so a vertex may be at most 96 levels below its root.
 - Detach (`remove_edge` of the edge through which the child hangs under the parent): the child is read first. The child's update removes `up#<tree>` under the condition that it is as read, the child has no children and its `label` is as read; the parent's update adds -1 to `kids#<tree>`. Its closure items are deleted.
 - Stay (`remove_edge` of a tree-label edge through which the child was read not hanging: added without the tree declared, or the child missing): the child's update is conditioned on `up#<tree>` being as read (absent if none), so an edge attached since the read is not removed from under its child.
-- In the path-indexed tree an attach writes no closure item. The child's update also sets `path`, `sub`, `lab`, `kid` and `sib`; the parent's also adds 1 to `nxt` under the condition that it is as read (absent if it never had a child). 4 operations at any depth; a path over 1,024 bytes is refused before the write (`PathTooLong`). A detach removes the five attributes from the child and leaves the parent's `nxt`.
+- In the path-indexed tree an attach writes no closure item. The child's update also sets `path`, `sub`, `lab`, `kid` and `sib`; the parent's also adds 1 to `nxt` under the condition that `nxt` (absent if it never had a child) and its own `path` (absent for a root) are as read. 4 operations at any depth; a path over 1,024 bytes is refused before the write (`PathTooLong`). A detach removes the five attributes from the child and leaves the parent's `nxt`.
 - A failed tree condition (a vertex changed since the read) is `Conflict`.
 
 ### How refusals are told apart

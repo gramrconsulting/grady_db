@@ -69,9 +69,11 @@ pub struct Position {
 }
 
 /// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
-/// `next` as read, which must still hold and then moves on by one.
+/// path (`above`, empty for a root) and `next` as read, which must both still hold; `next`
+/// then moves on by one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Indexed {
+    pub above: String,
     pub path: String,
     pub subtree: String,
     pub labels: String,

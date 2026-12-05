@@ -63,8 +63,8 @@ Status: built. One tree a table can be indexed by path (`PathIndex`); closure tr
 | Requests | 299,998 | 299,998 |
 | Write units | 2,391,230 (23.9 a vertex) | 1,200,093 (12.0 a vertex) |
 | Read units | 199,998 | 199,998 |
-| Table items | 1,045,617 | 299,998 |
-| Index entries | 0 | 299,997 (three a vertex) |
+| Table items | 1,045,617 (counted) | 299,998 (three a vertex, as counted at 10,000) |
+| Index entries | 0 | 299,997 (three a vertex, as counted at 10,000) |
 | Conflicts retried | 0 | 0 |
 
 - The closure cost follows the depth: 1 unit for the vertex and 2 for each of 4 + depth operations of the attach. The path cost does not depend on depth: 1 for the vertex, 8 for the attach, 3 for the index entries.
