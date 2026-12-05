@@ -513,8 +513,8 @@ pub async fn query_prefix(
 
 /// Every vertex a tree index holds in the partition whose sort key starts with the prefix, with
 /// its label, properties and path, across all pages. A GSI read: eventually consistent only.
-/// The table needs the GSIs `subtree` (`sub`, `path`), `labels` (`lab`, `path`) and
-/// `children` (`kid`, `sib`), each projecting `label` and `props`, `children` also `path`.
+/// The table needs the GSIs `subtree` (`#sub`, `#path`), `labels` (`#lab`, `#path`) and
+/// `children` (`#kid`, `#sib`), each projecting every attribute.
 pub async fn query_index(
     client: &Client,
     table: &str,

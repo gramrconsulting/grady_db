@@ -18,7 +18,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ### The table
 
-The library does not create tables. Create one with a string partition key `pk` and a string sort key `sk`. It needs no secondary index unless a tree is indexed by path (see [A tree indexed by path](#a-tree-indexed-by-path)):
+The library does not create tables. Create one with a string partition key `#pk` and a string sort key `#sk`. It needs no secondary index unless a tree is indexed by path (see [A tree indexed by path](#a-tree-indexed-by-path)):
 
 ```sh
 aws dynamodb create-table --table-name graph \
@@ -193,7 +193,7 @@ async fn main() -> Result<(), GraphError> {
 }
 ```
 
-- `update_vertex` and `delete_vertex` are optimistic: they read the vertex and write only if its revision and properties are still as read (so a vertex deleted and added again since is told apart). If another writer got there first, the result is `GraphError::Conflict` and nothing was written; call again (it reads again).
+- `update_vertex` and `delete_vertex` are optimistic: they read the vertex and write only if its revision and creation stamp are still as read (so a vertex deleted and added again since is told apart). If another writer got there first, the result is `GraphError::Conflict` and nothing was written; call again (it reads again).
 - Degree rule: each vertex counts its edges in the same transaction as the edge write, and `delete_vertex` requires that count to be 0. There is no cascade, because a cascade over more than 100 items cannot be atomic.
 - Refusals for missing or existing things: `VertexMissing`, `EdgeMissing`, `VertexExists`, `EdgeExists`.
 
@@ -324,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- The table needs three GSIs with string keys, each projecting `label` and `props` (`INCLUDE`): `subtree` (`sub`, `path`), `labels` (`lab`, `path`) and `children` (`kid`, `sib`), which projects `path` too. See [docs/storage-layout.md](docs/storage-layout.md).
+- The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`#sub`, `#path`), `labels` (`#lab`, `#path`) and `children` (`#kid`, `#sib`). See [docs/storage-layout.md](docs/storage-layout.md).
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
 - An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level while a parent has had at most 36 children.
 - Children of one parent attached at the same time conflict (`Conflict`): retry.
@@ -507,7 +507,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 All operations return `Result<_, GraphError>`. Two variants are retryable, and nothing was written when either is returned:
 
-- `GraphError::Conflict`: another writer changed an item this write depends on (a vertex's revision or properties, a tree position or a child's label, or a DynamoDB transaction conflict). Call the operation again; it reads again.
+- `GraphError::Conflict`: another writer changed an item this write depends on (a vertex's revision or creation stamp, a tree position or a child's label, or a DynamoDB transaction conflict). Call the operation again; it reads again.
 - `GraphError::Throttled`: DynamoDB refused the request for capacity, after the SDK's own retries. Wait, then call again with backoff.
 
 Every other variant is final for the same input: an argument that does not parse (`Invalid`), a refusal by the graph rules (`VertexMissing`, `EdgeExists`, `VertexHasEdges`, `TreeHasChildren`, `TransactionTooLarge`, ...), invalid stored data (`CorruptVertex`, `CorruptEdge`, `CorruptKey`), or `Storage` for any other DynamoDB error.

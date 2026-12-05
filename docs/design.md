@@ -9,7 +9,7 @@
 - **Works from short-lived and long-lived callers.** Lambda has no warm cache, so nothing may depend on a warm cache or a background process.
 - **No transactor.** No single serial writer as in Datomic. Writers are independent and use DynamoDB's conditional writes and transactions where atomicity is needed.
 - **Eventual consistency is acceptable on reads.** So GSIs and stream-maintained items are allowed on read paths. Queries read eventually consistently. The read a conditional write is computed from reads strongly (provisional, below): a stale one there refuses a vertex just written; its conditions catch every change since the read as `Conflict` (see Write atomicity).
-- **The library does not manage tables.** The caller creates the table (string `pk` and `sk`). The tests create their own.
+- **The library does not manage tables.** The caller creates the table (string `#pk` and `#sk`). The tests create their own.
 - **Futures are `Send`.** Every async function returns a `Send` future when the storage closures and their futures are, and `Graph` is `Send + Sync`, so queries run inside `tokio::spawn` on a multi-threaded runtime and an `Arc<Graph>` serves an ordinary async service. The core still runs on non-`Send` closures (the unit-test fakes use `RefCell`). The library depends on no runtime; tokio is a dev-dependency.
 - **Storage is injected as closures.** `logic` and `traversal` are pure and take async closures; only `dynamodb` names the AWS SDK. Unit tests run on in-memory closures, with no mocks and no storage trait.
 
@@ -19,7 +19,7 @@
 - **`add_edge` requires both vertices to exist**, checked in the edge's transaction: the degree updates carry the existence condition.
 - **A degree counter on each vertex** counts its edge items, updated in the edge's transaction, so `delete_vertex` can require zero edges atomically.
 - **No cascade on `delete_vertex`.** The caller removes edges first: a cascade over more than 100 items cannot be atomic.
-- **Optimistic writes.** `update_vertex` and `delete_vertex` read (strongly consistent), then write conditioned on the read revision. A stale revision and a DynamoDB `TransactionConflict` are both `GraphError::Conflict`: nothing was written, read again and retry. A failed condition wins over a conflict.
+- **Optimistic writes.** `update_vertex` and `delete_vertex` read (strongly consistent), then write conditioned on the read revision and creation stamp (`#born`). A stale revision and a DynamoDB `TransactionConflict` are both `GraphError::Conflict`: nothing was written, read again and retry. A failed condition wins over a conflict.
 - **`update_vertex` changes properties only**; label and id are immutable. Only properties whose value changes get new index items. The 100-operation check runs before any call, so it uses an upper bound (1 + 2 per declared index kind per changed key).
 - **Edge properties** are stored on both edge items, so one query returns edges with properties in either direction. `update_edge` writes each changed property on its own with no read, so concurrent updates of different properties all survive.
 - **Vertex ids are any non-empty text**, because ids come from data. The key layer escapes them.
@@ -27,6 +27,8 @@
 
 ### Index layout
 
+- **Flat items, grady's attributes prefixed with `#`.** Each property of a vertex or edge is a top-level attribute named by its key, beside the library's own attributes, which all start with `#` (`#pk`, `#sk`, `#label`, `#degree`, `#revision`, `#born`, `#up#<tree>`, `#kids#<tree>`, `#path`, `#sub`, `#lab`, `#kid`, `#sib`, `#nxt`). A property key may not contain `#`, so the two never collide, and reading an item takes every attribute not starting with `#` as a property. Reason: DynamoDB's own features then work on any property: a GSI, a vector index, a stream filter or a TTL can name it directly, which a `props` map hides. A vertex update sets and removes the changed attributes only. The three path-index GSIs project `ALL`, as there is no single attribute to include. Items of the earlier layout read as malformed; there is no migration.
+- **A creation stamp tells a re-added vertex apart.** `add_vertex` writes `#born` once, the time and a random number chosen by storage (the adapter; `Memory` counts), and `update_vertex`/`delete_vertex` are conditioned on `#revision` and `#born` as read. A vertex deleted and added again restarts at revision 0 but gets a new stamp, so a stale writer fails even when the properties are the same. This replaces the comparison with the properties as read, which a flat item no longer holds in one attribute and which let a re-add with equal properties take a stale write. `logic` stays pure: the stamp is made in the storage port.
 - **Candidate B of the research report.** Each edge is two base-table items, one per end, written in one transaction. The in-edge is target-first, so `in()` works with or without a label. No GSI for the reverse direction. Reason: every surveyed graph store keeps a small fixed set of sort orders rather than materialised paths (see the report).
 - **Value indexes are declared by the caller** (`Indexes`, passed to every call) and stored as base-table items in the vertex's transaction, so an index item never outlives or contradicts its vertex. Nothing about the declaration is stored. Equality and range are separate kinds: the equality item has the value in its partition key, so ranges need a second layout.
 - **No backfill.** A vertex written before a key was declared, or by a writer with another declaration, is missing from the index, and a lookup cannot tell. `update_vertex` and `delete_vertex` compute index items from the declaration passed to them: a different one orphans items (an index start then yields a vertex that no longer matches or exists) or misses them. Callers pass the same declaration everywhere.
@@ -61,27 +63,27 @@
 
 ### Edge properties
 
-- the names `EdgeWithProperties`, `EdgeItem`, `EdgeUpdate`, `CorruptEdge` (a stored edge property key that does not parse); `add_edge` takes the properties as a separate argument; an empty `props` map is always written, so per-property `SET props.#k` works; an empty change set still checks the edge exists (`SET props = props`); all changes in one update expression (a `shortcut:`, DynamoDB caps expressions at 4 KB).
+- the names `EdgeWithProperties`, `EdgeItem`, `EdgeUpdate`, `CorruptEdge` (a stored edge property key that does not parse); `add_edge` takes the properties as a separate argument; each change is its own `SET #pN` or `REMOVE #pN` of a top-level attribute; an empty change set still checks the edge exists (a ConditionCheck of both items); all changes in one update expression (a `shortcut:`, DynamoDB caps expressions at 4 KB).
 
 ### The path-indexed tree
 
-- the names `PathIndex`, `path_index`, `Position`, `IndexKeys`, `TreePath`, `Indexed`, `IndexQuery`, `IndexItem`, `TreeIndex`, `PathTooLong`, `NotPathIndexed`; the attribute names `path`, `sub`, `lab`, `kid`, `sib`, `nxt` and the GSI names `subtree`, `labels`, `children`, fixed, since one tree a table uses them; the partition key prefixes `S#`, `L#`, `K#`.
+- the names `PathIndex`, `path_index`, `Position`, `IndexKeys`, `TreePath`, `Indexed`, `IndexQuery`, `IndexItem`, `TreeIndex`, `PathTooLong`, `NotPathIndexed`; the attribute names `#path`, `#sub`, `#lab`, `#kid`, `#sib`, `#nxt` and the GSI names `subtree`, `labels`, `children`, fixed, since one tree a table uses them; the partition key prefixes `S#`, `L#`, `K#`.
 - a path component is the ordinal in base 36 led by its digit count in base 36: prefix-free, 2 bytes for the first 36 children. A path is a type (`TreePath`), built only by extending a parent's or by parsing a stored one, and a vertex has all five index keys or none (`Option<IndexKeys>`).
 - the subtree and label partitions are keyed by the id of the vertex that heads them, not by a path prefix, so `descendants` can query the partition its start would head beside the start's read: one round trip for a start at the partition depth, at the cost of one wasted query for any other start.
 - the next ordinal is taken in the attach under the condition that it is as read, so siblings attached at once conflict (a `shortcut:` in `logic`: take it with an atomic counter update first when a parent is written by many at once).
 - `add_edge_indexed` and `remove_edge_indexed` beside `add_edge` and `remove_edge`, so callers without a path tree are unchanged; the core's terminals take a sixth closure, the tree index query, and `no_tree_index` for callers without one.
 - the handle rewrites `descendants` and `children` of the path tree into index reads at the terminal (`Traversal::indexed`), bodies included, so the builder needs no knowledge of the declaration; `children` of any other tree is refused at run time.
 - vertices found in an index are cached with label and properties but without ancestry; `ancestors` and `nearest` read those vertices' items (`load_placed`).
-- `props` is projected whole into all three indexes (no per-key projection), so every property write costs three index writes.
+- every attribute is projected into all three indexes (`ALL`), so every write to an attached vertex item, a property write or an edge write moving `#degree`, `#kids#` or `#nxt`, costs three index writes.
 
 ### Declared trees
 
-- the names `Trees`, `Tree`, `TreeName`, `Parent`, `Place`, `Attach`, `Detach`, `TreeParentExists`, `TreeHasChildren` (attach and detach alike), `TreeLoop`, `closure_key`, `closure_prefix`, `descendant_from_closure_key`, `Ancestry`; the `T#` prefix and 3-digit depth; ancestors stored as one `#`-joined string (a string equality is the guard condition) rather than a list; flat `up#<tree>`/`kids#<tree>` attributes rather than a map (no parent map has to exist for `SET`, and old vertices need no migration); refusals decided from the (strongly consistent) read, the transaction's conditions only guarding against change (`Conflict`); an edge label matching several declared trees attaches in each; `has_formula` left out of the hierarchy test's node tree.
+- the names `Trees`, `Tree`, `TreeName`, `Parent`, `Place`, `Attach`, `Detach`, `TreeParentExists`, `TreeHasChildren` (attach and detach alike), `TreeLoop`, `closure_key`, `closure_prefix`, `descendant_from_closure_key`, `Ancestry`; the `T#` prefix and 3-digit depth; ancestors stored as one `#`-joined string (a string equality is the guard condition) rather than a list; flat `#up#<tree>`/`#kids#<tree>` attributes rather than a map (no parent map has to exist for `SET`, and old vertices need no migration); refusals decided from the (strongly consistent) read, the transaction's conditions only guarding against change (`Conflict`); an edge label matching several declared trees attaches in each; `has_formula` left out of the hierarchy test's node tree.
 - `nearest` as the way to expose distance (rather than an ordered `ancestors` with `limit`), the names `ancestors`, `descendants`, `nearest`, `descend`; no depth bound on `descendants` (the depth is in the sort key, so a bound is a filter or, with a label, a range: add it when a query needs it) and no `parent`/`children` steps (children is the one-query hop over the tree's labels; no query needed `parent` so far); `Cache` as a struct of vertices and ancestries.
 
 ### Vertex writes
 
-- `degree` and `revision` as fields of `keys::Record` (degree is read but never turned into a property); `changes` as `BTreeMap<PropertyKey, Option<Value>>`; a no-op update still writes and bumps the revision; the conservative 100-operation bound above; old values are not checked for NUL (only new ones); the names `EdgeDelete`, `VertexUpdate`, `VertexDelete`, `EdgeMissing`, `VertexHasEdges`, `Conflict`, `TransactionTooLarge`, `StoreError::{Conflict, HasEdges}`; the adapter tells refusals apart with `ReturnValuesOnConditionCheckFailure::ALL_OLD` on the one conditioned vertex operation; `degree` is maintained with `ADD`.
+- `degree`, `revision` and `born` as fields of `keys::Record`; `VertexWrite` holds only what `logic` decides and `VertexWrite::record` builds the stored item from a stamp; `VertexUpdate::changes` holds only the properties whose value changes; the adapter's stamp is the time in nanoseconds and a `RandomState` hash, std only (degree is read but never turned into a property); `changes` as `BTreeMap<PropertyKey, Option<Value>>`; a no-op update still writes and bumps the revision; the conservative 100-operation bound above; old values are not checked for NUL (only new ones); the names `EdgeDelete`, `VertexUpdate`, `VertexDelete`, `EdgeMissing`, `VertexHasEdges`, `Conflict`, `TransactionTooLarge`, `StoreError::{Conflict, HasEdges}`; the adapter tells refusals apart with `ReturnValuesOnConditionCheckFailure::ALL_OLD` on the one conditioned vertex operation; `degree` is maintained with `ADD`.
 
 ### Vertex ids
 
@@ -157,33 +159,33 @@ Every write that reads first plans its transaction from one strongly consistent 
 
 | Write | Read | Derived from | Guarded at commit by |
 |---|---|---|---|
-| `add_vertex` | none | nothing | vertex `attribute_not_exists(pk)` |
+| `add_vertex` | none | nothing | vertex `attribute_not_exists(#pk)` |
 | `update_vertex` | the vertex | existence | the revision condition fails on a missing item (no old item: `VertexMissing`) |
-| | | revision | `revision = <read>` |
-| | | properties: the whole new `props`, the index items deleted and put | `props = <read>` (closed here: a re-added vertex restarts at revision 0) |
+| | | revision | `#revision = <read>` |
+| | | properties: the changes, the index items deleted and put | `#revision` and `#born = <read>` (a re-added vertex restarts at revision 0 with a new stamp) |
 | | | label | not used |
 | `delete_vertex` | the vertex | existence, revision, properties (index items deleted) | as `update_vertex` |
-| | | no edges | not read: `degree = 0` |
+| | | no edges | not read: `#degree = 0` |
 | | | tree state | none needed: with degree 0 it has no parent or child, so no closure item names it |
-| `add_edge` of no declared tree | none | nothing | both vertices `attribute_exists(pk)`, both edge items `attribute_not_exists(pk)` |
+| `add_edge` of no declared tree | none | nothing | both vertices `attribute_exists(#pk)`, both edge items `attribute_not_exists(#pk)` |
 | `add_edge`, per declared tree | both vertices | both exist, edge absent | as above |
-| | | the child has no parent | child `attribute_not_exists(up#t)` |
-| | | the child has no children | child `kids#t` absent or 0 |
-| | | the child's label (closure sort keys) | child `label = <read>` (closed here) |
-| | | the parent's ancestors (the child's ancestors, the closure partitions) | parent `up#t = <read>`, or absent |
+| | | the child has no parent | child `attribute_not_exists(#up#t)` |
+| | | the child has no children | child `#kids#t` absent or 0 |
+| | | the child's label (closure sort keys) | child `#label = <read>` (closed here) |
+| | | the parent's ancestors (the child's ancestors, the closure partitions) | parent `#up#t = <read>`, or absent |
 | | | the parent's label and child count | not used |
-| | | in the path-indexed tree: the parent's next ordinal and path (the child's path and index keys) | parent `nxt = <read>` and `path = <read>`, each absent if none |
-| `remove_edge` of no declared tree | none | nothing | both edge items `attribute_exists(pk)`, both vertices exist |
-| `remove_edge`, per declared tree, child hanging under the edge | the child | the decision to detach, the ancestors (closure items deleted) | child `up#t = <read>` |
-| | | the child has no children | child `kids#t` absent or 0 |
-| | | the child's label (closure sort keys) | child `label = <read>` (closed here) |
+| | | in the path-indexed tree: the parent's next ordinal and path (the child's path and index keys) | parent `#nxt = <read>` and `#path = <read>`, each absent if none |
+| `remove_edge` of no declared tree | none | nothing | both edge items `attribute_exists(#pk)`, both vertices exist |
+| `remove_edge`, per declared tree, child hanging under the edge | the child | the decision to detach, the ancestors (closure items deleted) | child `#up#t = <read>` |
+| | | the child has no children | child `#kids#t` absent or 0 |
+| | | the child's label (closure sort keys) | child `#label = <read>` (closed here) |
 | | | the parent counts the child | implied: the child's ancestors end with the parent |
-| `remove_edge`, per declared tree, child not under the edge or missing | the child | the decision not to detach | child `up#t = <read>`, or absent (`keys::Stay`; closed here) |
-| `update_edge` | none | nothing | both edge items `attribute_exists(pk)` |
+| `remove_edge`, per declared tree, child not under the edge or missing | the child | the decision not to detach | child `#up#t = <read>`, or absent (`keys::Stay`; closed here) |
+| `update_edge` | none | nothing | both edge items `attribute_exists(#pk)` |
 
-Races this closed, none needing a stale read: a tree edge removed and attached again before a planned plain removal; a child missing at the read, then added and attached; a child deleted and added again with another label before an attach or (under the same ancestors) a detach; an update or delete of a vertex deleted and added again with other properties.
+Races this closed, none needing a stale read: a tree edge removed and attached again before a planned plain removal; a child missing at the read, then added and attached; a child deleted and added again with another label before an attach or (under the same ancestors) a detach; an update or delete of a vertex deleted and added again, with other properties or the same.
 
-- The properties as read, rather than a creation nonce or a revision that never restarts: an update or delete is derived from nothing else, so a re-added vertex with the same properties may take the write (the outcome of the serial order re-add, read, write). It needs no new attribute, no clock and no randomness, keeps `logic` pure, and changes no item format: items written before work as they are (`a_vertex_item_written_before_these_conditions_is_written_as_any`). The request carries the properties twice; write units count the item, not the request.
+- A creation stamp (`#born`) rather than the properties as read or a revision that never restarts: see the settled decision above. It replaced the comparison with the properties as read, which let a vertex re-added with the same properties take a stale write; items without a stamp read as malformed (`a_vertex_item_of_an_earlier_layout_reads_as_malformed`).
 - Every new condition goes into a vertex operation the transaction already has, so operation counts and the 96-level depth limit are unchanged.
-- The names `Stay`, `EdgeDelete::stay`, `Attach::label`, `Detach::label`, `old_properties`; `#label` as a placeholder in the adapter's conditions.
+- The names `Stay`, `EdgeDelete::stay`, `Attach::label`, `Detach::label`, `VertexUpdate::born`; each `#` attribute is its own placeholder in the adapter's expressions (`#label` for `#label`), and value placeholders drop the `#`.
 - Not a race, left open: `remove_edge` takes the child to hang under the edge when its last ancestor is the edge's parent. With two edges of one tree between the same pair (the second added without the tree declared), removing either detaches the child.

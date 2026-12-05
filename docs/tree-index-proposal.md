@@ -37,7 +37,7 @@ Status: built. One tree a table can be indexed by path (`PathIndex`); closure tr
 
 - The partition depth is declared with the tree (2 in the harness: one partition per grandchild of the root).
 - A query from at or below that depth is one range query. From above it, the children GSI is walked down to that depth and each partition is then read whole, in parallel.
-- `degree`, `kids` and `nxt` are not projected, so an edge write that only moves counters writes to no index.
+- `degree`, `kids` and `nxt` are not projected, so an edge write that only moves counters writes to no index. (Since properties became top-level attributes, the GSIs project `ALL` and such writes do reach the index; the measurements below predate that. See [storage-layout.md](storage-layout.md).)
 
 ## Measurements
 
@@ -91,7 +91,7 @@ Status: built. One tree a table can be indexed by path (`PathIndex`); closure tr
 - The closure layout pays 0.5 read units per vertex, because a batch read bills each item rounded up to 4 KB. The path layout pays for the bytes read.
 - A label read goes through the label index, so it pays for the matches only. One of the 2 requests of a path read is the start vertex's own read, for its path.
 - From above the partition depth the path layout needs one request per partition: 121 for the root here.
-- `props` is projected whole into the three indexes, so every property write costs 3 more write units.
+- `props` is projected whole into the three indexes, so every property write costs 3 more write units. (Now every attribute is projected, so an edge write moving a counter on an attached vertex costs 3 more too.)
 
 ### The same at about 1 KB of properties per vertex (10,000 vertices, AWS Emulator)
 
@@ -138,7 +138,7 @@ Only the path layout was loaded at this size: the closure layout would be about 
 
 - Tree reads through a GSI cannot be strongly consistent. Writes keep reading the table strongly, so their guards are unchanged.
 - A vertex needs one pair of key attributes per declared tree, so one GSI pair per tree (20 GSIs a table by default).
-- The caller's table must have the GSIs; today the library needs only `pk` and `sk`.
+- The caller's table must have the GSIs; without a path tree the library needs only `#pk` and `#sk`.
 - Moving a subtree stays out: every descendant's path changes. It is one write per descendant, where the closure needs one per (ancestor, descendant) pair.
 - By-label reads go through a third index, which costs one more index write per attach and per property write.
 - Concurrent attaches under one parent: the `nxt = <read>` condition fails every concurrent sibling attach, where the closure layout has no such condition on the parent. The harness attaches siblings one after another, so neither layout shows a conflict. The fix is to take the ordinal first with an atomic counter update (one more request and write unit; gaps in the ordinals are harmless).
