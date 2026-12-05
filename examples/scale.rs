@@ -335,11 +335,18 @@ fn graph(client: &Client, table: &str) -> Graph {
         .build()
 }
 
-fn properties(n: &Node, i: usize) -> [(&'static str, Value); 3] {
+/// Filler text of SCALE_PAD bytes for every vertex (default none), to size the properties.
+fn pad() -> String {
+    let bytes = std::env::var("SCALE_PAD").map_or(0, |b| b.parse().unwrap());
+    "x".repeat(bytes)
+}
+
+fn properties(n: &Node, i: usize) -> [(&'static str, Value); 4] {
     [
         ("name", Value::Str(format!("name of {}", n.id))),
         ("kind", Value::Str(label(n).to_owned())),
         ("n", Value::Int(i as i64)),
+        ("pad", Value::Str(pad())),
     ]
 }
 
@@ -623,6 +630,7 @@ async fn load_path(client: &Client, table: &str, nodes: Arc<Vec<Node>>) {
                 ("name".to_owned(), s(format!("name of {}", n.id))),
                 ("kind".to_owned(), s(label(n))),
                 ("n".to_owned(), AttributeValue::N(i.to_string())),
+                ("pad".to_owned(), s(pad())),
             ]);
             c.put_item()
                 .table_name(&*t)
