@@ -2736,9 +2736,10 @@ async fn edge_index_of(client: &Client, table: &str, key: Key) -> (Option<String
 /// Given north under acme in DynamoDB (path 10, heading its partition) with a weight edge to
 /// zeta indexed as E#north#weight at 10
 /// When the edge re-index port is given that edge with north's keys as they are not (none),
-/// then with an edge to m1 that does not exist, then right, removing the keys, then setting them
-/// Then the first is Moved and the second Missing(north -> m1), each writing nothing; the third
-/// removes both attributes from the edge item, the fourth writes them back.
+/// with no keys for a source that does not exist, then with an edge to m1 that does not exist,
+/// then right, removing the keys, then setting them
+/// Then the first two are Moved and the third Missing(north -> m1), each writing nothing; the
+/// fourth removes both attributes from the edge item, the fifth writes them back.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
@@ -2781,6 +2782,11 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
 
     let moved = reindex(write(None, vec![(out("zeta"), None)])).await;
     assert_eq!(moved, Err(StoreError::Moved));
+    let ghost = EdgeReindex {
+        source: vertex_key(&v("ghost")),
+        ..write(None, vec![(out("zeta"), None)])
+    };
+    assert_eq!(reindex(ghost).await, Err(StoreError::Moved));
     let both = vec![(out("zeta"), None), (out("m1"), None)];
     let missing = reindex(write(keys.clone(), both)).await;
     assert_eq!(missing, Err(StoreError::Missing(out("m1"))));

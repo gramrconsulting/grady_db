@@ -569,8 +569,13 @@ pub async fn reindex_edges(
         .table_name(table)
         .set_key(Some(key_item(write.source.clone())))
         .expression_attribute_names(PATH, PATH);
+    // A path's equality fails on a missing item by itself; its absence does not.
     let check = match &write.keys {
-        None => check.condition_expression(format!("attribute_not_exists({PATH})")),
+        None => check
+            .condition_expression(format!(
+                "attribute_exists(#pk) AND attribute_not_exists({PATH})"
+            ))
+            .expression_attribute_names("#pk", PK),
         Some(keys) => check
             .condition_expression(format!("{PATH} = :p AND {SUBTREE} = :s"))
             .expression_attribute_names(SUBTREE, SUBTREE)
