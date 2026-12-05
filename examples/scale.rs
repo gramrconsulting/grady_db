@@ -326,9 +326,9 @@ const TREE: &str = "t";
 /// Path layout: one index partition per grandchild of the root.
 const PARTITION_DEPTH: usize = 2;
 const INDEXES: [(&str, &str, &str); 3] = [
-    ("subtree", "sub", "path"),
-    ("labels", "lab", "path"),
-    ("children", "kid", "sib"),
+    ("subtree", "#sub", "#path"),
+    ("labels", "#lab", "#path"),
+    ("children", "#kid", "#sib"),
 ];
 
 fn graph(client: &Client, table: &str, layout: &str) -> Graph {
@@ -425,7 +425,7 @@ async fn create_table(client: &Client, table: &str) {
         .billing_mode(BillingMode::PayPerRequest)
         .key_schema(key("#pk", KeyType::Hash))
         .key_schema(key("#sk", KeyType::Range));
-    for name in ["#pk", "#sk", "sub", "lab", "kid", "sib", "path"] {
+    for name in ["#pk", "#sk", "#sub", "#lab", "#kid", "#sib", "#path"] {
         request = request.attribute_definitions(
             AttributeDefinition::builder()
                 .attribute_name(name)
@@ -436,9 +436,9 @@ async fn create_table(client: &Client, table: &str) {
     }
     for (index, hash, range) in INDEXES {
         // The path is the sort key of the other two, so only children projects it.
-        let mut include = vec!["label".to_owned(), "props".to_owned()];
+        let mut include = vec!["#label".to_owned(), "props".to_owned()];
         if index == "children" {
-            include.push("path".to_owned());
+            include.push("#path".to_owned());
         }
         let projection = Projection::builder()
             .projection_type(ProjectionType::Include)

@@ -811,10 +811,10 @@ async fn a_vertex_item_written_before_these_conditions_is_written_as_any() {
         ),
     ]);
     item.extend([
-        ("label".to_owned(), AttributeValue::S("sensor".into())),
+        ("#label".to_owned(), AttributeValue::S("sensor".into())),
         ("props".to_owned(), AttributeValue::M(props)),
-        ("degree".to_owned(), AttributeValue::N("0".into())),
-        ("revision".to_owned(), AttributeValue::N("3".into())),
+        ("#degree".to_owned(), AttributeValue::N("0".into())),
+        ("#revision".to_owned(), AttributeValue::N("3".into())),
     ]);
     let put = PutRequest::builder().set_item(Some(item)).build().unwrap();
     write_all(

@@ -32,17 +32,17 @@ With a tree indexed by path, add its three GSIs (all keys strings; `path` is pro
 ```sh
 aws dynamodb create-table --table-name graph \
   --attribute-definitions AttributeName=#pk,AttributeType=S AttributeName=#sk,AttributeType=S \
-    AttributeName=sub,AttributeType=S AttributeName=lab,AttributeType=S \
-    AttributeName=kid,AttributeType=S AttributeName=sib,AttributeType=S AttributeName=path,AttributeType=S \
+    AttributeName=#sub,AttributeType=S AttributeName=#lab,AttributeType=S \
+    AttributeName=#kid,AttributeType=S AttributeName=#sib,AttributeType=S AttributeName=#path,AttributeType=S \
   --key-schema AttributeName=#pk,KeyType=HASH AttributeName=#sk,KeyType=RANGE \
   --billing-mode PAY_PER_REQUEST \
   --global-secondary-indexes '[
-    {"IndexName":"subtree","KeySchema":[{"AttributeName":"sub","KeyType":"HASH"},{"AttributeName":"path","KeyType":"RANGE"}],
-     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["label","props"]}},
-    {"IndexName":"labels","KeySchema":[{"AttributeName":"lab","KeyType":"HASH"},{"AttributeName":"path","KeyType":"RANGE"}],
-     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["label","props"]}},
-    {"IndexName":"children","KeySchema":[{"AttributeName":"kid","KeyType":"HASH"},{"AttributeName":"sib","KeyType":"RANGE"}],
-     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["label","props","path"]}}]'
+    {"IndexName":"subtree","KeySchema":[{"AttributeName":"#sub","KeyType":"HASH"},{"AttributeName":"#path","KeyType":"RANGE"}],
+     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["#label","props"]}},
+    {"IndexName":"labels","KeySchema":[{"AttributeName":"#lab","KeyType":"HASH"},{"AttributeName":"#path","KeyType":"RANGE"}],
+     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["#label","props"]}},
+    {"IndexName":"children","KeySchema":[{"AttributeName":"#kid","KeyType":"HASH"},{"AttributeName":"#sib","KeyType":"RANGE"}],
+     "Projection":{"ProjectionType":"INCLUDE","NonKeyAttributes":["#label","props","#path"]}}]'
 ```
 
 An existing table gets them with `update-table`, one GSI at a time (DynamoDB creates one per request). With CloudFormation, add one per stack update, and not through a CDK hotswap deploy, which creates the index without recording it in the stack.

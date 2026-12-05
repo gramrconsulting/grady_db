@@ -69,9 +69,9 @@ pub async fn ensure_table(client: &Client) {
     }
     // The three indexes of a path-indexed tree (docs/storage-layout.md).
     for (index, hash, range) in [
-        ("subtree", "sub", "path"),
-        ("labels", "lab", "path"),
-        ("children", "kid", "sib"),
+        ("subtree", "#sub", "#path"),
+        ("labels", "#lab", "#path"),
+        ("children", "#kid", "#sib"),
     ] {
         let key = |name: &str, key_type| {
             KeySchemaElement::builder()
@@ -81,9 +81,9 @@ pub async fn ensure_table(client: &Client) {
                 .unwrap()
         };
         // The path is the sort key of the other two, so only children projects it.
-        let mut include = vec!["label".to_owned(), "props".to_owned()];
+        let mut include = vec!["#label".to_owned(), "props".to_owned()];
         if index == "children" {
-            include.push("path".to_owned());
+            include.push("#path".to_owned());
         }
         let projection = Projection::builder()
             .projection_type(ProjectionType::Include)
@@ -99,7 +99,7 @@ pub async fn ensure_table(client: &Client) {
                 .unwrap(),
         );
     }
-    for name in ["sub", "lab", "kid", "sib", "path"] {
+    for name in ["#sub", "#lab", "#kid", "#sib", "#path"] {
         request = request.attribute_definitions(
             AttributeDefinition::builder()
                 .attribute_name(name)

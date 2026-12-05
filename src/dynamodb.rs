@@ -131,19 +131,29 @@ const SK: &str = "#sk";
 
 /// The vertex attribute holding its ancestors in a tree, root-most first, as
 /// `keys::ancestor_list` joins them; absent when it has no parent.
-const UP: &str = "up#";
+const UP: &str = "#up#";
 /// The vertex attribute counting its children in a tree; absent until it has had one.
-const KIDS: &str = "kids#";
+const KIDS: &str = "#kids#";
 
 /// The vertex attributes of the path-indexed tree: the path (sort key of the `subtree` and
 /// `labels` GSIs), their partition keys, the partition and sort key of the `children` GSI,
 /// and the next child's ordinal. All but the last are absent while the vertex has no parent.
-const PATH: &str = "path";
-const SUBTREE: &str = "sub";
-const LABELS: &str = "lab";
-const CHILDREN: &str = "kid";
-const SIBLING: &str = "sib";
-const NEXT: &str = "nxt";
+const PATH: &str = "#path";
+const SUBTREE: &str = "#sub";
+const LABELS: &str = "#lab";
+const CHILDREN: &str = "#kid";
+const SIBLING: &str = "#sib";
+const NEXT: &str = "#nxt";
+
+/// The vertex's label, its edge item count and its property revision.
+const LABEL: &str = "#label";
+const DEGREE: &str = "#degree";
+const REVISION: &str = "#revision";
+
+/// The value placeholder of a grady attribute: its name without the `#`.
+fn value_of(name: &str) -> String {
+    format!(":{}", &name[1..])
+}
 
 /// Adds `n` to the degree of the vertex at `key`, which must exist, and applies the parts of
 /// `attach`, `detach` and `stay` that concern it, under their conditions. Returns the old item
@@ -156,9 +166,13 @@ fn vertex_update(
     detach: &[Detach],
     stay: &[Stay],
 ) -> Result<TransactWriteItem, StoreError> {
-    let (mut set, mut add, mut remove) = (Vec::new(), vec!["degree :n".to_owned()], Vec::new());
+    let (mut set, mut add, mut remove) = (Vec::new(), vec![format!("{DEGREE} :n")], Vec::new());
     let mut conditions = vec!["attribute_exists(#pk)".to_owned()];
-    let mut names = HashMap::from([("#pk".to_owned(), PK.to_owned())]);
+    // A grady attribute is its own placeholder: `#` and letters only.
+    let mut names = HashMap::from([
+        ("#pk".to_owned(), PK.to_owned()),
+        (DEGREE.to_owned(), DEGREE.to_owned()),
+    ]);
     let number = |n: i64| AttributeValue::N(n.to_string());
     let mut values = HashMap::from([(":n".to_owned(), number(n))]);
     for (i, a) in attach.iter().enumerate() {
@@ -175,7 +189,7 @@ fn vertex_update(
             ));
             values.insert(":zero".into(), number(0));
             values.insert(format!(":l{i}"), AttributeValue::S(a.label.clone()));
-            names.insert("#label".into(), "label".into());
+            names.insert(LABEL.into(), LABEL.into());
         }
         if a.parent == *key {
             add.push(format!("{kids} :one"));
@@ -202,27 +216,27 @@ fn vertex_update(
                 (SIBLING, keys.sibling.as_str()),
             ];
             for (name, value) in attributes {
-                set.push(format!("#{name} = :{name}"));
-                names.insert(format!("#{name}"), name.to_owned());
-                values.insert(format!(":{name}"), AttributeValue::S(value.to_owned()));
+                set.push(format!("{name} = {}", value_of(name)));
+                names.insert(name.to_owned(), name.to_owned());
+                values.insert(value_of(name), AttributeValue::S(value.to_owned()));
             }
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
-            add.push(format!("#{NEXT} :one"));
-            names.insert(format!("#{NEXT}"), NEXT.to_owned());
+            add.push(format!("{NEXT} :one"));
+            names.insert(NEXT.to_owned(), NEXT.to_owned());
             match index.ordinal {
-                0 => conditions.push(format!("attribute_not_exists(#{NEXT})")),
+                0 => conditions.push(format!("attribute_not_exists({NEXT})")),
                 n => {
-                    conditions.push(format!("#{NEXT} = :{NEXT}"));
-                    values.insert(format!(":{NEXT}"), number(n as i64));
+                    conditions.push(format!("{NEXT} = {}", value_of(NEXT)));
+                    values.insert(value_of(NEXT), number(n as i64));
                 }
             }
             // The child's path extends the parent's as read: a parent moved since has another.
-            names.insert(format!("#{PATH}"), PATH.to_owned());
+            names.insert(PATH.to_owned(), PATH.to_owned());
             match &index.above {
-                None => conditions.push(format!("attribute_not_exists(#{PATH})")),
+                None => conditions.push(format!("attribute_not_exists({PATH})")),
                 Some(above) => {
-                    conditions.push(format!("#{PATH} = :above"));
+                    conditions.push(format!("{PATH} = :above"));
                     let above = AttributeValue::S(above.as_str().to_owned());
                     values.insert(":above".into(), above);
                 }
@@ -243,7 +257,7 @@ fn vertex_update(
             ));
             values.insert(":zero".into(), number(0));
             values.insert(format!(":dl{i}"), AttributeValue::S(d.label.clone()));
-            names.insert("#label".into(), "label".into());
+            names.insert(LABEL.into(), LABEL.into());
         }
         if d.parent == *key {
             add.push(format!("{kids} :less"));
@@ -255,8 +269,8 @@ fn vertex_update(
         }
         if d.indexed && d.child == *key {
             for name in [PATH, SUBTREE, LABELS, CHILDREN, SIBLING] {
-                remove.push(format!("#{name}"));
-                names.insert(format!("#{name}"), name.to_owned());
+                remove.push(name.to_owned());
+                names.insert(name.to_owned(), name.to_owned());
             }
         }
         if d.child == *key || d.parent == *key {
@@ -488,7 +502,7 @@ pub async fn query_index(
         let text = |name| item.get(name)?.as_s().ok().cloned();
         Some(IndexItem {
             key: key_of(item).ok()?,
-            label: text("label")?,
+            label: text(LABEL)?,
             properties: props_of(item.get("props")?)?,
             path: TreePath::parse(&text(PATH)?)?,
         })
@@ -638,11 +652,11 @@ pub async fn put_vertex(
     write: VertexWrite,
 ) -> Result<(), StoreError> {
     let mut item = key_item(write.key);
-    item.insert("label".into(), AttributeValue::S(write.record.label));
+    item.insert(LABEL.into(), AttributeValue::S(write.record.label));
     item.insert("props".into(), props_attr(write.record.properties));
     let number = |n: u64| AttributeValue::N(n.to_string());
-    item.insert("degree".into(), number(write.record.degree));
-    item.insert("revision".into(), number(write.record.revision));
+    item.insert(DEGREE.into(), number(write.record.degree));
+    item.insert(REVISION.into(), number(write.record.revision));
     let new = "attribute_not_exists(#pk)";
 
     if write.index.is_empty() {
@@ -726,8 +740,9 @@ pub async fn update_vertex(
     let update = Update::builder()
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
-        .update_expression("SET props = :props, revision = :next")
-        .condition_expression("revision = :revision AND props = :old")
+        .update_expression("SET props = :props, #revision = :next")
+        .condition_expression("#revision = :revision AND props = :old")
+        .expression_attribute_names(REVISION, REVISION)
         .expression_attribute_values(":props", props_attr(write.properties))
         .expression_attribute_values(":old", props_attr(write.old_properties))
         .expression_attribute_values(":next", number(write.revision + 1))
@@ -762,7 +777,9 @@ pub async fn delete_vertex(
     let delete = Delete::builder()
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
-        .condition_expression("revision = :revision AND props = :old AND degree = :zero")
+        .condition_expression("#revision = :revision AND props = :old AND #degree = :zero")
+        .expression_attribute_names(REVISION, REVISION)
+        .expression_attribute_names(DEGREE, DEGREE)
         .expression_attribute_values(":revision", revision.clone())
         .expression_attribute_values(":old", props_attr(write.old_properties.clone()))
         .expression_attribute_values(":zero", AttributeValue::N("0".into()))
@@ -777,7 +794,7 @@ pub async fn delete_vertex(
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(_, None) => StoreError::Missing(write.key),
         Refusal::Condition(_, Some(old))
-            if old.get("revision") != Some(&revision)
+            if old.get(REVISION) != Some(&revision)
                 || old.get("props").and_then(props_of) != Some(write.old_properties) =>
         {
             StoreError::Conflict
@@ -808,10 +825,10 @@ pub async fn get_vertex(
 /// The attributes of a stored vertex item.
 fn record_of(item: &Item) -> Result<Record, StoreError> {
     let record = || {
-        let label = item.get("label")?.as_s().ok()?.clone();
+        let label = item.get(LABEL)?.as_s().ok()?.clone();
         let properties = props_of(item.get("props")?)?;
         let number = |name| item.get(name)?.as_n().ok()?.parse().ok();
-        let (degree, revision) = (number("degree")?, number("revision")?);
+        let (degree, revision) = (number(DEGREE)?, number(REVISION)?);
         let mut trees: BTreeMap<String, Place> = BTreeMap::new();
         for (name, value) in item {
             if let Some(tree) = name.strip_prefix(UP) {
