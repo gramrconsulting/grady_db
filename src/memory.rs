@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::ready;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::domain::Value;
@@ -20,6 +21,9 @@ use crate::logic::StoreError;
 #[derive(Debug, Clone, Default)]
 pub struct Memory(Arc<Mutex<BTreeMap<Key, Item>>>);
 
+// Test-sized stores: a vertex item's size does not matter here.
+
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
     Vertex(Record),
@@ -152,8 +156,11 @@ impl Memory {
         if items.contains_key(&write.key) {
             return Err(StoreError::AlreadyExists);
         }
-        items.insert(write.key, Item::Vertex(write.record));
-        items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
+        // A counter is stamp enough: the items live and die with this process.
+        static BORN: AtomicU64 = AtomicU64::new(0);
+        let (key, record, index) = write.record(BORN.fetch_add(1, Ordering::Relaxed).to_string());
+        items.insert(key, Item::Vertex(record));
+        items.extend(index.into_iter().map(|k| (k, Item::Index)));
         Ok(())
     }
 
@@ -162,7 +169,7 @@ impl Memory {
         let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
             return Err(StoreError::Missing(write.key));
         };
-        if record.revision != write.revision || record.properties != write.old_properties {
+        if record.revision != write.revision || record.born != write.born {
             return Err(StoreError::Conflict);
         }
         record.properties = write.properties;
@@ -179,7 +186,7 @@ impl Memory {
         let Some(Item::Vertex(record)) = items.get(&write.key) else {
             return Err(StoreError::Missing(write.key));
         };
-        if record.revision != write.revision || record.properties != write.old_properties {
+        if record.revision != write.revision || record.born != write.born {
             return Err(StoreError::Conflict);
         }
         if record.degree != 0 {
@@ -344,7 +351,9 @@ mod tests {
         Edge, IndexKind, Indexes, Label, Labels, Parent, Properties, PropertyKey, Tree, TreeName,
         Trees, Vertex, VertexId,
     };
-    use crate::logic::{GraphError, add_edge, add_vertex, delete_vertex, remove_edge};
+    use crate::logic::{
+        GraphError, add_edge, add_vertex, delete_vertex, get_vertex, remove_edge, update_vertex,
+    };
     use crate::traversal::{Traversal, ids};
 
     fn v(id: &str) -> VertexId {
@@ -460,6 +469,41 @@ mod tests {
         delete_vertex(&v("leaf"), &Indexes::new(), get, delete)
             .await
             .unwrap();
+    }
+
+    /// Given a vertex read for an update and then for a delete, when each time it is deleted
+    /// and added again with the same properties before the write, then each write is refused
+    /// as a conflict: the new item has a new creation stamp.
+    #[tokio::test]
+    async fn a_stale_write_to_a_vertex_added_again_alike_is_refused() {
+        let s = Memory::new().storage();
+        let a = vertex("a", Properties::new());
+        let none = Indexes::new();
+        let put = |w| (s.put_vertex)(w);
+        add_vertex(&a, &none, put).await.unwrap();
+        let again = async || {
+            let get = |k| (s.get_vertex)((k, Read::Strong));
+            delete_vertex(&v("a"), &none, get, |w| (s.delete_vertex)(w))
+                .await
+                .unwrap();
+            add_vertex(&a, &none, put).await.unwrap();
+        };
+        let get = |k| (s.get_vertex)((k, Read::Strong));
+        let changes = [(PropertyKey::parse("x").unwrap(), Some(Value::Int(1)))].into();
+
+        let update = |w| async {
+            again().await;
+            (s.update_vertex)(w).await
+        };
+        let got = update_vertex(&v("a"), &changes, &none, get, update).await;
+        assert_eq!(got, Err(GraphError::Conflict));
+        let delete = |w| async {
+            again().await;
+            (s.delete_vertex)(w).await
+        };
+        let got = delete_vertex(&v("a"), &none, get, delete).await;
+        assert_eq!(got, Err(GraphError::Conflict));
+        assert_eq!(get_vertex(&v("a"), get).await, Ok(Some(a)));
     }
 
     /// Given keys for a batch read, then none, more than 100, or one key twice are refused, as

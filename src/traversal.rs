@@ -2576,6 +2576,8 @@ mod tests {
         ranges: Cell<usize>,
     }
 
+    // Test-sized stores: a vertex item's size does not matter here.
+    #[allow(clippy::large_enum_variant)]
     enum Item {
         Vertex(Record),
         Edge(BTreeMap<String, Value>),
@@ -2617,6 +2619,7 @@ mod tests {
                         .collect(),
                     degree: 0,
                     revision: 0,
+                    born: String::new(),
                     trees: BTreeMap::new(),
                     position: crate::keys::Position::default(),
                 };
@@ -3332,8 +3335,9 @@ mod tests {
             };
             let put = |write: crate::keys::VertexWrite| async {
                 let mut items = items.borrow_mut();
-                items.insert(write.key, Item::Vertex(write.record));
-                items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
+                let (key, record, index) = write.record(String::new());
+                items.insert(key, Item::Vertex(record));
+                items.extend(index.into_iter().map(|k| (k, Item::Index)));
                 Ok(())
             };
             crate::logic::add_vertex(&vertex, indexed, put)
@@ -3781,8 +3785,9 @@ mod tests {
             };
             let put = |write: crate::keys::VertexWrite| async {
                 let mut items = items.borrow_mut();
-                items.insert(write.key, Item::Vertex(write.record));
-                items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
+                let (key, record, index) = write.record(String::new());
+                items.insert(key, Item::Vertex(record));
+                items.extend(index.into_iter().map(|k| (k, Item::Index)));
                 Ok(())
             };
             crate::logic::add_vertex(&vertex, indexes, put)
@@ -4713,6 +4718,7 @@ mod tests {
                 properties: rank.map(|r| ("rank".to_owned(), r)).into_iter().collect(),
                 degree: 0,
                 revision: 0,
+                born: String::new(),
                 trees: BTreeMap::new(),
                 position: crate::keys::Position::default(),
             };
@@ -4862,6 +4868,7 @@ mod tests {
                     properties: BTreeMap::new(),
                     degree: 0,
                     revision: 0,
+                    born: String::new(),
                     trees: BTreeMap::new(),
                     position: crate::keys::Position::default(),
                 };
@@ -5525,6 +5532,7 @@ mod tests {
                     properties: name.into_iter().collect(),
                     degree: 0,
                     revision: 0,
+                    born: String::new(),
                     trees: BTreeMap::new(),
                     position: crate::keys::Position::default(),
                 })
@@ -5679,6 +5687,7 @@ mod tests {
                         .collect(),
                     degree: 0,
                     revision: 0,
+                    born: String::new(),
                     trees: BTreeMap::from([("org".to_owned(), place)]),
                     position: crate::keys::Position::default(),
                 };
@@ -5740,6 +5749,7 @@ mod tests {
                     properties,
                     degree: 0,
                     revision: 0,
+                    born: String::new(),
                     trees: BTreeMap::from([("org".to_owned(), place)]),
                     position: crate::keys::Position::default(),
                 };
@@ -5868,6 +5878,7 @@ mod tests {
                     properties: BTreeMap::from([("reading".to_owned(), value)]),
                     degree: 0,
                     revision: 0,
+                    born: String::new(),
                     trees: BTreeMap::new(),
                     position: crate::keys::Position::default(),
                 };
@@ -5968,6 +5979,7 @@ mod tests {
                     properties: BTreeMap::from([("tags".to_owned(), value)]),
                     degree: 0,
                     revision: 0,
+                    born: String::new(),
                     trees: BTreeMap::new(),
                     position: crate::keys::Position::default(),
                 };

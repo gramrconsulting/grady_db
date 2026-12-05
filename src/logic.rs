@@ -122,18 +122,10 @@ where
         check_range_text(indexes, key, value)?;
         index.extend(index_items(indexes, &vertex.id, key, value));
     }
-    let record = Record {
-        label: vertex.label.as_str().to_owned(),
-        degree: 0,
-        // A re-added vertex starts at 0 again: writes check its properties too.
-        revision: 0,
-        properties: stored(&vertex.properties),
-        trees: BTreeMap::new(),
-        position: crate::keys::Position::default(),
-    };
     let write = VertexWrite {
         key: vertex_key(&vertex.id),
-        record,
+        label: vertex.label.as_str().to_owned(),
+        properties: stored(&vertex.properties),
         index,
     };
     put_vertex_fn(write).await.map_err(|e| match e {
@@ -146,7 +138,7 @@ where
 /// with `get_vertex_fn`, strongly consistent (a stale read refuses a vertex just added as
 /// missing), then `update_vertex_fn` must apply the write atomically, writing nothing
 /// and failing with `StoreError::Missing` if the vertex is gone or `StoreError::Conflict` if its
-/// revision or properties differ from the read. Only properties whose value changes get new index items.
+/// revision or creation stamp differ from the read. Only properties whose value changes get new index items.
 ///
 /// Index items follow `indexes` as passed now: one that differs from the declaration the vertex
 /// was written with leaves items orphaned or missing.
@@ -183,7 +175,7 @@ where
     let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
         return Err(GraphError::VertexMissing(id.clone()));
     };
-    let (revision, old_properties) = (record.revision, record.properties.clone());
+    let (revision, born) = (record.revision, record.born.clone());
     let mut properties = parse_vertex(id, record)?.properties;
     let (mut delete, mut put) = (Vec::new(), Vec::new());
     for (k, new) in changes {
@@ -199,7 +191,7 @@ where
     let write = VertexUpdate {
         key,
         revision,
-        old_properties,
+        born,
         properties: stored(&properties),
         delete,
         put,
@@ -214,7 +206,7 @@ where
 /// consistent as in [`update_vertex`], then
 /// `delete_vertex_fn` must apply the delete atomically, writing nothing and failing with
 /// `StoreError::Missing` if the vertex is gone, `StoreError::Conflict` if its revision or
-/// properties differ from the read,
+/// creation stamp differ from the read,
 /// else `StoreError::HasEdges` if it counts edge items. Edges are not removed with it: more than
 /// 100 items cannot go in one transaction.
 ///
@@ -235,7 +227,7 @@ where
     let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
         return Err(GraphError::VertexMissing(id.clone()));
     };
-    let (revision, old_properties) = (record.revision, record.properties.clone());
+    let (revision, born) = (record.revision, record.born.clone());
     let vertex = parse_vertex(id, record)?;
     let index = (vertex.properties.iter())
         .flat_map(|(k, value)| index_items(indexes, id, k, value))
@@ -243,7 +235,7 @@ where
     let write = VertexDelete {
         key,
         revision,
-        old_properties,
+        born,
         index,
     };
     delete_vertex_fn(write).await.map_err(|e| match e {
@@ -286,6 +278,7 @@ pub(crate) fn indexed_vertex(item: IndexItem) -> Result<(Vertex, TreePath), Grap
         properties: item.properties,
         degree: 0,
         revision: 0,
+        born: String::new(),
         trees: BTreeMap::new(),
         position: Position::default(),
     };
@@ -811,6 +804,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::domain::{IndexKind, Labels, Tree};
     use crate::keys::KeyRange;
@@ -828,12 +822,20 @@ mod tests {
     }
 
     /// An item as the fake stores it.
+    // Test-sized stores: a vertex item's size does not matter here.
+    #[allow(clippy::large_enum_variant)]
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Item {
         Vertex(Record),
         Edge(BTreeMap<String, Value>),
         Index,
         Closure,
+    }
+
+    /// A creation stamp no earlier write was given, as storage makes one.
+    fn stamp() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed).to_string()
     }
 
     /// Items by key.
@@ -846,8 +848,9 @@ mod tests {
             if items.contains_key(&write.key) {
                 return Err(StoreError::AlreadyExists);
             }
-            items.insert(write.key, Item::Vertex(write.record));
-            items.extend(write.index.into_iter().map(|k| (k, Item::Index)));
+            let (key, record, index) = write.record(stamp());
+            items.insert(key, Item::Vertex(record));
+            items.extend(index.into_iter().map(|k| (k, Item::Index)));
             Ok(())
         }
 
@@ -856,7 +859,7 @@ mod tests {
             let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
                 return Err(StoreError::Missing(write.key));
             };
-            if record.revision != write.revision || record.properties != write.old_properties {
+            if record.revision != write.revision || record.born != write.born {
                 return Err(StoreError::Conflict);
             }
             record.properties = write.properties;
@@ -873,7 +876,7 @@ mod tests {
             let Some(Item::Vertex(record)) = items.get(&write.key) else {
                 return Err(StoreError::Missing(write.key));
             };
-            if record.revision != write.revision || record.properties != write.old_properties {
+            if record.revision != write.revision || record.born != write.born {
                 return Err(StoreError::Conflict);
             }
             if record.degree != 0 {
@@ -1304,7 +1307,8 @@ mod tests {
     async fn a_new_vertex_starts_at_degree_and_revision_0() {
         let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
         add_vertex(&alice, &Indexes::new(), |write| async move {
-            assert_eq!((write.record.degree, write.record.revision), (0, 0));
+            let (_, record, _) = write.record("s".into());
+            assert_eq!((record.degree, record.revision), (0, 0));
             Ok(())
         })
         .await
@@ -1460,6 +1464,7 @@ mod tests {
                 properties: [(key.to_owned(), Value::Int(1))].into(),
                 degree: 0,
                 revision: 0,
+                born: String::new(),
                 trees: BTreeMap::new(),
                 position: crate::keys::Position::default(),
             };
@@ -1477,6 +1482,7 @@ mod tests {
                 properties: BTreeMap::new(),
                 degree: 0,
                 revision: 0,
+                born: String::new(),
                 trees: BTreeMap::new(),
                 position: crate::keys::Position::default(),
             };
@@ -2028,6 +2034,53 @@ mod tests {
         let found = |age| Traversal::v_has(&indexes, key("age"), Value::Int(age));
         assert_eq!(store.found(found(30)).await, [v("alice")]);
         assert_eq!(store.found(found(50)).await, []);
+    }
+
+    /// Given alice aged 42 (indexed) read for an update to 50 and then for a delete, when each
+    /// time she is deleted and added again with the same properties before the write (revision
+    /// 0 again), then each write is refused as a conflict and writes nothing: her new item has a
+    /// new creation stamp.
+    #[tokio::test]
+    async fn a_stale_write_to_a_vertex_added_again_alike_is_refused() {
+        let store = Store::default();
+        let indexes = declare(&[("age", IndexKind::Equality)]);
+        let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+        let again = async || {
+            store.delete("alice", &indexes).await.unwrap();
+            store.add_declared(&alice, &indexes).await.unwrap();
+            store.0.borrow().clone()
+        };
+        let mine = changes_of(&[("age", Some(Value::Int(50)))]);
+
+        let before = RefCell::new(BTreeMap::new());
+        let got = update_vertex(
+            &v("alice"),
+            &mine,
+            &indexes,
+            |k| store.get_vertex(k),
+            |write| async {
+                *before.borrow_mut() = again().await;
+                store.update_vertex(write).await
+            },
+        )
+        .await;
+        assert_eq!(got, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.take());
+
+        let got = delete_vertex(
+            &v("alice"),
+            &indexes,
+            |k| store.get_vertex(k),
+            |write| async {
+                *before.borrow_mut() = again().await;
+                store.delete_vertex(write).await
+            },
+        )
+        .await;
+        assert_eq!(got, Err(GraphError::Conflict));
+        assert_eq!(*store.0.borrow(), before.take());
+        assert_eq!(store.vertex("alice").await, Some(alice));
     }
 
     /// Given alice aged 42 (indexed) read for a delete, when she is deleted and added again
@@ -2594,6 +2647,7 @@ mod tests {
                 properties: BTreeMap::new(),
                 degree: 0,
                 revision: 0,
+                born: String::new(),
                 trees: BTreeMap::new(),
                 position: crate::keys::Position::default(),
             };

@@ -691,10 +691,12 @@ async fn a_stale_update_is_refused_by_the_adapter() {
     )
     .await
     .unwrap();
+    let read = db_get_vertex(&client, &table, vertex_key(&v("alice")), Read::Strong).await;
+    let born = read.unwrap().unwrap().born;
     let stale = |id: &str| VertexUpdate {
         key: vertex_key(&v(id)),
         revision: 0,
-        old_properties: BTreeMap::new(),
+        born: born.clone(),
         properties: [(key("age").as_str().to_owned(), Value::Int(50))].into(),
         delete: vec![],
         put: vec![Key {
@@ -780,16 +782,61 @@ async fn a_write_to_a_vertex_added_again_since_the_read_is_refused() {
     assert_eq!(found(31).await, vec![v("alice")]);
 }
 
-/// Given a vertex item written as earlier versions wrote it (no tree attributes, revision 3,
-/// a float, a list and a map among its properties), when it is updated, attached under acme,
-/// detached and deleted, then each write holds: the conditions compare only attributes every
-/// vertex item has.
+/// Given alice aged 42 (indexed) in DynamoDB, read for an update to 50 and for a delete, when
+/// each time she is deleted and added again with the same properties before the write reaches
+/// the adapter, then each is refused as a conflict and writes nothing: her new item has a new
+/// creation stamp.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
-async fn a_vertex_item_written_before_these_conditions_is_written_as_any() {
+async fn a_stale_write_to_a_vertex_added_again_alike_is_refused() {
+    let (client, table) = shared_table("added-alike").await;
+    let indexes: Indexes = [(key("age"), IndexKind::Equality)].into();
+    let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+    add_indexed(&client, &table, &alice, &["age"])
+        .await
+        .unwrap();
+    let again = async || {
+        let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+        let delete = |w| db_delete_vertex(&client, &table, w);
+        unthrottled(async || delete_vertex(&v("alice"), &indexes, get, delete).await)
+            .await
+            .unwrap();
+        add_indexed(&client, &table, &alice, &["age"])
+            .await
+            .unwrap();
+    };
+    let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+    let by_age = async |age| {
+        let t = Traversal::v_has(&indexes, key("age"), Value::Int(age)).unwrap();
+        run_ids(&client, &table, &t).await
+    };
+
+    let changes = [(key("age"), Some(Value::Int(50)))].into();
+    let write = |w| async {
+        again().await;
+        db_update_vertex(&client, &table, w).await
+    };
+    let got = update_vertex(&v("alice"), &changes, &indexes, get, write).await;
+    assert_eq!(got, Err(GraphError::Conflict));
+    assert_eq!(by_age(50).await, vec![]);
+
+    let write = |w| async {
+        again().await;
+        db_delete_vertex(&client, &table, w).await
+    };
+    let got = delete_vertex(&v("alice"), &indexes, get, write).await;
+    assert_eq!(got, Err(GraphError::Conflict));
+    assert_eq!(read_v(&client, &table, "alice").await, Some(alice));
+    assert_eq!(by_age(42).await, vec![v("alice")]);
+}
+
+/// Given a vertex item written as earlier versions wrote it (no creation stamp, its
+/// properties in one map), when it is read or updated, then it is refused as malformed: there
+/// is no migration.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_item_of_an_earlier_layout_reads_as_malformed() {
     let (client, table) = plant("old-item").await;
-    let float = Value::Float(Float::parse(0.5).unwrap());
-    let nested = Value::Map([("in".to_owned(), Value::List(vec![float.clone()]))].into());
     let key_attr = |k: Key| {
         HashMap::from([
             ("#pk".to_owned(), AttributeValue::S(k.pk)),
@@ -824,34 +871,13 @@ async fn a_vertex_item_written_before_these_conditions_is_written_as_any() {
     )
     .await;
 
-    update(
-        &client,
-        &table,
-        "old",
-        &[("age", Some(Value::Int(1)))],
-        &Indexes::new(),
-    )
-    .await
-    .unwrap();
-    let expected = vertex(
-        "old",
-        "sensor",
-        &[("score", float), ("meta", nested), ("age", Value::Int(1))],
-    );
-    assert_eq!(read_v(&client, &table, "old").await, Some(expected));
-    let sensor = edge("acme", "has_sensor", "old");
-    attach(&client, &table, &sensor).await.unwrap();
-    assert_eq!(
-        closure(&client, &table, "acme", None).await,
-        [format!("sensor#001#{}", ns("old"))]
-    );
-    detach(&client, &table, &sensor).await.unwrap();
+    let malformed = |got| matches!(got, Err(GraphError::Storage(m)) if m.contains("malformed"));
     let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
-    let delete = |w| db_delete_vertex(&client, &table, w);
-    delete_vertex(&v("old"), &Indexes::new(), get, delete)
-        .await
-        .unwrap();
-    assert_eq!(read_v(&client, &table, "old").await, None);
+    assert!(malformed(get_vertex(&v("old"), get).await));
+    let changes = [(key("age"), Some(Value::Int(1)))].into();
+    let write = |w| db_update_vertex(&client, &table, w);
+    let got = update_vertex(&v("old"), &changes, &Indexes::new(), get, write).await;
+    assert!(malformed(got.map(|_| None)));
 }
 
 /// Given alice (age 42, name Al, both indexed) knows bob in DynamoDB, when she is deleted,
@@ -893,11 +919,10 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
     let stale = VertexDelete {
         key: vertex_key(&v("alice")),
         revision: 7,
-        old_properties: [
-            (key("age").as_str().to_owned(), Value::Int(42)),
-            (key("name").as_str().to_owned(), s("Al")),
-        ]
-        .into(),
+        born: (db_get_vertex(&client, &table, vertex_key(&v("alice")), Read::Strong).await)
+            .unwrap()
+            .unwrap()
+            .born,
         index: vec![],
     };
     assert_eq!(

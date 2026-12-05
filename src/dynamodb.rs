@@ -1,8 +1,9 @@
 //! DynamoDB adapter: the only module that names the AWS SDK. Wrap these in closures for `logic`.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::config::AsyncSleep;
@@ -145,10 +146,18 @@ const CHILDREN: &str = "#kid";
 const SIBLING: &str = "#sib";
 const NEXT: &str = "#nxt";
 
-/// The vertex's label, its edge item count and its property revision.
+/// The vertex's label, its edge item count, its property revision and its creation stamp.
 const LABEL: &str = "#label";
 const DEGREE: &str = "#degree";
 const REVISION: &str = "#revision";
+const BORN: &str = "#born";
+
+/// A creation stamp no other vertex item gets: the time and a random number.
+fn stamp() -> String {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let nanos = since.map_or(0, |d| d.as_nanos());
+    format!("{nanos:x}-{:016x}", RandomState::new().hash_one(()))
+}
 
 /// The value placeholder of a grady attribute: its name without the `#`.
 fn value_of(name: &str) -> String {
@@ -651,15 +660,17 @@ pub async fn put_vertex(
     table: &str,
     write: VertexWrite,
 ) -> Result<(), StoreError> {
-    let mut item = key_item(write.key);
-    item.insert(LABEL.into(), AttributeValue::S(write.record.label));
-    item.insert("props".into(), props_attr(write.record.properties));
+    let (key, record, index) = write.record(stamp());
+    let mut item = key_item(key);
+    item.insert(LABEL.into(), AttributeValue::S(record.label));
+    item.insert("props".into(), props_attr(record.properties));
     let number = |n: u64| AttributeValue::N(n.to_string());
-    item.insert(DEGREE.into(), number(write.record.degree));
-    item.insert(REVISION.into(), number(write.record.revision));
+    item.insert(DEGREE.into(), number(record.degree));
+    item.insert(REVISION.into(), number(record.revision));
+    item.insert(BORN.into(), AttributeValue::S(record.born));
     let new = "attribute_not_exists(#pk)";
 
-    if write.index.is_empty() {
+    if index.is_empty() {
         let put = client.put_item().table_name(table).set_item(Some(item));
         return put
             .condition_expression(new)
@@ -685,7 +696,7 @@ pub async fn put_vertex(
         .build()
         .map_err(other)?;
     let mut items = vec![TransactWriteItem::builder().put(vertex).build()];
-    for key in write.index {
+    for key in index {
         let put = Put::builder()
             .table_name(table)
             .set_item(Some(key_item(key)))
@@ -729,7 +740,7 @@ fn delete_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
 
 /// Applies a vertex update in one transaction: properties and revision on the vertex item
 /// (its degree untouched), index items deleted and put. Nothing is written when it is refused:
-/// `Missing` if the vertex is gone, `Conflict` if its revision or properties differ from the
+/// `Missing` if the vertex is gone, `Conflict` if its revision or creation stamp differ from the
 /// write's.
 pub async fn update_vertex(
     client: &Client,
@@ -741,10 +752,11 @@ pub async fn update_vertex(
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
         .update_expression("SET props = :props, #revision = :next")
-        .condition_expression("#revision = :revision AND props = :old")
+        .condition_expression("#revision = :revision AND #born = :born")
         .expression_attribute_names(REVISION, REVISION)
+        .expression_attribute_names(BORN, BORN)
+        .expression_attribute_values(":born", AttributeValue::S(write.born))
         .expression_attribute_values(":props", props_attr(write.properties))
-        .expression_attribute_values(":old", props_attr(write.old_properties))
         .expression_attribute_values(":next", number(write.revision + 1))
         .expression_attribute_values(":revision", number(write.revision))
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
@@ -766,7 +778,7 @@ pub async fn update_vertex(
 }
 
 /// Deletes a vertex item and its index items in one transaction. Nothing is written when it is
-/// refused: `Missing` if the vertex is gone, `Conflict` if its revision or properties differ
+/// refused: `Missing` if the vertex is gone, `Conflict` if its revision or creation stamp differ
 /// from the write's, else `HasEdges` if it counts edge items.
 pub async fn delete_vertex(
     client: &Client,
@@ -774,14 +786,16 @@ pub async fn delete_vertex(
     write: VertexDelete,
 ) -> Result<(), StoreError> {
     let revision = AttributeValue::N(write.revision.to_string());
+    let born = AttributeValue::S(write.born);
     let delete = Delete::builder()
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
-        .condition_expression("#revision = :revision AND props = :old AND #degree = :zero")
+        .condition_expression("#revision = :revision AND #born = :born AND #degree = :zero")
         .expression_attribute_names(REVISION, REVISION)
+        .expression_attribute_names(BORN, BORN)
         .expression_attribute_names(DEGREE, DEGREE)
         .expression_attribute_values(":revision", revision.clone())
-        .expression_attribute_values(":old", props_attr(write.old_properties.clone()))
+        .expression_attribute_values(":born", born.clone())
         .expression_attribute_values(":zero", AttributeValue::N("0".into()))
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
         .build()
@@ -794,8 +808,7 @@ pub async fn delete_vertex(
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(_, None) => StoreError::Missing(write.key),
         Refusal::Condition(_, Some(old))
-            if old.get(REVISION) != Some(&revision)
-                || old.get("props").and_then(props_of) != Some(write.old_properties) =>
+            if old.get(REVISION) != Some(&revision) || old.get(BORN) != Some(&born) =>
         {
             StoreError::Conflict
         }
@@ -829,6 +842,7 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
         let properties = props_of(item.get("props")?)?;
         let number = |name| item.get(name)?.as_n().ok()?.parse().ok();
         let (degree, revision) = (number(DEGREE)?, number(REVISION)?);
+        let born = item.get(BORN)?.as_s().ok()?.clone();
         let mut trees: BTreeMap<String, Place> = BTreeMap::new();
         for (name, value) in item {
             if let Some(tree) = name.strip_prefix(UP) {
@@ -862,6 +876,7 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
             properties,
             degree,
             revision,
+            born,
             trees,
             position,
         })

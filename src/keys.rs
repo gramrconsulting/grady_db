@@ -45,6 +45,9 @@ pub struct Record {
     /// Moves on with every property write, so a write based on a read can check nothing
     /// changed since; edge writes leave it alone.
     pub revision: u64,
+    /// The stamp storage gave the item when it was written, unique per add: a vertex deleted
+    /// and added again restarts its revision but gets a new stamp.
+    pub born: String,
     /// Its place in each tree it was ever attached in or under, by tree name: storage
     /// bookkeeping, not a property.
     pub trees: BTreeMap<String, Place>,
@@ -170,7 +173,7 @@ pub struct Stay {
     pub ancestors: Vec<String>,
 }
 
-/// One atomic write: the vertex item at `key` is still at `revision` with `old_properties`
+/// One atomic write: the vertex item at `key` is still at `revision` and was `born` as read
 /// (a re-added vertex restarts its revision, so the revision alone does not tell it apart); its
 /// properties become `properties` and its revision moves on, the `delete` index items go and
 /// the `put` ones come.
@@ -178,28 +181,46 @@ pub struct Stay {
 pub struct VertexUpdate {
     pub key: Key,
     pub revision: u64,
-    pub old_properties: BTreeMap<String, Value>,
+    pub born: String,
     pub properties: BTreeMap<String, Value>,
     pub delete: Vec<Key>,
     pub put: Vec<Key>,
 }
 
-/// One atomic write: the vertex item at `key` is still at `revision` with `old_properties`, as
+/// One atomic write: the vertex item at `key` is still at `revision` and `born` as read, as
 /// in [`VertexUpdate`], and counts no edge items; it goes with its `index` items.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexDelete {
     pub key: Key,
     pub revision: u64,
-    pub old_properties: BTreeMap<String, Value>,
+    pub born: String,
     pub index: Vec<Key>,
 }
 
-/// One atomic write: the vertex item is new, and its index items go in with it.
+/// One atomic write: the vertex item is new, and its index items go in with it. Storage
+/// writes it at degree and revision 0, in no tree, with a fresh [`Record::born`] stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexWrite {
     pub key: Key,
-    pub record: Record,
+    pub label: String,
+    pub properties: BTreeMap<String, Value>,
     pub index: Vec<Key>,
+}
+
+impl VertexWrite {
+    /// The item this write stores, stamped `born`.
+    pub fn record(self, born: String) -> (Key, Record, Vec<Key>) {
+        let record = Record {
+            label: self.label,
+            properties: self.properties,
+            degree: 0,
+            revision: 0,
+            born,
+            trees: BTreeMap::new(),
+            position: Position::default(),
+        };
+        (self.key, record, self.index)
+    }
 }
 
 /// Escapes a vertex id for a key or the ancestor list: `%` becomes `%25` and `#` `%23`, so it
