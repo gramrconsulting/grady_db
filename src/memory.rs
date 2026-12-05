@@ -8,7 +8,7 @@ use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Indexed, Key, KeyRange,
-    Place, Position, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
+    Place, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -112,19 +112,19 @@ impl Memory {
             let Item::Vertex(record) = item else {
                 return None;
             };
-            let p = &record.position;
-            let (partition, sort) = match query.index {
-                TreeIndex::Subtree => (&p.subtree, &p.path),
-                TreeIndex::Labels => (&p.labels, &p.path),
-                TreeIndex::Children => (&p.children, &p.sibling),
-            };
             // A vertex with no parent has no index key, as a GSI holds no item without its keys.
-            let within = !partition.is_empty() && *partition == query.partition;
-            (within && sort.starts_with(&query.prefix)).then(|| IndexItem {
+            let keys = record.position.keys.as_ref()?;
+            let (partition, sort) = match query.index {
+                TreeIndex::Subtree => (&keys.subtree, keys.path.as_str()),
+                TreeIndex::Labels => (&keys.labels, keys.path.as_str()),
+                TreeIndex::Children => (&keys.children, keys.sibling.as_str()),
+            };
+            let within = *partition == query.partition && sort.starts_with(&query.prefix);
+            within.then(|| IndexItem {
                 key: key.clone(),
                 label: record.label.clone(),
                 properties: record.properties.clone(),
-                path: p.path.clone(),
+                path: keys.path.clone(),
             })
         });
         Ok(found.collect())
@@ -211,7 +211,8 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
             let parent = &record(&mut items, &a.parent).position;
-            let moved = |i: &Indexed| i.ordinal != parent.next || i.above != parent.path;
+            let path = parent.keys.as_ref().map(|k| &k.path);
+            let moved = |i: &Indexed| i.ordinal != parent.next || i.above.as_ref() != path;
             if a.index.as_ref().is_some_and(moved) {
                 return Err(StoreError::Conflict);
             }
@@ -230,9 +231,7 @@ impl Memory {
             parent.trees.entry(a.tree).or_default().children += 1;
             if let Some(i) = a.index {
                 parent.position.next += 1;
-                let child = &mut record(&mut items, &a.child).position;
-                (child.path, child.subtree, child.labels) = (i.path, i.subtree, i.labels);
-                (child.children, child.sibling) = (i.children, i.sibling);
+                record(&mut items, &a.child).position.keys = Some(i.keys);
             }
             items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
         }
@@ -291,12 +290,8 @@ impl Memory {
             let child = &mut record(&mut items, &d.child).trees;
             child.entry(d.tree.clone()).or_default().ancestors.clear();
             if d.indexed {
-                let child = &mut record(&mut items, &d.child).position;
                 // The next ordinal stays: a path is never given to another vertex.
-                *child = Position {
-                    next: child.next,
-                    ..Position::default()
-                };
+                record(&mut items, &d.child).position.keys = None;
             }
             let parent = &mut record(&mut items, &d.parent).trees;
             parent.entry(d.tree).or_default().children -= 1;

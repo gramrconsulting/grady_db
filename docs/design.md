@@ -65,8 +65,8 @@
 
 ### The path-indexed tree
 
-- the names `PathIndex`, `path_index`, `Position`, `Indexed`, `IndexQuery`, `IndexItem`, `TreeIndex`, `PathTooLong`, `NotPathIndexed`; the attribute names `path`, `sub`, `lab`, `kid`, `sib`, `nxt` and the GSI names `subtree`, `labels`, `children`, fixed, since one tree a table uses them; the partition key prefixes `S#`, `L#`, `K#`.
-- a path component is the ordinal in base 36 led by its digit count in base 36: prefix-free, 2 bytes for the first 36 children.
+- the names `PathIndex`, `path_index`, `Position`, `IndexKeys`, `TreePath`, `Indexed`, `IndexQuery`, `IndexItem`, `TreeIndex`, `PathTooLong`, `NotPathIndexed`; the attribute names `path`, `sub`, `lab`, `kid`, `sib`, `nxt` and the GSI names `subtree`, `labels`, `children`, fixed, since one tree a table uses them; the partition key prefixes `S#`, `L#`, `K#`.
+- a path component is the ordinal in base 36 led by its digit count in base 36: prefix-free, 2 bytes for the first 36 children. A path is a type (`TreePath`), built only by extending a parent's or by parsing a stored one, and a vertex has all five index keys or none (`Option<IndexKeys>`).
 - the subtree and label partitions are keyed by the id of the vertex that heads them, not by a path prefix, so `descendants` can query the partition its start would head beside the start's read: one round trip for a start at the partition depth, at the cost of one wasted query for any other start.
 - the next ordinal is taken in the attach under the condition that it is as read, so siblings attached at once conflict (a `shortcut:` in `logic`: take it with an atomic counter update first when a parent is written by many at once).
 - `add_edge_indexed` and `remove_edge_indexed` beside `add_edge` and `remove_edge`, so callers without a path tree are unchanged; the core's terminals take a sixth closure, the tree index query, and `no_tree_index` for callers without one.

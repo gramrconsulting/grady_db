@@ -8,10 +8,11 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, Indexed, Key,
-    MAX_PATH, Position, Record, Stay, VertexDelete, VertexUpdate, VertexWrite, children_partition,
-    children_sort, closure_key, edge_from_key, edge_key, edge_prefix, index_key, label_partition,
-    path_component, range_key, subtree_partition, vertex_from_key, vertex_key,
+    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys,
+    Indexed, Key, MAX_PATH, Position, Record, Stay, TreePath, VertexDelete, VertexUpdate,
+    VertexWrite, children_partition, children_sort, closure_key, edge_from_key, edge_key,
+    edge_prefix, index_key, label_partition, range_key, subtree_partition, vertex_from_key,
+    vertex_key,
 };
 
 /// What a storage closure can report.
@@ -272,12 +273,12 @@ pub(crate) type Ancestry = BTreeMap<TreeName, Vec<VertexId>>;
 pub(crate) struct Placed {
     pub vertex: Vertex,
     pub ancestry: Ancestry,
-    /// Its path in the path-indexed tree; empty for a root or a vertex outside it.
-    pub path: String,
+    /// Its path in the path-indexed tree; none for a root or a vertex outside it.
+    pub path: Option<TreePath>,
 }
 
 /// The vertex an index item holds, with its path.
-pub(crate) fn indexed_vertex(item: IndexItem) -> Result<(Vertex, String), GraphError> {
+pub(crate) fn indexed_vertex(item: IndexItem) -> Result<(Vertex, TreePath), GraphError> {
     let corrupt = || GraphError::CorruptKey(item.key.clone());
     let id = vertex_from_key(&item.key).ok_or_else(corrupt)?;
     let record = Record {
@@ -314,7 +315,7 @@ where
                 ancestry.insert(tree, ancestors);
             }
         }
-        let path = record.position.path.clone();
+        let path = record.position.keys.as_ref().map(|k| k.path.clone());
         Ok(Placed {
             vertex: parse_vertex(id, record)?,
             ancestry,
@@ -651,20 +652,23 @@ fn indexed(
 ) -> Result<Indexed, GraphError> {
     let above = &ancestors[ancestors.len() - 1];
     let ordinal = parent.position.next;
-    let path = format!("{}{}", parent.position.path, path_component(ordinal));
-    if path.len() > MAX_PATH {
-        return Err(GraphError::PathTooLong(path.len()));
+    let parent_path = parent.position.keys.as_ref().map(|k| &k.path);
+    let path = TreePath::under(parent_path, ordinal);
+    if path.as_str().len() > MAX_PATH {
+        return Err(GraphError::PathTooLong(path.as_str().len()));
     }
     // The ancestor at the partition depth heads the child's partition; at or above that depth
     // the child heads its own.
     let head = ancestors.get(index.partition_depth).unwrap_or(child);
     Ok(Indexed {
-        subtree: subtree_partition(head),
-        labels: label_partition(head, label),
-        children: children_partition(above),
-        sibling: children_sort(label, child),
-        above: parent.position.path.clone(),
-        path,
+        above: parent_path.cloned(),
+        keys: IndexKeys {
+            path,
+            subtree: subtree_partition(head),
+            labels: label_partition(head, label),
+            children: children_partition(above),
+            sibling: children_sort(label, child),
+        },
         ordinal,
     })
 }

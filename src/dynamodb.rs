@@ -18,9 +18,9 @@ use aws_sdk_dynamodb::types::{
 use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key,
-    KeyRange, Place, Position, Read, Record, Stay, TreeIndex, VertexDelete, VertexUpdate,
-    VertexWrite, ancestor_list, ancestors_from_list,
+    Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys, IndexQuery,
+    Key, KeyRange, Place, Position, Read, Record, Stay, TreeIndex, TreePath, VertexDelete,
+    VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -188,17 +188,18 @@ fn vertex_update(
             names.insert(kids, format!("{KIDS}{}", a.tree));
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.child == *key) {
-            let keys = [
-                (PATH, &index.path),
-                (SUBTREE, &index.subtree),
-                (LABELS, &index.labels),
-                (CHILDREN, &index.children),
-                (SIBLING, &index.sibling),
+            let keys = &index.keys;
+            let attributes = [
+                (PATH, keys.path.as_str()),
+                (SUBTREE, keys.subtree.as_str()),
+                (LABELS, keys.labels.as_str()),
+                (CHILDREN, keys.children.as_str()),
+                (SIBLING, keys.sibling.as_str()),
             ];
-            for (name, value) in keys {
+            for (name, value) in attributes {
                 set.push(format!("#{name} = :{name}"));
                 names.insert(format!("#{name}"), name.to_owned());
-                values.insert(format!(":{name}"), AttributeValue::S(value.clone()));
+                values.insert(format!(":{name}"), AttributeValue::S(value.to_owned()));
             }
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
@@ -213,11 +214,12 @@ fn vertex_update(
             }
             // The child's path extends the parent's as read: a parent moved since has another.
             names.insert(format!("#{PATH}"), PATH.to_owned());
-            match index.above.as_str() {
-                "" => conditions.push(format!("attribute_not_exists(#{PATH})")),
-                above => {
+            match &index.above {
+                None => conditions.push(format!("attribute_not_exists(#{PATH})")),
+                Some(above) => {
                     conditions.push(format!("#{PATH} = :above"));
-                    values.insert(":above".into(), AttributeValue::S(above.to_owned()));
+                    let above = AttributeValue::S(above.as_str().to_owned());
+                    values.insert(":above".into(), above);
                 }
             }
         }
@@ -476,7 +478,7 @@ pub async fn query_index(
             key: key_of(item).ok()?,
             label: text("label")?,
             properties: props_of(item.get("props")?)?,
-            path: text(PATH)?,
+            path: TreePath::parse(&text(PATH)?)?,
         })
     };
     (query_items(request).await?.iter())
@@ -802,16 +804,20 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
                 trees.entry(tree.to_owned()).or_default().children = number(name)?;
             }
         }
-        let text = |name| match item.get(name) {
-            Some(value) => value.as_s().ok().cloned(),
-            None => Some(String::new()),
+        // The five index keys are written and removed together: some but not all is malformed.
+        let text = |name| item.get(name)?.as_s().ok().cloned();
+        let keys = match [PATH, SUBTREE, LABELS, CHILDREN, SIBLING].map(|n| item.contains_key(n)) {
+            [false, false, false, false, false] => None,
+            _ => Some(IndexKeys {
+                path: TreePath::parse(&text(PATH)?)?,
+                subtree: text(SUBTREE)?,
+                labels: text(LABELS)?,
+                children: text(CHILDREN)?,
+                sibling: text(SIBLING)?,
+            }),
         };
         let position = Position {
-            path: text(PATH)?,
-            subtree: text(SUBTREE)?,
-            labels: text(LABELS)?,
-            children: text(CHILDREN)?,
-            sibling: text(SIBLING)?,
+            keys,
             next: match item.contains_key(NEXT) {
                 true => number(NEXT)?,
                 false => 0,

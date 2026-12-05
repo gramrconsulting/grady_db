@@ -2140,6 +2140,12 @@ async fn detach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
     .await
 }
 
+/// The path stored on `id`'s vertex item, attached in the path-indexed tree.
+async fn path_of(client: &Client, table: &str, id: &str) -> String {
+    let keys = position(client, table, id).await.keys.expect("attached");
+    keys.path.as_str().to_owned()
+}
+
 /// The position in the path-indexed tree stored on `id`'s vertex item.
 async fn position(client: &Client, table: &str, id: &str) -> Position {
     let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong);
@@ -2166,7 +2172,16 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     }
 
     let id = |id: &str| escape(&ns(id));
-    let keys = |p: Position| [p.path, p.subtree, p.labels, p.children, p.sibling];
+    let keys = |p: Position| {
+        let k = p.keys.expect("attached");
+        [
+            k.path.as_str().to_owned(),
+            k.subtree,
+            k.labels,
+            k.children,
+            k.sibling,
+        ]
+    };
     let acme = id("acme");
     assert_eq!(
         keys(position(&client, &table, "north").await),
@@ -2188,9 +2203,9 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
             format!("building#{}", id("hall"))
         ]
     );
-    assert_eq!(position(&client, &table, "m1").await.path, "11");
+    assert_eq!(path_of(&client, &table, "m1").await, "11");
     let root = position(&client, &table, "acme").await;
-    assert_eq!((root.path.as_str(), root.next), ("", 2));
+    assert_eq!((root.keys, root.next), (None, 2));
     assert_eq!(closure(&client, &table, "acme", None).await, [""; 0]);
     assert_eq!(
         place(&client, &table, "hall").await.ancestors,
@@ -2205,7 +2220,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     detach_path(&client, &table, &sensor).await.unwrap();
     assert_eq!(position(&client, &table, "m1").await, Position::default());
     attach_path(&client, &table, &sensor).await.unwrap();
-    assert_eq!(position(&client, &table, "m1").await.path, "12");
+    assert_eq!(path_of(&client, &table, "m1").await, "12");
     let late = add_edge_indexed(
         &edge("acme", "has_company", "zeta"),
         &Properties::new(),
@@ -2239,7 +2254,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     attach_path(&client, &table, &edge("m1", "has_company", "zeta"))
         .await
         .unwrap();
-    assert_eq!(position(&client, &table, "zeta").await.path, "1310");
+    assert_eq!(path_of(&client, &table, "zeta").await, "1310");
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with

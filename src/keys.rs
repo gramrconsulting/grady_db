@@ -52,33 +52,35 @@ pub struct Record {
     pub position: Position,
 }
 
-/// Where a vertex stands in the path-indexed tree, as stored. The four index keys are empty
-/// while it has no parent there.
+/// Where a vertex stands in the path-indexed tree, as stored.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Position {
+    /// Its keys in the three indexes; `None` while it has no parent there.
+    pub keys: Option<IndexKeys>,
+    /// The ordinal its next child gets; never reused, so a path never names two vertices.
+    pub next: u64,
+}
+
+/// A vertex's keys in the three tree indexes: it has all of them or none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexKeys {
     /// Its path below its root: the sort key of the subtree and label indexes.
-    pub path: String,
+    pub path: TreePath,
     /// The partition keys of the subtree, label and children indexes.
     pub subtree: String,
     pub labels: String,
     pub children: String,
     /// Its sort key in the children index.
     pub sibling: String,
-    /// The ordinal its next child gets; never reused, so a path never names two vertices.
-    pub next: u64,
 }
 
 /// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
-/// path (`above`, empty for a root) and `next` as read, which must both still hold; `next`
+/// path (`above`, `None` for a root) and `next` as read, which must both still hold; `next`
 /// then moves on by one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Indexed {
-    pub above: String,
-    pub path: String,
-    pub subtree: String,
-    pub labels: String,
-    pub children: String,
-    pub sibling: String,
+    pub above: Option<TreePath>,
+    pub keys: IndexKeys,
     pub ordinal: u64,
 }
 
@@ -518,7 +520,7 @@ pub struct IndexItem {
     pub key: Key,
     pub label: String,
     pub properties: BTreeMap<String, Value>,
-    pub path: String,
+    pub path: TreePath,
 }
 
 /// The longest sort key DynamoDB takes, in bytes: the limit of a path.
@@ -527,7 +529,7 @@ pub const MAX_PATH: usize = 1024;
 /// One level of a path: a child's ordinal under its parent in base 36, led by its digit count
 /// (in base 36 too), so no component is a prefix of another and neither is a path of a
 /// sibling's. 2 bytes for the first 36 children, 14 at most.
-pub fn path_component(mut ordinal: u64) -> String {
+fn path_component(mut ordinal: u64) -> String {
     let mut digits = Vec::new();
     loop {
         digits.push(std::char::from_digit((ordinal % 36) as u32, 36).expect("below 36"));
@@ -540,6 +542,38 @@ pub fn path_component(mut ordinal: u64) -> String {
     std::iter::once(count)
         .chain(digits.into_iter().rev())
         .collect()
+}
+
+/// A vertex's path below its root in the path-indexed tree: one component per level, never
+/// empty (a root has no path). Built by extending a parent's path, or parsed from storage.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TreePath(String);
+
+impl TreePath {
+    /// The path of the child with `ordinal` under a parent at `above`, or under a root.
+    pub fn under(above: Option<&TreePath>, ordinal: u64) -> Self {
+        let above = above.map_or("", TreePath::as_str);
+        Self(format!("{above}{}", path_component(ordinal)))
+    }
+
+    /// A stored path; `None` if the text is empty or no sequence of components.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let count = rest.chars().next()?.to_digit(36)? as usize;
+            let digits = rest.get(1..1 + count)?;
+            let digit = |b: u8| b.is_ascii_digit() || b.is_ascii_lowercase();
+            if count == 0 || !digits.bytes().all(digit) {
+                return None;
+            }
+            rest = &rest[1 + count..];
+        }
+        (!text.is_empty()).then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// The partition of the subtree index that `head` heads: a vertex at the partition depth below
@@ -1000,6 +1034,21 @@ mod tests {
             for (j, b) in components.iter().enumerate() {
                 assert!(i == j || !b.starts_with(a.as_str()), "{a} starts {b}");
             }
+        }
+    }
+
+    /// Given a parent's path
+    /// Then a child's path extends it by the child's ordinal, and only a non-empty sequence of
+    /// components parses as a path.
+    #[test]
+    fn a_tree_path_extends_its_parents_and_parses_only_whole_components() {
+        let first = TreePath::under(None, 3);
+        let below = TreePath::under(Some(&first), 40);
+        assert_eq!((first.as_str(), below.as_str()), ("13", "13214"));
+        assert_eq!(TreePath::parse("13214"), Some(below));
+        // Empty, a count without its digits, a count of none, a digit that is none.
+        for broken in ["", "2a", "0", "1A", "1321"] {
+            assert_eq!(TreePath::parse(broken), None, "{broken}");
         }
     }
 

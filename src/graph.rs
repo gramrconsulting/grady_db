@@ -1216,6 +1216,12 @@ mod tests {
             .build()
     }
 
+    /// The path stored on a vertex attached in the path tree.
+    async fn path_of(g: &Graph, id: &str) -> String {
+        let keys = position(g, id).await.keys.expect("attached");
+        keys.path.as_str().to_owned()
+    }
+
     async fn position(g: &Graph, id: &str) -> crate::keys::Position {
         let key = crate::keys::vertex_key(&v(id));
         let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
@@ -1254,9 +1260,17 @@ mod tests {
             position(&g, "d").await,
         );
         let keys = |p: &crate::keys::Position| {
-            [&p.path, &p.subtree, &p.labels, &p.children, &p.sibling].map(String::clone)
+            let k = p.keys.as_ref().expect("attached");
+            [
+                k.path.as_str(),
+                &k.subtree,
+                &k.labels,
+                &k.children,
+                &k.sibling,
+            ]
+            .map(str::to_owned)
         };
-        assert_eq!(keys(&a), ["", "", "", "", ""]);
+        assert_eq!(a.keys, None);
         assert_eq!((a.next, b.next, c.next), (2, 1, 0));
         assert_eq!(keys(&b), ["10", "S#b", "L#b#node", "K#a", "node#b"]);
         assert_eq!(keys(&c), ["11", "S#c", "L#c#node", "K#a", "node#c"]);
@@ -1275,6 +1289,7 @@ mod tests {
         grown(&g, &[("r1", "x"), ("r2", "y")]).await;
 
         let (x, y) = (position(&g, "x").await, position(&g, "y").await);
+        let (x, y) = (x.keys.unwrap(), y.keys.unwrap());
         assert_eq!((x.path.as_str(), y.path.as_str()), ("10", "10"));
         assert_eq!((x.subtree.as_str(), y.subtree.as_str()), ("S#r1", "S#r2"));
         assert_eq!(
@@ -1298,7 +1313,7 @@ mod tests {
         g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(position(&g, "c").await.path, "12");
+        assert_eq!(path_of(&g, "c").await, "12");
     }
 
     /// Given an attach of c under a computed from a read
@@ -1338,7 +1353,7 @@ mod tests {
         g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(position(&g, "c").await.path, "11");
+        assert_eq!(path_of(&g, "c").await, "11");
     }
 
     /// Given p under r, and an attach of c under p computed from a read
@@ -1362,7 +1377,7 @@ mod tests {
         g.add_edge("r", "has", "p", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(position(&g, "p").await.path, "11");
+        assert_eq!(path_of(&g, "p").await, "11");
 
         let late = logic::add_edge_indexed(
             &edge("p", "has", "c").unwrap(),
@@ -1377,7 +1392,7 @@ mod tests {
         g.add_edge("p", "has", "c", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(position(&g, "c").await.path, "1110");
+        assert_eq!(path_of(&g, "c").await, "1110");
     }
 
     /// Given a chain in a path tree, each level adding 2 bytes to the path
@@ -1402,7 +1417,7 @@ mod tests {
                 _ => assert_eq!(attached, Ok(())),
             }
         }
-        assert_eq!(position(&g, "n512").await.path.len(), 1024);
+        assert_eq!(path_of(&g, "n512").await.len(), 1024);
     }
 
     /// Two roots in "org": r over a (over c over e, and d) and b (over f); s over t. The

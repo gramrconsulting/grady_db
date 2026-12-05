@@ -24,10 +24,10 @@ use crate::domain::{
     PropertyKey, Select, TreeName, Value, Vertex, VertexId,
 };
 use crate::keys::{
-    EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, children_partition,
-    children_prefix, closure_prefix, descendant_from_closure_key, edge_key, edge_label_prefix,
-    edge_prefix, index_prefix, label_partition, range_of, subtree_partition, vertex_from_index_key,
-    vertex_from_key, vertex_from_range_key,
+    EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
+    children_partition, children_prefix, closure_prefix, descendant_from_closure_key, edge_key,
+    edge_label_prefix, edge_prefix, index_prefix, label_partition, range_of, subtree_partition,
+    vertex_from_index_key, vertex_from_key, vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -1078,7 +1078,7 @@ struct Cache {
     /// vertex known only from a tree index has no entry.
     ancestors: HashMap<VertexId, Ancestry>,
     /// The path of each vertex read, from its item or a tree index; empty outside the tree.
-    paths: HashMap<VertexId, String>,
+    paths: HashMap<VertexId, Option<TreePath>>,
     /// Edge items read by key; `None` for a key with no item.
     edges: HashMap<Key, Option<EdgeWithProperties>>,
 }
@@ -1158,7 +1158,7 @@ where
     for (id, found) in read.into_iter().flatten() {
         let (vertex, ancestry, path) = match found {
             Some(placed) => (Some(placed.vertex), placed.ancestry, placed.path),
-            None => (None, Ancestry::new(), String::new()),
+            None => (None, Ancestry::new(), None),
         };
         cache.ancestors.insert(id.clone(), ancestry);
         cache.paths.insert(id.clone(), path);
@@ -1246,7 +1246,7 @@ where
         for item in items {
             let (vertex, path) = logic::indexed_vertex(item)?;
             ids.push(vertex.id.clone());
-            cache.paths.insert(vertex.id.clone(), path);
+            cache.paths.insert(vertex.id.clone(), Some(path));
             cache
                 .vertices
                 .entry(vertex.id.clone())
@@ -1702,7 +1702,7 @@ where
             let (guessed, ()) = futures_util::future::try_join(guessed, placed).await?;
             let guessed: HashMap<&VertexId, Vec<IndexItem>> = guessed.into_iter().collect();
             // Where each start stands: its ancestors and its path.
-            let places: HashMap<&VertexId, (Vec<VertexId>, String)> = (ids.iter())
+            let places: HashMap<&VertexId, (Vec<VertexId>, Option<TreePath>)> = (ids.iter())
                 .filter(|(id, _)| cache.vertices[id].is_some())
                 .map(|(id, _)| {
                     let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
@@ -1721,14 +1721,18 @@ where
                     std::cmp::Ordering::Equal => guessed[start].clone(),
                     // Below the partition depth: the part of its head's partition under its path.
                     std::cmp::Ordering::Greater => {
-                        let query = partition_query(&above[depth], label, path);
+                        // A vertex with ancestors has a path.
+                        let path = path
+                            .as_ref()
+                            .ok_or(GraphError::CorruptVertex(start.clone()))?;
+                        let query = partition_query(&above[depth], label, path.as_str());
                         query_index_fn(query).await.map_err(storage)?
                     }
                     std::cmp::Ordering::Less => {
                         below(start, depth - above.len(), label, query_index_fn).await?
                     }
                 };
-                found.retain(|item| item.path != *path);
+                found.retain(|item| Some(&item.path) != path.as_ref());
                 Ok(found)
             });
             Vertices(found.await?)
