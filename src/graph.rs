@@ -2225,6 +2225,41 @@ mod tests {
     }
 
     /// Given z with weight edges to 250 sensors, attached under a while the first re-index
+    /// write after the attach is cancelled by a concurrent transaction
+    /// When the follow-ups run
+    /// Then that chunk is sent again and the attach succeeds: writes of 99 and 55 reach storage,
+    /// and all 250 edges are found from z at 1012.
+    #[tokio::test]
+    async fn a_follow_up_cancelled_by_a_concurrent_transaction_is_sent_again() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        fanned(&g, 250).await;
+        calls.reindexed();
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let reindex = |w| async {
+            match first.swap(false, SeqCst) {
+                true => Err(StoreError::Conflict),
+                false => (g.storage.reindex_edges)(w).await,
+            }
+        };
+
+        let attached = logic::add_edge_indexed(
+            &edge("a", "has", "z").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            reindex,
+        )
+        .await;
+        assert_eq!(attached, Ok(()));
+        assert_eq!(calls.reindexed(), [99, 55]);
+        assert_eq!(weights_from(&g, "z").await, fanned_at(250, "1012"));
+    }
+
+    /// Given z with weight edges to 250 sensors, attached under a while the first re-index
     /// write after the attach is throttled
     /// When the attach returns, and z's out-edges are re-indexed
     /// Then the attach is done but reported as ReindexIncomplete(z, Throttled), with the 96

@@ -105,6 +105,10 @@ const MAX_TRANSACTION: usize = 100;
 /// check of their source.
 const REINDEX_CHUNK: usize = MAX_TRANSACTION - 1;
 
+/// How often a re-index chunk cancelled by a concurrent transaction is sent again at once: any
+/// edge write on its source cancels it, and the caller cannot repeat a write already done.
+const CONFLICT_RETRIES: usize = 2;
+
 pub(crate) fn storage(e: StoreError) -> GraphError {
     match e {
         StoreError::Other(msg) => GraphError::Storage(msg),
@@ -911,7 +915,8 @@ where
 
 /// Applies `write` in chunks of 99 edges, each holding only while its source is still at
 /// `write.keys` (`StoreError::Moved` once it is not). An edge gone since is left out, and
-/// then the result is `true`. One chunk after another: DynamoDB cancels transactions that run
+/// then the result is `true`; a chunk cancelled by a concurrent transaction is sent again, at
+/// most twice. One chunk after another: DynamoDB cancels transactions that run
 /// at once on one item, and every chunk checks the source.
 async fn in_chunks<R, RF>(write: &EdgeReindex, reindex_edges_fn: &R) -> Result<bool, StoreError>
 where
@@ -920,7 +925,7 @@ where
 {
     let mut left_out = false;
     for chunk in write.edges.chunks(REINDEX_CHUNK) {
-        let mut chunk = chunk.to_vec();
+        let (mut chunk, mut conflicts) = (chunk.to_vec(), 0);
         while !chunk.is_empty() {
             let part = EdgeReindex {
                 edges: chunk.clone(),
@@ -932,6 +937,7 @@ where
                     chunk.retain(|(k, _)| *k != gone);
                     left_out = true;
                 }
+                Err(StoreError::Conflict) if conflicts < CONFLICT_RETRIES => conflicts += 1,
                 Err(e) => return Err(e),
             }
         }
