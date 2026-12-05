@@ -2394,8 +2394,9 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     };
     let at = |id: &str, path: &str| (ns(id), Some(path.to_owned()));
 
+    let in_north = vec![at("hall", "1010"), at("north", "10")];
+    assert_eventually(async || sources(&from("north").await), in_north).await;
     let north = from("north").await;
-    assert_eq!(sources(&north), [at("hall", "1010"), at("north", "10")]);
     let expected: Properties = shared
         .iter()
         .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
@@ -2417,7 +2418,11 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     unthrottled(async || g.remove_edge(ns("hall"), "weight", ns("m1")).await)
         .await
         .unwrap();
-    assert_eq!(sources(&from("north").await), [at("north", "10")]);
+    assert_eventually(
+        async || sources(&from("north").await),
+        vec![at("north", "10")],
+    )
+    .await;
 
     let stale_keys = vec![vertex_key(&v("zeta")), vertex_key(&v("m1"))];
     let stale = get_vertices(&client, &table, stale_keys, Read::Strong)
@@ -2444,7 +2449,11 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     })
     .await
     .unwrap();
-    assert_eq!(sources(&from("zeta").await), [at("zeta", "11")]);
+    assert_eventually(
+        async || sources(&from("zeta").await),
+        vec![at("zeta", "11")],
+    )
+    .await;
 }
 
 /// Given acme over north, one index partition per child of a root, in DynamoDB, the index
@@ -2489,11 +2498,12 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
     };
 
     add("north", "has_sensor", "m1").await.unwrap();
-    assert_eq!(from("north").await, [(v("m1"), Some("1010".to_owned()))]);
+    let m1 = vec![(v("m1"), Some("1010".to_owned()))];
+    assert_eventually(async || from("north").await, m1).await;
     unthrottled(async || g.remove_edge(ns("north"), "has_sensor", ns("m1")).await)
         .await
         .unwrap();
-    assert_eq!(from("north").await, []);
+    assert_eventually(async || from("north").await, vec![]).await;
     assert_eq!(from("m1").await, []);
 
     let stale_keys = vec![vertex_key(&v("north")), vertex_key(&v("hall"))];
@@ -2547,24 +2557,27 @@ async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
     })
     .await
     .unwrap();
-    let found = g
-        .v_unchecked([ns("north")])
-        .subtree_out_e("part", "part_of");
-    let found = found.edges_with_paths().await.unwrap();
-    let found: Vec<_> = (found.into_iter())
-        .map(|(e, path)| (e.edge, path.map(|p| p.as_str().to_owned())))
-        .collect();
-    assert_eq!(
-        found,
-        [(edge("hall", "part_of", "north"), Some("10".to_owned()))]
-    );
+    let found = async || {
+        let found = g
+            .v_unchecked([ns("north")])
+            .subtree_out_e("part", "part_of");
+        let found = found.edges_with_paths().await.unwrap();
+        (found.into_iter())
+            .map(|(e, path)| (e.edge, path.map(|p| p.as_str().to_owned())))
+            .collect::<Vec<_>>()
+    };
+    let hall = vec![(edge("hall", "part_of", "north"), Some("10".to_owned()))];
+    assert_eventually(found, hall).await;
     unthrottled(async || g.remove_edge(ns("hall"), "part_of", ns("north")).await)
         .await
         .unwrap();
-    let found = g
-        .v_unchecked([ns("north")])
-        .subtree_out_e("part", "part_of");
-    assert_eq!(found.count().await, Ok(0));
+    let count = async || {
+        let found = g
+            .v_unchecked([ns("north")])
+            .subtree_out_e("part", "part_of");
+        found.count().await
+    };
+    assert_eventually(count, Ok(0)).await;
 }
 
 /// Given hall part_of north in DynamoDB, added before the tree "part" was declared, so hall is
