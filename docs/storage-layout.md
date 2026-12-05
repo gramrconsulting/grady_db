@@ -161,6 +161,6 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 | a tree's descendants | Query `#pk = T#<tree>#<ancestor>`, with `begins_with(#sk, <label>#)` for one label, all pages |
 | descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages; eventually consistent only (a GSI has no consistent read) |
 | declared out-edges of a subtree (`subtree_out_e`) | Query on the `labels` GSI, `#lab = E#<head>#<label>`, with `begins_with(#path, ...)` below the head, all pages; eventually consistent only |
-| a child's declared out-edges before its attach or detach | Query `#pk = V#<child> AND begins_with(#sk, O#<label>#)`, strongly consistent, all pages |
+| a child's declared out-edges before its attach or detach, or a vertex's in `reindex_out_edges` | Query `#pk = V#<child> AND begins_with(#sk, O#<label>#)`, strongly consistent, all pages |
 
 Every adapter read takes a `keys::Read`: `Strong` sets `ConsistentRead` and costs twice the read units of `Eventual`. The handle reads strongly only where a write is computed from the read.

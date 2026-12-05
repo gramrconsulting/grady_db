@@ -8,10 +8,10 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem,
-    IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Reindex, Stay, TreePath,
-    VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort, closure_key,
-    edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
+    Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
+    IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Reindex, Stay,
+    TreePath, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
+    closure_key, edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
     label_partition, range_key, subtree_partition, vertex_from_key, vertex_key,
 };
 
@@ -73,6 +73,10 @@ pub enum GraphError {
     Throttled,
     #[error("the write may need {0} operations; a DynamoDB transaction holds at most 100")]
     TransactionTooLarge(usize),
+    /// The write is done, but some out-edges of the vertex kept stale keys in the labels index.
+    /// Run `reindex_out_edges` on it; retrying the write itself is refused.
+    #[error("the write is done, but out-edges of {0:?} were not all re-indexed: {1}")]
+    ReindexIncomplete(VertexId, StoreError),
     #[error("vertex {1:?} already has a parent in tree {0:?}")]
     TreeParentExists(TreeName, VertexId),
     #[error("vertex {1:?} has children in tree {0:?}; only a leaf is attached or detached")]
@@ -96,6 +100,10 @@ pub enum GraphError {
 
 /// The most operations DynamoDB allows in one transaction.
 const MAX_TRANSACTION: usize = 100;
+
+/// The most out-edges re-indexed in one transaction after an attach or detach, beside the
+/// check of their source.
+const REINDEX_CHUNK: usize = MAX_TRANSACTION - 1;
 
 pub(crate) fn storage(e: StoreError) -> GraphError {
     match e {
@@ -822,6 +830,76 @@ where
         degree: record.degree,
         edges,
     }))
+}
+
+/// Gives `vertex`'s out-edges of the labels `index` declares the keys in the labels index that
+/// its place in the path-indexed tree gives them now, or takes them away when it has none: the
+/// repair after [`GraphError::ReindexIncomplete`]. The vertex is read with `get_vertex_fn` and
+/// its edges with `query_edges_fn` (one query per label prefix, none without edges), both
+/// strongly consistent; the edges are written with `reindex_edges_fn` in chunks of 99, each
+/// holding only if the vertex is still where it was read, else [`GraphError::Conflict`]: read
+/// again and retry. An edge removed since the read is left out.
+pub async fn reindex_out_edges<G, GF, E, EF, R, RF>(
+    vertex: &VertexId,
+    index: &PathIndex,
+    get_vertex_fn: G,
+    query_edges_fn: E,
+    reindex_edges_fn: R,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    R: Fn(EdgeReindex) -> RF,
+    RF: Future<Output = Result<(), StoreError>>,
+{
+    let source = vertex_key(vertex);
+    let record = get_vertex_fn(source.clone()).await.map_err(storage)?;
+    let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
+    let keys = record.position.keys.as_ref();
+    let found = reindexing(index, vertex, &record, keys, None, &query_edges_fn).await?;
+    let edges = found.map(|r| r.edges).unwrap_or_default();
+    in_chunks(&source, keys, edges, &reindex_edges_fn)
+        .await
+        .map_err(|e| match e {
+            StoreError::Moved => GraphError::Conflict,
+            e => storage(e),
+        })
+}
+
+/// Writes the index keys of `edges`, out-edges of `source` at the place `keys`, in chunks
+/// that hold only while the source is there (`StoreError::Moved` once it is not). An edge
+/// gone since is left out. One chunk after another: DynamoDB cancels transactions that run at
+/// once on one item, and every chunk checks the source.
+async fn in_chunks<R, RF>(
+    source: &Key,
+    keys: Option<&IndexKeys>,
+    edges: Vec<(Key, Option<EdgeIndexKeys>)>,
+    reindex_edges_fn: &R,
+) -> Result<(), StoreError>
+where
+    R: Fn(EdgeReindex) -> RF,
+    RF: Future<Output = Result<(), StoreError>>,
+{
+    for chunk in edges.chunks(REINDEX_CHUNK) {
+        let mut chunk = chunk.to_vec();
+        while !chunk.is_empty() {
+            let write = EdgeReindex {
+                source: source.clone(),
+                keys: keys.cloned(),
+                edges: chunk.clone(),
+            };
+            match reindex_edges_fn(write).await {
+                Ok(()) => break,
+                Err(StoreError::Missing(gone)) if chunk.iter().any(|(k, _)| *k == gone) => {
+                    chunk.retain(|(k, _)| *k != gone)
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The closure items recording `child`, labelled `label`, below each of its `ancestors`.

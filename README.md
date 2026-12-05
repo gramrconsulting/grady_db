@@ -384,7 +384,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Adding such an edge reads its source first (strongly consistent) and is a `Conflict` if the source moved since.
 - Attaching or detaching a vertex rewrites its declared out-edges in the same transaction: one strong query per declared label prefix, one update per edge. More than 96 are refused (`TransactionTooLarge`): remove some first.
 - `subtree_out_e` costs what `descendants` costs and is eventually consistent like it. A label not declared is refused (`NotEdgeIndexed`), as is a tree not indexed by path (`NotPathIndexed`).
-- There is no backfill: edges added before their label was declared are not indexed until their source is attached again.
+- There is no automatic backfill: edges added before their label was declared are not indexed until their source is attached again, or `g.reindex_out_edges(source)` gives them the keys its current place gives them (a strong read of the source, one strong query per declared label prefix, one transaction per 99 edges).
 
 
 ### Traversals

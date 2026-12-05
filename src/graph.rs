@@ -365,6 +365,22 @@ impl Graph {
         let index = self.path_index.as_ref();
         logic::remove_edge_indexed(&edge, &self.trees, index, get, edges, delete).await
     }
+
+    /// Re-indexes a vertex's declared out-edges from its current place, as
+    /// [`logic::reindex_out_edges`]: the repair after [`GraphError::ReindexIncomplete`].
+    /// Without a path index nothing is indexed, so there is nothing to do.
+    pub async fn reindex_out_edges(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
+        let id = id.arg().map_err(GraphError::Invalid)?;
+        let Some(index) = self.path_index.as_ref() else {
+            return Ok(());
+        };
+        let (get, edges, reindex) = (
+            |k| (self.storage.get_vertex)((k, Read::Strong)),
+            |k| (self.storage.query_edges)((k, Read::Strong)),
+            |w| (self.storage.reindex_edges)(w),
+        );
+        logic::reindex_out_edges(&id, index, get, edges, reindex).await
+    }
 }
 
 /// A hop's direction, as Gremlin's `Direction`: `to(Out, l)` is `out(l)`. Not the stored
@@ -2192,6 +2208,85 @@ mod tests {
         assert_eq!(from_a().await, all);
     }
 
+    /// Given the weighted forest with a's weight edge stripped of its index keys (stale), and y
+    /// a node without edges
+    /// When a's, x's (outside the tree) and y's declared out-edges are re-indexed, and those of
+    /// a vertex that does not exist
+    /// Then a's subtree has a's edge again at 10, for a read of a, one edge query and one
+    /// re-index write; x's edge stays out of the index, for the same; y costs the read alone; the
+    /// missing vertex is VertexMissing.
+    #[tokio::test]
+    async fn reindexing_out_edges_repairs_stale_index_keys() {
+        use crate::keys::{EdgeReindex, edge_key};
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let spent = || (calls.take(), calls.reindexes.swap(0, SeqCst));
+        let from = async |id: &str| {
+            let found = g.v_unchecked([id]).subtree_out_e("org", "weight");
+            sourced(found.edges_with_paths().await.unwrap())
+        };
+        let out = edge_key(
+            crate::domain::Direction::Out,
+            &edge("a", "weight", "m1").unwrap(),
+        );
+        let strip = EdgeReindex {
+            source: crate::keys::vertex_key(&v("a")),
+            keys: position(&g, "a").await.keys,
+            edges: vec![(out, None)],
+        };
+        (g.storage.reindex_edges)(strip).await.unwrap();
+        g.add_vertex("y", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let all = [
+            at("a", "m1", "10"),
+            at("c", "m2", "1010"),
+            at("e", "m3", "101010"),
+        ];
+        assert_eq!(from("a").await, all[1..]);
+        spent();
+
+        assert_eq!(g.reindex_out_edges("a").await, Ok(()));
+        assert_eq!(spent(), ([1, 0, 0, 0, 0, 1, 0], 1));
+        assert_eq!(from("a").await, all);
+        spent();
+        assert_eq!(g.reindex_out_edges("x").await, Ok(()));
+        assert_eq!(spent(), ([1, 0, 0, 0, 0, 1, 0], 1));
+        assert_eq!(from("x").await, []);
+        spent();
+        assert_eq!(g.reindex_out_edges("y").await, Ok(()));
+        assert_eq!(spent(), ([0, 0, 0, 0, 0, 1, 0], 0));
+        let missing = g.reindex_out_edges("nobody").await;
+        assert_eq!(missing, Err(GraphError::VertexMissing(v("nobody"))));
+    }
+
+    /// Given a re-index of x's out-edges computed from a read of x outside the tree
+    /// When x is attached under a after that read
+    /// Then the re-index conflicts and leaves x's edge with the keys the attach gave it (1012).
+    #[tokio::test]
+    async fn a_reindex_of_a_vertex_moved_since_the_read_conflicts() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let key = crate::keys::vertex_key(&v("x"));
+        let stale = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
+        g.add_edge("a", "has", "x", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+
+        let late = logic::reindex_out_edges(
+            &v("x"),
+            g.path_index.as_ref().unwrap(),
+            |_| std::future::ready(Ok(stale)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.reindex_edges)(w),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        let found = g.v_unchecked(["x"]).subtree_out_e("org", "weight");
+        let found = sourced(found.edges_with_paths().await.unwrap());
+        assert_eq!(found, [at("x", "m1", "1012")]);
+    }
+
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a
     /// replica that has not caught up yet.
     fn lagging(live: &Memory, behind: &Memory) -> Storage {
@@ -3107,6 +3202,7 @@ mod tests {
         assert_send(g.add_edge("a", "knows", "b", none));
         assert_send(g.update_edge("a", "knows", "b", unset));
         assert_send(g.remove_edge("a", "knows", "b"));
+        assert_send(g.reindex_out_edges("a"));
         let on_vertices = || g.v(["a"]).out("knows");
         let on_edges = || g.v(["a"]).out_e("knows");
         assert_send(on_vertices().ids());
