@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Indexed, Key, KeyRange,
-    Place, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
+    EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Indexed,
+    Key, KeyRange, Place, Read, Record, TreeIndex, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -27,7 +27,8 @@ pub struct Memory(Arc<Mutex<BTreeMap<Key, Item>>>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Item {
     Vertex(Record),
-    Edge(BTreeMap<String, Value>),
+    /// Its properties, and on an out-edge item of a declared label its keys in the labels index.
+    Edge(BTreeMap<String, Value>, Option<EdgeIndexKeys>),
     Index,
     Closure,
 }
@@ -73,7 +74,7 @@ impl Memory {
     fn query_edges(&self, (prefix, _): (Key, Read)) -> Result<Vec<EdgeItem>, StoreError> {
         let items = self.items();
         let edge = |(key, item): (&Key, &Item)| match item {
-            Item::Edge(properties) => Some(EdgeItem {
+            Item::Edge(properties, _) => Some(EdgeItem {
                 key: key.clone(),
                 properties: properties.clone(),
             }),
@@ -96,7 +97,7 @@ impl Memory {
         batch(&keys)?;
         let items = self.items();
         let edge = |key: Key| match items.get(&key) {
-            Some(Item::Edge(properties)) => Some(EdgeItem {
+            Some(Item::Edge(properties, _)) => Some(EdgeItem {
                 key,
                 properties: properties.clone(),
             }),
@@ -113,6 +114,16 @@ impl Memory {
     fn query_index(&self, query: IndexQuery) -> Result<Vec<IndexItem>, StoreError> {
         let items = self.items();
         let found = items.iter().filter_map(|(key, item)| {
+            if let (Item::Edge(properties, Some(keys)), TreeIndex::Edges) = (item, query.index) {
+                let within =
+                    keys.labels == query.partition && keys.path.as_str().starts_with(&query.prefix);
+                return within.then(|| IndexItem {
+                    key: key.clone(),
+                    label: None,
+                    properties: properties.clone(),
+                    path: keys.path.clone(),
+                });
+            }
             let Item::Vertex(record) = item else {
                 return None;
             };
@@ -122,11 +133,12 @@ impl Memory {
                 TreeIndex::Subtree => (&keys.subtree, keys.path.as_str()),
                 TreeIndex::Labels => (&keys.labels, keys.path.as_str()),
                 TreeIndex::Children => (&keys.children, keys.sibling.as_str()),
+                TreeIndex::Edges => return None,
             };
             let within = *partition == query.partition && sort.starts_with(&query.prefix);
             within.then(|| IndexItem {
                 key: key.clone(),
-                label: record.label.clone(),
+                label: Some(record.label.clone()),
                 properties: record.properties.clone(),
                 path: keys.path.clone(),
             })
@@ -229,13 +241,21 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
         }
+        if let Some(i) = &write.indexed
+            && record(&mut items, &i.source).position.keys != i.read
+        {
+            return Err(StoreError::Conflict);
+        }
         if write.put.iter().any(|k| items.contains_key(k)) {
             return Err(StoreError::AlreadyExists);
         }
         for (k, n) in write.degree {
             record(&mut items, &k).degree += n;
         }
-        items.extend(write.put.map(|k| (k, Item::Edge(write.properties.clone()))));
+        let [out, into] = write.put;
+        let keys = write.indexed.and_then(|i| i.keys);
+        items.insert(out, Item::Edge(write.properties.clone(), keys));
+        items.insert(into, Item::Edge(write.properties, None));
         for a in write.attach {
             let child = &mut record(&mut items, &a.child).trees;
             child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
@@ -252,12 +272,12 @@ impl Memory {
 
     fn update_edge(&self, write: EdgeUpdate) -> Result<(), StoreError> {
         let mut items = self.items();
-        let edge = |k| matches!(items.get(k), Some(Item::Edge(_)));
+        let edge = |k| matches!(items.get(k), Some(Item::Edge(..)));
         if let Some(missing) = write.keys.iter().find(|k| !edge(k)) {
             return Err(StoreError::Missing(missing.clone()));
         }
         for k in &write.keys {
-            if let Some(Item::Edge(properties)) = items.get_mut(k) {
+            if let Some(Item::Edge(properties, _)) = items.get_mut(k) {
                 for (name, value) in &write.changes {
                     match value {
                         Some(value) => properties.insert(name.clone(), value.clone()),

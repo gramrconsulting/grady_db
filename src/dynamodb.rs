@@ -20,8 +20,8 @@ use crate::domain::{Float, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys, IndexQuery,
-    Key, KeyRange, Place, Position, Read, Record, Stay, TreeIndex, TreePath, VertexDelete,
-    VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
+    IndexedEdge, Key, KeyRange, Place, Position, Read, Record, Stay, TreeIndex, TreePath,
+    VertexDelete, VertexUpdate, VertexWrite, ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -175,6 +175,7 @@ fn vertex_update(
     attach: &[Attach],
     detach: &[Detach],
     stay: &[Stay],
+    indexed: Option<&IndexedEdge>,
 ) -> Result<TransactWriteItem, StoreError> {
     let (mut set, mut add, mut remove) = (Vec::new(), vec![format!("{DEGREE} :n")], Vec::new());
     let mut conditions = vec!["attribute_exists(#pk)".to_owned()];
@@ -300,6 +301,22 @@ fn vertex_update(
         }
         names.insert(up, format!("{UP}{}", s.tree));
     }
+    // The source of an indexed edge still has the path and partition it was read with.
+    if let Some(i) = indexed.filter(|i| i.source == *key) {
+        names.insert(PATH.to_owned(), PATH.to_owned());
+        match &i.read {
+            None => conditions.push(format!("attribute_not_exists({PATH})")),
+            Some(keys) => {
+                conditions.push(format!("{PATH} = :ep AND {SUBTREE} = :es"));
+                names.insert(SUBTREE.to_owned(), SUBTREE.to_owned());
+                values.insert(
+                    ":ep".into(),
+                    AttributeValue::S(keys.path.as_str().to_owned()),
+                );
+                values.insert(":es".into(), AttributeValue::S(keys.subtree.clone()));
+            }
+        }
+    }
     let mut expression = format!("ADD {}", add.join(", "));
     if !set.is_empty() {
         expression = format!("SET {} {expression}", set.join(", "));
@@ -334,11 +351,21 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
             &write.attach,
             &[],
             &[],
+            write.indexed.as_ref(),
         )?);
     }
-    for key in &write.put {
+    let keys = write.indexed.as_ref().and_then(|i| i.keys.as_ref());
+    for (i, key) in write.put.iter().enumerate() {
         let mut item = key_item(key.clone());
         item.extend(attributes(write.properties.clone()));
+        // Only the out-edge item, the first, is in the labels index.
+        if let Some(keys) = keys.filter(|_| i == 0) {
+            item.insert(LABELS.into(), AttributeValue::S(keys.labels.clone()));
+            item.insert(
+                PATH.into(),
+                AttributeValue::S(keys.path.as_str().to_owned()),
+            );
+        }
         let put = Put::builder()
             .table_name(table)
             .set_item(Some(item))
@@ -471,7 +498,15 @@ pub async fn delete_edge(
     }
     for (key, n) in &write.degree {
         let (detach, stay) = (&write.detach, &write.stay);
-        items.push(vertex_update(table, key, -(*n as i64), &[], detach, stay)?);
+        items.push(vertex_update(
+            table,
+            key,
+            -(*n as i64),
+            &[],
+            detach,
+            stay,
+            None,
+        )?);
     }
     for key in write.detach.iter().flat_map(|d| &d.closure) {
         items.push(delete_key(table, key.clone())?);
@@ -525,6 +560,7 @@ pub async fn query_index(
         TreeIndex::Subtree => ("subtree", SUBTREE, PATH),
         TreeIndex::Labels => ("labels", LABELS, PATH),
         TreeIndex::Children => ("children", CHILDREN, SIBLING),
+        TreeIndex::Edges => ("labels", LABELS, PATH),
     };
     let request = client
         .query()
@@ -543,7 +579,7 @@ pub async fn query_index(
         let text = |name| item.get(name)?.as_s().ok().cloned();
         Some(IndexItem {
             key: key_of(item).ok()?,
-            label: text(LABEL)?,
+            label: text(LABEL),
             properties: properties_of(item)?,
             path: TreePath::parse(&text(PATH)?)?,
         })

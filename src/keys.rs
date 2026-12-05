@@ -7,6 +7,8 @@
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
+//! - An out-edge of a label the path index declares, from a source in the path-indexed tree,
+//!   also carries `#lab` = `E#<head>#<edge label>` and `#path` = the source's path
 //!
 //! The keys are the attributes `#pk` and `#sk`; every attribute grady owns starts with `#`.
 //! Every vertex id in a key, and in the joined ancestor list, is [`escape`]d: it holds no `#`.
@@ -78,6 +80,24 @@ pub struct IndexKeys {
     pub sibling: String,
 }
 
+/// An out-edge's keys in the `labels` index: its label's partition under its source's head,
+/// where the edges sort by their source's path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EdgeIndexKeys {
+    pub labels: String,
+    pub path: TreePath,
+}
+
+/// Part of an [`EdgeWrite`] of a label the path index declares: the vertex `source` still has
+/// the index keys it was `read` with (`None`: outside the tree), and the out-edge item carries
+/// `keys` (`None`: its source is outside the tree).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedEdge {
+    pub source: Key,
+    pub read: Option<IndexKeys>,
+    pub keys: Option<EdgeIndexKeys>,
+}
+
 /// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
 /// path (`above`, `None` for a root) and `next` as read, which must both still hold; `next`
 /// then moves on by one.
@@ -112,6 +132,8 @@ pub struct EdgeWrite {
     pub properties: BTreeMap<String, Value>,
     pub degree: Vec<(Key, u64)>,
     pub attach: Vec<Attach>,
+    /// Set when the edge's label is indexed by its source's path.
+    pub indexed: Option<IndexedEdge>,
 }
 
 /// Part of an edge write: `child` goes under `parent` in `tree`. The child still has no
@@ -516,7 +538,8 @@ pub fn closure_prefix(tree: &TreeName, ancestor: &VertexId, label: Option<&Label
     }
 }
 
-/// One of the three indexes over the vertices of the path-indexed tree.
+/// One of the three indexes over the vertices of the path-indexed tree, or the out-edges of
+/// declared labels in the `labels` index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TreeIndex {
     /// By subtree partition, then path.
@@ -525,6 +548,8 @@ pub enum TreeIndex {
     Labels,
     /// By parent, then label and id.
     Children,
+    /// Out-edge items in the `labels` index: by edge partition, then their source's path.
+    Edges,
 }
 
 /// Every vertex of `index` in `partition` whose sort key starts with `prefix` (all of the
@@ -536,11 +561,12 @@ pub struct IndexQuery {
     pub prefix: String,
 }
 
-/// A vertex as an index holds it: its key, label, properties and path, not yet validated.
+/// A vertex as an index holds it: its key, label, properties and path, not yet validated; or an
+/// out-edge item, with no label (its label is in its key) and its source's path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexItem {
     pub key: Key,
-    pub label: String,
+    pub label: Option<String>,
     pub properties: BTreeMap<String, Value>,
     pub path: TreePath,
 }
@@ -607,6 +633,17 @@ pub fn subtree_partition(head: &VertexId) -> String {
 /// The partition of the label index: the subtree partition's vertices of one label.
 pub fn label_partition(head: &VertexId, label: &Label) -> String {
     format!("L{SEP}{}{SEP}{}", escape(head.as_str()), label.as_str())
+}
+
+/// The partition of the label index holding the out-edges of `label` from the vertices of the
+/// subtree partition `head` heads. Its `E` cannot meet a vertex's `L` partition.
+pub fn edge_partition(head: &VertexId, label: &Label) -> String {
+    format!("E{SEP}{}{SEP}{}", escape(head.as_str()), label.as_str())
+}
+
+/// The head of a subtree partition: its key less `S#`; `None` if it is not one.
+pub fn head_of_subtree(partition: &str) -> Option<VertexId> {
+    id_of(partition.strip_prefix("S#")?)
 }
 
 /// The partition of the children index holding `parent`'s children.
@@ -1086,6 +1123,9 @@ mod tests {
         assert_eq!(label_partition(&a, &label), "L#acme#site");
         assert_eq!(children_partition(&b), "K#HN0%23root");
         assert_eq!(children_sort(&label, &b), "site#HN0%23root");
+        assert_eq!(edge_partition(&b, &label), "E#HN0%23root#site");
+        assert_eq!(head_of_subtree(&subtree_partition(&b)), Some(b));
+        assert_eq!(head_of_subtree("L#acme#site"), None);
     }
 
     /// Given descendants of one label at depths 96, 10, 2 and 1, with ids running against

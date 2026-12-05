@@ -14,7 +14,7 @@ use crate::domain::{
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange, Read,
-    Record, VertexDelete, VertexUpdate, VertexWrite,
+    Record, TreePath, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
 use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
@@ -709,6 +709,12 @@ macro_rules! vertex_steps {
             self.map(|t| Ok(t.children(parsed(tree)?, parsed(label)?)))
         }
 
+        /// Moves onto the out-edges of `label` from the vertex and its descendants in the
+        /// path-indexed tree, from its `labels` index, as [`Traversal::subtree_out_e`].
+        pub fn subtree_out_e(self, tree: impl Arg<TreeName>, label: impl Arg<Label>) -> $edges {
+            self.map(|t| Ok(t.subtree_out_e(parsed(tree)?, parsed(label)?)))
+        }
+
         /// Moves to the nearest of the vertex and its ancestors from which `body` yields
         /// something, as [`Traversal::nearest`].
         pub fn nearest<To>(
@@ -987,6 +993,14 @@ impl Query<'_, OnEdge> {
     pub async fn edges(self) -> Result<Vec<EdgeWithProperties>, GraphError> {
         run!(traversal::edges, self)
     }
+
+    /// The edges reached, each with its source's path in the path-indexed tree where the run
+    /// learnt it, as [`traversal::edges_with_paths`].
+    pub async fn edges_with_paths(
+        self,
+    ) -> Result<Vec<(EdgeWithProperties, Option<TreePath>)>, GraphError> {
+        run!(traversal::edges_with_paths, self)
+    }
 }
 
 impl<At> Query<'_, At> {
@@ -1213,6 +1227,7 @@ mod tests {
             .path_index(PathIndex {
                 tree: TreeName::parse("org").unwrap(),
                 partition_depth,
+                edge_labels: Labels::none(),
             })
             .build()
     }
@@ -1517,6 +1532,7 @@ mod tests {
             .path_index(PathIndex {
                 tree: tree("org"),
                 partition_depth: 1,
+                edge_labels: Labels::none(),
             })
             .build();
         forest(&g).await;
@@ -1586,6 +1602,267 @@ mod tests {
         forest(&closure).await;
         let refused = closure.v(["r"]).children("org", None).ids().await;
         assert_eq!(refused, Err(GraphError::NotPathIndexed(tree("org"))));
+    }
+
+    /// The forest in a path tree with one partition per child of a root, whose index declares
+    /// the edge label "weight", over counted memory; sensors m1..m5 outside the tree and x, a
+    /// node outside it, each with a weight edge:
+    /// a -> m1, c -> m2, e -> m3, f -> m4, r -> m5 (r is a root), x -> m1; and d feeds m1, a label
+    /// not declared. Each weight edge carries a share and a split map keyed "electricity#cooling".
+    async fn weighted(calls: &Arc<Calls>) -> Graph {
+        let org = Tree {
+            edges: Labels::from(Label::parse("has").unwrap()),
+            parent: Parent::Source,
+        };
+        let g = Graph::builder()
+            .storage(counted(&Memory::new(), calls))
+            .trees(Trees::from([(tree("org"), org)]))
+            .path_index(PathIndex {
+                tree: tree("org"),
+                partition_depth: 1,
+                edge_labels: Labels::from(Label::parse("weight").unwrap()),
+            })
+            .build();
+        forest(&g).await;
+        for id in ["m1", "m2", "m3", "m4", "m5", "x"] {
+            g.add_vertex(id, "sensor", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        for (i, (source, target)) in [
+            ("a", "m1"),
+            ("c", "m2"),
+            ("e", "m3"),
+            ("f", "m4"),
+            ("r", "m5"),
+            ("x", "m1"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            g.add_edge(source, "weight", target, share(i))
+                .await
+                .unwrap();
+        }
+        g.add_edge("d", "feeds", "m1", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        calls.take();
+        calls.index.swap(0, SeqCst);
+        g
+    }
+
+    /// The properties of the i-th weight edge: share i / 4 and a split map.
+    fn share(i: usize) -> [(&'static str, Value); 2] {
+        let float = |f: f64| Value::Float(Float::parse(f).unwrap());
+        let split = BTreeMap::from([("electricity#cooling".to_owned(), float(0.25))]);
+        [
+            ("share", float(i as f64 / 4.0)),
+            ("split", Value::Map(split)),
+        ]
+    }
+
+    /// Each edge as (source, target, its source's path), sorted.
+    fn sourced(
+        found: Vec<(EdgeWithProperties, Option<TreePath>)>,
+    ) -> Vec<(String, String, Option<String>)> {
+        sorted(
+            (found.into_iter())
+                .map(|(e, path)| {
+                    let (s, t) = (e.edge.source.as_str(), e.edge.target.as_str());
+                    (
+                        s.to_owned(),
+                        t.to_owned(),
+                        path.map(|p| p.as_str().to_owned()),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn at(source: &str, target: &str, path: &str) -> (String, String, Option<String>) {
+        (source.to_owned(), target.to_owned(), Some(path.to_owned()))
+    }
+
+    /// Given the weighted forest
+    /// When the weight edges of a's subtree are read, a heading its partition
+    /// Then they are a's, c's and e's, each with its source's path (a 10, c 1010, e 101010),
+    /// for the read of a and one index query; adding a declared edge cost one read of its ends
+    /// and the write, an undeclared one the write alone.
+    #[tokio::test]
+    async fn the_declared_edges_of_a_subtree_are_one_index_query() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let spent = || (calls.take(), calls.index.swap(0, SeqCst));
+
+        let found = g
+            .v_unchecked(["a"])
+            .subtree_out_e("org", "weight")
+            .edges_with_paths();
+        let found = sourced(found.await.unwrap());
+        assert_eq!(
+            found,
+            [
+                at("a", "m1", "10"),
+                at("c", "m2", "1010"),
+                at("e", "m3", "101010")
+            ]
+        );
+        assert_eq!(spent(), ([0, 1, 0, 0, 0, 0, 0], 1));
+        g.add_edge("b", "weight", "m5", share(0)).await.unwrap();
+        assert_eq!(spent(), ([0, 1, 0, 0, 0, 0, 1], 0));
+        g.add_edge("b", "feeds", "m5", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        assert_eq!(spent(), ([0, 0, 0, 0, 0, 0, 1], 0));
+    }
+
+    /// Given the weighted forest
+    /// When the weight edges are read from c, below the partition depth, and from the root r,
+    /// above it
+    /// Then from c they are c's and e's: the part of a's partition under c's path, beside a
+    /// guess of the partition c would head; from r they are a's, c's, e's and f's, not r's own
+    /// (a root has no path): the guess, r's children and the partitions of a and b.
+    #[tokio::test]
+    async fn the_declared_edges_of_a_subtree_are_those_of_its_sources_only() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let spent = || (calls.take()[1], calls.index.swap(0, SeqCst));
+
+        let below = g.v_unchecked(["c"]).subtree_out_e("org", "weight");
+        let below = sourced(below.edges_with_paths().await.unwrap());
+        assert_eq!(below, [at("c", "m2", "1010"), at("e", "m3", "101010")]);
+        assert_eq!(spent(), (1, 2));
+        let all = g.v_unchecked(["r"]).subtree_out_e("org", "weight");
+        let all = sourced(all.edges_with_paths().await.unwrap());
+        let expected = [
+            at("a", "m1", "10"),
+            at("c", "m2", "1010"),
+            at("e", "m3", "101010"),
+            at("f", "m4", "1110"),
+        ];
+        assert_eq!(all, expected);
+        assert_eq!(spent(), (1, 4));
+    }
+
+    /// Given the weighted forest
+    /// Then x, outside the tree, finds no weight edge by subtree though out_e finds its edge; the
+    /// label "feeds" is refused as not declared, and a tree not indexed by path as such; the
+    /// edges come with their properties, the split map included, and the step goes on to the
+    /// targets.
+    #[tokio::test]
+    async fn only_declared_edges_from_sources_in_the_tree_are_indexed() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+
+        let outside = g
+            .v_unchecked(["x"])
+            .subtree_out_e("org", "weight")
+            .edges()
+            .await;
+        assert_eq!(outside, Ok(Vec::new()));
+        let direct = g.v(["x"]).out_e("weight").edges().await.unwrap();
+        assert_eq!(direct.len(), 1);
+        let feeds = g
+            .v_unchecked(["a"])
+            .subtree_out_e("org", "feeds")
+            .edges()
+            .await;
+        assert_eq!(
+            feeds,
+            Err(GraphError::NotEdgeIndexed(Label::parse("feeds").unwrap()))
+        );
+        let other = g
+            .v_unchecked(["a"])
+            .subtree_out_e("other", "weight")
+            .edges()
+            .await;
+        assert_eq!(other, Err(GraphError::NotPathIndexed(tree("other"))));
+
+        let found = g
+            .v_unchecked(["c"])
+            .subtree_out_e("org", "weight")
+            .edges()
+            .await
+            .unwrap();
+        let of_c = found.iter().find(|e| e.edge.source == v("c")).unwrap();
+        let expected: Properties = keyed(share(1)).unwrap();
+        assert_eq!(of_c.properties, expected);
+        let targets = g
+            .v_unchecked(["c"])
+            .subtree_out_e("org", "weight")
+            .in_v()
+            .ids()
+            .await;
+        assert_eq!(names(targets.unwrap()), ["m2", "m3"]);
+    }
+
+    /// Given the weighted forest
+    /// When c's weight edge is removed and its share updated on e's
+    /// Then a's subtree has a's and e's weight edges, e's with the new share.
+    #[tokio::test]
+    async fn a_removed_edge_leaves_the_index_and_an_updated_one_stays() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        g.remove_edge("c", "weight", "m2").await.unwrap();
+        g.update_edge("e", "weight", "m3", [("share", Some(Value::Int(7)))])
+            .await
+            .unwrap();
+
+        let found = g
+            .v_unchecked(["a"])
+            .subtree_out_e("org", "weight")
+            .edges_with_paths();
+        let found = found.await.unwrap();
+        let of_e = found.iter().find(|(e, _)| e.edge.source == v("e")).unwrap();
+        assert_eq!(of_e.0.properties.get(&key("share")), Some(&Value::Int(7)));
+        assert_eq!(
+            sourced(found),
+            [at("a", "m1", "10"), at("e", "m3", "101010")]
+        );
+    }
+
+    /// Given a weight edge from b computed from a read of b before b was attached under r
+    /// When it is written after the attach
+    /// Then it conflicts and writes nothing, and read again it is indexed under b's path.
+    #[tokio::test]
+    async fn an_indexed_edge_whose_source_moved_since_the_read_conflicts() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        g.add_vertex("y", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let keys = vec![
+            crate::keys::vertex_key(&v("y")),
+            crate::keys::vertex_key(&v("m1")),
+        ];
+        let stale = (g.storage.get_vertices)((keys, Read::Strong))
+            .await
+            .unwrap();
+        g.add_edge("r", "has", "y", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+
+        let edge = edge("y", "weight", "m1").unwrap();
+        let late = logic::add_edge_indexed(
+            &edge,
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |_| std::future::ready(Ok(stale)),
+            |w| (g.storage.put_edge)(w),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        assert_eq!(g.v(["y"]).out_e("weight").count().await, Ok(0));
+        g.add_edge("y", "weight", "m1", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let found = g
+            .v_unchecked(["y"])
+            .subtree_out_e("org", "weight")
+            .edges_with_paths();
+        assert_eq!(sourced(found.await.unwrap()), [at("y", "m1", "12")]);
     }
 
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a

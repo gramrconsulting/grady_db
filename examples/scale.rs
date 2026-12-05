@@ -345,6 +345,7 @@ fn graph(client: &Client, table: &str, layout: &str) -> Graph {
             .path_index(PathIndex {
                 tree: name(),
                 partition_depth: PARTITION_DEPTH,
+                edge_labels: Labels::none(),
             })
             .build(),
         _ => graph.build(),

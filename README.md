@@ -308,7 +308,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .storage(Memory::new().storage())
         .trees(Trees::from([(nodes.clone(), tree)]))
         // One index partition per child of a root; 0 is one per root.
-        .path_index(PathIndex { tree: nodes, partition_depth: 1 })
+        .path_index(PathIndex { tree: nodes, partition_depth: 1, edge_labels: Labels::none() })
         .build();
     for (id, label) in [("site", "site"), ("meter", "meter"), ("sensor", "sensor")] {
         g.add_vertex(id, label, Properties::new()).await?;

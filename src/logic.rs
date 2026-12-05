@@ -8,11 +8,11 @@ use crate::domain::{
 };
 
 use crate::keys::{
-    Attach, Detach, END, EdgeDelete, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys,
-    Indexed, Key, MAX_PATH, Position, Record, Stay, TreePath, VertexDelete, VertexUpdate,
-    VertexWrite, children_partition, children_sort, closure_key, edge_from_key, edge_key,
-    edge_prefix, index_key, label_partition, range_key, subtree_partition, vertex_from_key,
-    vertex_key,
+    Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeUpdate, EdgeWrite, IndexItem,
+    IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Stay, TreePath, VertexDelete,
+    VertexUpdate, VertexWrite, children_partition, children_sort, closure_key, edge_from_key,
+    edge_key, edge_partition, edge_prefix, head_of_subtree, index_key, label_partition, range_key,
+    subtree_partition, vertex_from_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -80,6 +80,8 @@ pub enum GraphError {
     PathTooLong(usize),
     #[error("tree {0:?} is not the path-indexed tree, which alone answers this step")]
     NotPathIndexed(TreeName),
+    #[error("edge label {0:?} is not one the path index declares, so its edges are not indexed")]
+    NotEdgeIndexed(Label),
     #[error("an edge from vertex {1:?} to itself cannot be an edge of tree {0:?}")]
     TreeLoop(TreeName, VertexId),
     #[error("storage: {0}")]
@@ -272,7 +274,7 @@ pub(crate) fn indexed_vertex(item: IndexItem) -> Result<(Vertex, TreePath), Grap
     let corrupt = || GraphError::CorruptKey(item.key.clone());
     let id = vertex_from_key(&item.key).ok_or_else(corrupt)?;
     let record = Record {
-        label: item.label,
+        label: item.label.ok_or_else(corrupt)?,
         properties: item.properties,
         degree: 0,
         revision: 0,
@@ -396,6 +398,11 @@ where
 /// own ordinal, the parent's next ordinal as read; a sibling attached since the read is a
 /// [`GraphError::Conflict`]. A path over 1,024 bytes is refused ([`GraphError::PathTooLong`],
 /// after the read).
+///
+/// An edge of a label `index` declares in its `edge_labels` reads its source first, strongly
+/// consistent, and its out-edge item carries the source's place in the path-indexed tree (none
+/// for a source outside it, a root included); the write holds only if the source is still where
+/// it was read, else [`GraphError::Conflict`].
 // shortcut: concurrent attaches under one parent conflict on its next ordinal; take the ordinal
 // with an atomic counter update first when a parent is written by many at once.
 pub async fn add_edge_indexed<G, GF, F, Fut>(
@@ -414,12 +421,21 @@ where
 {
     let source = vertex_key(&edge.source);
     let roles = tree_roles(edge, trees);
-    let attach = match roles.first() {
-        None => Vec::new(),
-        Some((tree, ..)) if edge.source == edge.target => {
-            return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
-        }
-        Some(_) => attaching(edge, &roles, index, get_vertices_fn).await?,
+    if let Some((tree, ..)) = roles.first().filter(|_| edge.source == edge.target) {
+        return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
+    }
+    let declared = index.is_some_and(|i| i.edge_labels.contains(&edge.label));
+    let read = match roles.is_empty() && !declared {
+        true => HashMap::new(),
+        false => read_ends(edge, get_vertices_fn).await?,
+    };
+    let attach = match roles.is_empty() {
+        true => Vec::new(),
+        false => attaching(edge, &roles, index, &read)?,
+    };
+    let indexed = match declared {
+        true => Some(indexed_edge(edge, &read, &attach)?),
+        false => None,
     };
     // The two edge items and two vertex updates, plus one closure item per ancestor.
     let operations = 4 + attach.iter().map(|a| a.closure.len()).sum::<usize>();
@@ -431,6 +447,7 @@ where
         properties: stored(properties),
         degree: degree_changes(edge),
         attach,
+        indexed,
     };
     put_edge_fn(write).await.map_err(|e| match e {
         StoreError::AlreadyExists => GraphError::EdgeExists(edge.clone()),
@@ -570,24 +587,60 @@ fn ancestors_in(
         .collect()
 }
 
-/// The attachments of `edge`'s child end under its parent end, one per tree in `roles`, from
-/// one read of both vertices; refused if a child has a parent or children there.
-async fn attaching<G, GF>(
+/// Both ends of `edge` that exist, read in one call (a self-loop's vertex once).
+async fn read_ends<G, GF>(
     edge: &Edge,
-    roles: &[(&TreeName, &VertexId, &VertexId)],
-    index: Option<&PathIndex>,
     get_vertices_fn: G,
-) -> Result<Vec<Attach>, GraphError>
+) -> Result<HashMap<Key, Record>, GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
     GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
 {
-    let keys = vec![vertex_key(&edge.source), vertex_key(&edge.target)];
-    let read: HashMap<Key, Record> = get_vertices_fn(keys)
+    let mut keys = vec![vertex_key(&edge.source), vertex_key(&edge.target)];
+    keys.dedup();
+    Ok(get_vertices_fn(keys)
         .await
         .map_err(storage)?
         .into_iter()
-        .collect();
+        .collect())
+}
+
+/// The index part of a write of `edge`, whose label the path index declares: its source's keys
+/// as `read`, and the edge's keys from them, or from an `attach` that places the source now.
+fn indexed_edge(
+    edge: &Edge,
+    read: &HashMap<Key, Record>,
+    attach: &[Attach],
+) -> Result<IndexedEdge, GraphError> {
+    let source = vertex_key(&edge.source);
+    let record = (read.get(&source)).ok_or(GraphError::VertexMissing(edge.source.clone()))?;
+    let placed = (attach.iter().filter(|a| a.child == source)).find_map(|a| a.index.as_ref());
+    let keys = placed.map(|i| &i.keys).or(record.position.keys.as_ref());
+    Ok(IndexedEdge {
+        keys: keys.map(|k| edge_index_keys(k, edge)).transpose()?,
+        source,
+        read: record.position.keys.clone(),
+    })
+}
+
+/// `edge`'s keys in the labels index, its source having `keys`.
+fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, GraphError> {
+    let corrupt = || GraphError::CorruptVertex(edge.source.clone());
+    let head = head_of_subtree(&keys.subtree).ok_or_else(corrupt)?;
+    Ok(EdgeIndexKeys {
+        labels: edge_partition(&head, &edge.label),
+        path: keys.path.clone(),
+    })
+}
+
+/// The attachments of `edge`'s child end under its parent end, one per tree in `roles`, from
+/// the `read` of both vertices; refused if a child has a parent or children there.
+fn attaching(
+    edge: &Edge,
+    roles: &[(&TreeName, &VertexId, &VertexId)],
+    index: Option<&PathIndex>,
+    read: &HashMap<Key, Record>,
+) -> Result<Vec<Attach>, GraphError> {
     let record = |id: &VertexId| {
         read.get(&vertex_key(id))
             .ok_or(GraphError::VertexMissing(id.clone()))

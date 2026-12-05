@@ -26,8 +26,8 @@ use crate::domain::{
 use crate::keys::{
     EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
     children_partition, children_prefix, closure_prefix, descendant_from_closure_key, edge_key,
-    edge_label_prefix, edge_prefix, index_prefix, label_partition, range_of, subtree_partition,
-    vertex_from_index_key, vertex_from_key, vertex_from_range_key,
+    edge_label_prefix, edge_partition, edge_prefix, index_prefix, label_partition, range_of,
+    subtree_partition, vertex_from_index_key, vertex_from_key, vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -109,6 +109,12 @@ enum Step {
     PathDescendants(usize, TreeName, Option<Label>),
     /// [`Step::Children`] in the path-indexed tree.
     PathChildren(Option<Label>),
+    /// From each vertex to the out-edges of the label from it and from its descendants in the
+    /// tree. Only the path-indexed tree answers it, as [`Step::PathOutE`].
+    SubtreeOutE(TreeName, Label),
+    /// [`Step::SubtreeOutE`] in the path-indexed tree, with its partition depth, and whether
+    /// its index declares the edge label.
+    PathOutE(usize, TreeName, Label, bool),
 }
 
 /// `steps` with the tree steps of the path-indexed tree `index` names set to read its indexes.
@@ -120,6 +126,10 @@ fn steps_indexed(steps: Vec<Step>, index: &PathIndex) -> Vec<Step> {
                 Step::PathDescendants(index.partition_depth, tree, label)
             }
             Step::Children(tree, label) if tree == index.tree => Step::PathChildren(label),
+            Step::SubtreeOutE(tree, label) if tree == index.tree => {
+                let declared = index.edge_labels.contains(&label);
+                Step::PathOutE(index.partition_depth, tree, label, declared)
+            }
             Step::Where(sub) => Step::Where(all(sub)),
             Step::Not(sub) => Step::Not(all(sub)),
             Step::Union(branches) => Step::Union(branches.into_iter().map(all).collect()),
@@ -504,6 +514,12 @@ impl Body {
         self.then(Step::Children(tree, label))
     }
 
+    /// Moves onto the out-edges of `label` from the vertex and its descendants in `tree` (see
+    /// [`Traversal::subtree_out_e`]).
+    pub fn subtree_out_e(self, tree: TreeName, label: Label) -> Body<OnEdge> {
+        self.to(Step::SubtreeOutE(tree, label))
+    }
+
     /// Moves to the nearest vertex in `tree` from which `sub` yields something (see
     /// [`Traversal::nearest`]).
     pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
@@ -884,6 +900,18 @@ impl Traversal {
         self.then(Step::Children(tree, label))
     }
 
+    /// Moves each traverser onto the out-edges of `label` from its vertex and from each of its
+    /// descendants in the path-indexed tree `tree`, which must declare the label in its
+    /// `edge_labels` ([`GraphError::NotEdgeIndexed`]; [`GraphError::NotPathIndexed`] for
+    /// another tree). Read from the `labels` index with their properties, as
+    /// [`descendants`](Self::descendants) reads vertices: for a vertex at the partition depth the
+    /// read of the starts and, beside it, one query. The edges of a root, which has no path, are
+    /// not indexed. The path records only the edge; [`edges_with_paths`] returns each source's
+    /// path.
+    pub fn subtree_out_e(self, tree: TreeName, label: Label) -> Traversal<OnEdge> {
+        self.to(Step::SubtreeOutE(tree, label))
+    }
+
     /// Moves each traverser to the nearest vertex from which `sub` yields something, as
     /// [`where_`](Self::where_) decides: its own vertex first, then its ancestors in the
     /// declared tree `tree`, nearest first (Gremlin's `until(sub).repeat(<to the parent>)`).
@@ -1180,9 +1208,40 @@ fn partition_query(head: &VertexId, label: Option<&Label>, prefix: &str) -> Inde
     }
 }
 
+/// The vertices the children index holds down to `levels` levels below `start`, a level at a
+/// time: each level's vertices with their ids.
+async fn levels_below<X, XF>(
+    start: &VertexId,
+    levels: usize,
+    query_index_fn: &X,
+) -> Result<Vec<Vec<(VertexId, IndexItem)>>, GraphError>
+where
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
+{
+    let corrupt = || GraphError::CorruptVertex(start.clone());
+    let (mut found, mut level) = (Vec::new(), vec![start.clone()]);
+    for _ in 0..levels {
+        let children = bounded(level, |parent| async move {
+            let query = IndexQuery {
+                index: TreeIndex::Children,
+                partition: children_partition(&parent),
+                prefix: String::new(),
+            };
+            query_index_fn(query).await.map_err(storage)
+        });
+        let children: Vec<(VertexId, IndexItem)> = (children.await?.into_iter().flatten())
+            .map(|child| Ok((vertex_from_key(&child.key).ok_or_else(corrupt)?, child)))
+            .collect::<Result<_, GraphError>>()?;
+        level = children.iter().map(|(id, _)| id.clone()).collect();
+        found.push(children);
+    }
+    Ok(found)
+}
+
 /// The vertices the path-indexed tree holds below `start`, a vertex above the partition depth:
-/// the children index is followed down `levels` levels, a level at a time, and the partition
-/// each vertex there heads is read whole.
+/// the children index is followed down `levels` levels, and the partition each vertex there
+/// heads is read whole.
 async fn below<X, XF>(
     start: &VertexId,
     levels: usize,
@@ -1193,34 +1252,134 @@ where
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
-    let corrupt = || GraphError::CorruptVertex(start.clone());
-    let (mut found, mut level) = (Vec::new(), vec![start.clone()]);
-    for remaining in (1..=levels).rev() {
-        let children = bounded(level, |parent| async move {
-            let query = IndexQuery {
-                index: TreeIndex::Children,
-                partition: children_partition(&parent),
-                prefix: String::new(),
-            };
-            query_index_fn(query).await.map_err(storage)
-        });
-        let children: Vec<IndexItem> = children.await?.into_iter().flatten().collect();
-        level = (children.iter())
-            .map(|child| vertex_from_key(&child.key).ok_or_else(corrupt))
-            .collect::<Result<_, _>>()?;
-        if remaining == 1 {
-            // Each child heads a partition, which holds the child too.
-            let whole = bounded(level, |head| async move {
-                let query = partition_query(&head, label, "");
-                query_index_fn(query).await.map_err(storage)
-            });
-            found.extend(whole.await?.into_iter().flatten());
-            break;
-        }
-        let wanted = |c: &IndexItem| label.is_none_or(|l| l.as_str() == c.label);
-        found.extend(children.into_iter().filter(wanted));
-    }
+    let mut levels = levels_below(start, levels, query_index_fn).await?;
+    // Each vertex of the last level heads a partition, which holds it too.
+    let heads = levels
+        .pop()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, _)| id);
+    let whole = bounded(heads.collect(), |head| async move {
+        let query = partition_query(&head, label, "");
+        query_index_fn(query).await.map_err(storage)
+    });
+    let wanted = |c: &IndexItem| label.is_none_or(|l| Some(l.as_str()) == c.label.as_deref());
+    let mut found: Vec<IndexItem> = (levels.into_iter().flatten())
+        .map(|(_, item)| item)
+        .filter(wanted)
+        .collect();
+    found.extend(whole.await?.into_iter().flatten());
     Ok(found)
+}
+
+/// Where each vertex of `ids` read into `cache` stands in `tree`: its ancestors and its path.
+fn places<'a>(
+    ids: &'a [(VertexId, Path)],
+    cache: &Cache,
+    tree: &TreeName,
+) -> HashMap<&'a VertexId, (Vec<VertexId>, Option<TreePath>)> {
+    (ids.iter())
+        .filter(|(id, _)| cache.vertices[id].is_some())
+        .map(|(id, _)| {
+            let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
+            let above = above.cloned().unwrap_or_default();
+            (id, (above, cache.paths[id].clone()))
+        })
+        .collect()
+}
+
+/// The query of the out-edges of `label` in the partition `head` heads, under `prefix`.
+fn edge_query(head: &VertexId, label: &Label, prefix: &str) -> IndexQuery {
+    IndexQuery {
+        index: TreeIndex::Edges,
+        partition: edge_partition(head, label),
+        prefix: prefix.to_owned(),
+    }
+}
+
+/// The out-edges of `label` from each traverser's vertex and its descendants in the path-indexed
+/// `tree`, from the labels index, as [`Step::PathDescendants`] finds vertices: the partition a
+/// start at the partition depth heads, guessed beside the read of the starts; below that depth
+/// the part of its head's partition under its path; above it, its own partition and that of
+/// each vertex below it down to the depth. Each source's path is cached.
+async fn subtree_edges<G, GF, X, XF>(
+    frontier: &[(VertexId, Path)],
+    depth: usize,
+    tree: &TreeName,
+    label: &Label,
+    get_vertices_fn: &G,
+    query_index_fn: &X,
+    cache: &mut Cache,
+) -> Result<Vec<(EdgeAt, Path)>, GraphError>
+where
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
+{
+    let query = async |query| query_index_fn(query).await.map_err(storage);
+    let starts = distinct(frontier.iter().map(|(id, _)| id));
+    let guessed = bounded(starts, |start| async move {
+        Ok::<_, GraphError>((start, query(edge_query(start, label, "")).await?))
+    });
+    let placed = load_placed(cache, frontier.iter().map(|(id, _)| id), get_vertices_fn);
+    let (guessed, ()) = futures_util::future::try_join(guessed, placed).await?;
+    let guessed: HashMap<&VertexId, Vec<IndexItem>> = guessed.into_iter().collect();
+    let places = places(frontier, cache, tree);
+    let (places, guessed) = (&places, &guessed);
+    let starts = distinct(frontier.iter().map(|(id, _)| id));
+    let found = bounded(starts, |start| async move {
+        let Some((above, path)) = places.get(start) else {
+            return Ok::<_, GraphError>((start, Vec::new()));
+        };
+        let mut found = guessed[start].clone();
+        match above.len().cmp(&depth) {
+            std::cmp::Ordering::Equal => {}
+            // Below the partition depth: the part of its head's partition under its path.
+            std::cmp::Ordering::Greater => {
+                let path = (path.as_ref()).ok_or(GraphError::CorruptVertex(start.clone()))?;
+                found = query(edge_query(&above[depth], label, path.as_str())).await?;
+            }
+            // Above it: each vertex down to the depth heads a partition of its own.
+            std::cmp::Ordering::Less => {
+                let levels = levels_below(start, depth - above.len(), query_index_fn).await?;
+                let heads = levels.into_iter().flatten().map(|(id, _)| id).collect();
+                let more = bounded(heads, |head| async move {
+                    query(edge_query(&head, label, "")).await
+                });
+                found.extend(more.await?.into_iter().flatten());
+            }
+        }
+        Ok((start, found))
+    });
+    let mut reached: HashMap<&VertexId, Vec<EdgeWithProperties>> = HashMap::new();
+    for (start, items) in found.await? {
+        let mut edges = Vec::with_capacity(items.len());
+        for item in items {
+            let stored = EdgeItem {
+                key: item.key,
+                properties: item.properties,
+            };
+            let edge = logic::edge_with_properties(Direction::Out, stored)?;
+            cache
+                .paths
+                .insert(edge.edge.source.clone(), Some(item.path));
+            edges.push(edge);
+        }
+        reached.insert(start, edges);
+    }
+    let reach = |path: &Path, e: &EdgeWithProperties| {
+        let path = visit(path, || Element::Edge(e.edge.clone()));
+        ((e.clone(), Direction::Out), path)
+    };
+    Ok((frontier.iter())
+        .flat_map(|(id, path)| {
+            reached[id]
+                .iter()
+                .map(|e| reach(path, e))
+                .collect::<Vec<_>>()
+        })
+        .collect())
 }
 
 /// Each traverser replaced by what `find` yields for its vertex from a tree index, each distinct
@@ -1701,17 +1860,7 @@ where
             let placed = load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn);
             let (guessed, ()) = futures_util::future::try_join(guessed, placed).await?;
             let guessed: HashMap<&VertexId, Vec<IndexItem>> = guessed.into_iter().collect();
-            // Where each start stands: its ancestors and its path.
-            let places: HashMap<&VertexId, (Vec<VertexId>, Option<TreePath>)> = (ids.iter())
-                .filter(|(id, _)| cache.vertices[id].is_some())
-                .map(|(id, _)| {
-                    let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
-                    (
-                        id,
-                        (above.cloned().unwrap_or_default(), cache.paths[id].clone()),
-                    )
-                })
-                .collect();
+            let places = places(&ids, cache, tree);
             let (places, guessed) = (&places, &guessed);
             let found = from_index(&ids, cache, |start| async move {
                 let Some((above, path)) = places.get(start) else {
@@ -1749,8 +1898,23 @@ where
             });
             Vertices(found.await?)
         }
-        (Step::Children(tree, _), Vertices(_)) => {
+        (Step::Children(tree, _), Vertices(_)) | (Step::SubtreeOutE(tree, _), Vertices(_)) => {
             return Err(GraphError::NotPathIndexed(tree.clone()));
+        }
+        (Step::PathOutE(.., label, false), Vertices(_)) => {
+            return Err(GraphError::NotEdgeIndexed(label.clone()));
+        }
+        (Step::PathOutE(depth, tree, label, true), Vertices(ids)) => {
+            let found = subtree_edges(
+                &ids,
+                *depth,
+                tree,
+                label,
+                get_vertices_fn,
+                query_index_fn,
+                cache,
+            );
+            Edges(found.await?)
         }
         (Step::HasId(wanted), Vertices(ids)) => Vertices(
             ids.into_iter()
@@ -2193,6 +2357,44 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
+    let found = edges_with_paths(
+        traversal,
+        query_edges_fn,
+        get_vertices_fn,
+        get_edges_fn,
+        query_prefix_fn,
+        query_index_fn,
+        query_range_fn,
+    );
+    Ok(found.await?.into_iter().map(|(edge, _)| edge).collect())
+}
+
+/// Like [`edges`], each edge with its source's path in the path-indexed tree where the run
+/// learnt it: from [`Traversal::subtree_out_e`], or from a read of the source; `None` otherwise.
+/// No storage call is added.
+pub async fn edges_with_paths<E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
+    traversal: &Traversal<OnEdge>,
+    query_edges_fn: E,
+    get_vertices_fn: G,
+    get_edges_fn: B,
+    query_prefix_fn: Q,
+    query_index_fn: X,
+    query_range_fn: R,
+) -> Result<Vec<(EdgeWithProperties, Option<TreePath>)>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    B: Fn(Vec<Key>) -> BF,
+    BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    Q: Fn(Key) -> QF,
+    QF: Future<Output = Result<Vec<Key>, StoreError>>,
+    X: Fn(IndexQuery) -> XF,
+    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
+    R: FnOnce(KeyRange) -> RF,
+    RF: Future<Output = Result<Vec<Key>, StoreError>>,
+{
     let mut cache = Cache::default();
     let found = run(
         traversal,
@@ -2206,10 +2408,11 @@ where
         false,
     )
     .await?;
-    Ok(found
-        .edges()
-        .into_iter()
-        .map(|((edge, _), _)| edge)
+    Ok((found.edges().into_iter())
+        .map(|((edge, _), _)| {
+            let path = cache.paths.get(&edge.edge.source).cloned().flatten();
+            (edge, path)
+        })
         .collect())
 }
 

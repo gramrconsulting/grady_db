@@ -17,13 +17,13 @@ use grady_db::domain::{
 };
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
-    get_vertices, put_edge, put_vertex, query_edges, query_prefix, query_range,
+    get_vertices, put_edge, put_vertex, query_edges, query_index, query_prefix, query_range,
     update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
-    EdgeItem, EdgeWrite, Key, Place, Position, Read, VertexDelete, VertexUpdate, closure_prefix,
-    edge_key, escape, range_key, vertex_key,
+    EdgeItem, EdgeWrite, IndexQuery, Key, Place, Position, Read, TreeIndex, VertexDelete,
+    VertexUpdate, closure_prefix, edge_key, edge_partition, escape, range_key, vertex_key,
 };
 use grady_db::logic::{
     GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
@@ -458,6 +458,7 @@ async fn a_refused_pair_writes_neither_item() {
         sk: "O#x#y".into(),
     };
     let write = |put| EdgeWrite {
+        indexed: None,
         put,
         properties: BTreeMap::new(),
         degree: vec![],
@@ -2144,6 +2145,7 @@ fn org_index() -> PathIndex {
     PathIndex {
         tree: org(),
         partition_depth: 1,
+        edge_labels: Labels::none(),
     }
 }
 
@@ -2281,6 +2283,123 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         .await
         .unwrap();
     assert_eq!(path_of(&client, &table, "zeta").await, "1310");
+}
+
+/// Given acme over north (over hall), one index partition per child of a root, in DynamoDB,
+/// the index declaring "weight": weight edges north -> m1 (share 0.5 and a split map), hall ->
+/// m1 and acme -> m1, and north feeds m1, a label not declared
+/// Then the weight edges of a subtree come from the labels GSI with their properties and their
+/// sources' paths: from north (heading its partition) north's and hall's, from hall hall's, from
+/// the root acme north's and hall's but not its own; "feeds" has no index partition; a removed
+/// edge leaves it; an edge computed from a read of zeta before zeta was attached conflicts.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
+    let (client, table) = plant("edge-index").await;
+    let weighted = PathIndex {
+        edge_labels: Labels::from(Label::parse("weight").unwrap()),
+        ..org_index()
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(weighted.clone())
+        .build();
+    let float = |f: f64| Value::Float(Float::parse(f).unwrap());
+    let split = Value::Map(BTreeMap::from([(
+        "electricity#cooling".to_owned(),
+        float(0.25),
+    )]));
+    let shared = [("share", float(0.5)), ("split", split)];
+    let none = [] as [(&str, Value); 0];
+    for (source, label, target, properties) in [
+        ("acme", "has_site", "north", &none[..]),
+        ("north", "has_building", "hall", &none[..]),
+        ("north", "weight", "m1", &shared[..]),
+        ("hall", "weight", "m1", &none[..]),
+        ("acme", "weight", "m1", &none[..]),
+        ("north", "feeds", "m1", &none[..]),
+    ] {
+        let properties = properties.to_vec();
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), properties.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let from = async |id: &str| {
+        let found = g.v_unchecked([ns(id)]).subtree_out_e("org", "weight");
+        let mut found: Vec<(String, Option<String>, EdgeWithProperties)> =
+            (found.edges_with_paths().await.unwrap().into_iter())
+                .map(|(e, path)| {
+                    (
+                        e.edge.source.as_str().to_owned(),
+                        path.map(|p| p.as_str().to_owned()),
+                        e,
+                    )
+                })
+                .collect();
+        found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        found
+    };
+    let sources = |found: &[(String, Option<String>, EdgeWithProperties)]| {
+        (found.iter())
+            .map(|(s, p, _)| (s.clone(), p.clone()))
+            .collect::<Vec<_>>()
+    };
+    let at = |id: &str, path: &str| (ns(id), Some(path.to_owned()));
+
+    let north = from("north").await;
+    assert_eq!(sources(&north), [at("hall", "1010"), at("north", "10")]);
+    let expected: Properties = shared
+        .iter()
+        .map(|(k, value)| (PropertyKey::parse(k).unwrap(), value.clone()))
+        .collect();
+    assert_eq!(north[1].2.properties, expected);
+    assert_eq!(north[1].2.edge, edge("north", "weight", "m1"));
+    assert_eq!(sources(&from("hall").await), [at("hall", "1010")]);
+    assert_eq!(
+        sources(&from("acme").await),
+        [at("hall", "1010"), at("north", "10")]
+    );
+    let feeds = IndexQuery {
+        index: TreeIndex::Edges,
+        partition: edge_partition(&v("north"), &Label::parse("feeds").unwrap()),
+        prefix: String::new(),
+    };
+    assert_eq!(query_index(&client, &table, feeds).await, Ok(Vec::new()));
+
+    unthrottled(async || g.remove_edge(ns("hall"), "weight", ns("m1")).await)
+        .await
+        .unwrap();
+    assert_eq!(sources(&from("north").await), [at("north", "10")]);
+
+    let stale_keys = vec![vertex_key(&v("zeta")), vertex_key(&v("m1"))];
+    let stale = get_vertices(&client, &table, stale_keys, Read::Strong)
+        .await
+        .unwrap();
+    attach_path(&client, &table, &edge("acme", "has_company", "zeta"))
+        .await
+        .unwrap();
+    let late = add_edge_indexed(
+        &edge("zeta", "weight", "m1"),
+        &Properties::new(),
+        &org_tree(),
+        Some(&weighted),
+        |_| std::future::ready(Ok(stale)),
+        |w| put_edge(&client, &table, w),
+    )
+    .await;
+    assert_eq!(late, Err(GraphError::Conflict));
+    assert_eq!(sources(&from("zeta").await), []);
+    unthrottled(async || {
+        g.add_edge(ns("zeta"), "weight", ns("m1"), none.clone())
+            .await
+    })
+    .await
+    .unwrap();
+    assert_eq!(sources(&from("zeta").await), [at("zeta", "11")]);
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with

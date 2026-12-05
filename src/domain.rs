@@ -247,6 +247,11 @@ impl Labels {
         Self::selecting(Select::All)
     }
 
+    /// No label: follows no edge.
+    pub fn none() -> Self {
+        Self::any_of([])
+    }
+
     /// Any of these labels, each counted once: one query per distinct label, vertex and
     /// direction, run concurrently. No label follows no edge and makes no query.
     pub fn any_of(labels: impl IntoIterator<Item = Label>) -> Self {
@@ -336,6 +341,9 @@ pub type Trees = BTreeMap<TreeName, Tree>;
 pub struct PathIndex {
     pub tree: TreeName,
     pub partition_depth: usize,
+    /// The edge labels whose out-edges are indexed by their source's path, so the edges of one
+    /// label from a whole subtree are one query; [`Labels::none`] for none.
+    pub edge_labels: Labels,
 }
 
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
