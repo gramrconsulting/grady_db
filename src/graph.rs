@@ -2132,7 +2132,8 @@ mod tests {
     /// follow-up first lets another writer remove the first edge it carries
     /// When the follow-ups run
     /// Then the attach succeeds: the chunk of 99 refused for the missing edge is written again
-    /// with 98, then the last 55, and the other 249 edges are found from z at 1012.
+    /// with 98, then the last 55; as an edge went, z's edges are queried and all 249 written
+    /// again (99, 99, 51), and found from z at 1012.
     #[tokio::test]
     async fn an_edge_removed_before_its_follow_up_does_not_fail_the_attach() {
         let calls = Arc::new(Calls::default());
@@ -2163,13 +2164,64 @@ mod tests {
         )
         .await;
         assert_eq!(attached, Ok(()));
-        assert_eq!(calls.reindexed(), [99, 98, 55]);
+        assert_eq!(calls.reindexed(), [99, 98, 55, 99, 99, 51]);
         let gone = gone.lock().unwrap().clone().unwrap();
         let expected: Vec<_> = (fanned_at(250, "1012").into_iter())
             .filter(|(_, target, _)| *target != gone)
             .collect();
         assert_eq!(expected.len(), 249);
         assert_eq!(weights_from(&g, "z").await, expected);
+    }
+
+    /// Given z with weight edges to 250 sensors and n250, a sensor without one, and an attach of
+    /// z under a computed from reads of z and its edges
+    /// When, after those reads, z's last edge in sort order is removed and one to n250 added, so
+    /// z's degree is as read
+    /// Then the attach succeeds; its follow-ups find the removed edge gone (99, 55 refused, 54),
+    /// so they query z's edges again and write all 250 (99, 99, 52): n250's edge is found from z
+    /// at 1012 with the other 249, the removed one not.
+    #[tokio::test]
+    async fn an_edge_swapped_in_before_the_attach_commits_is_re_indexed() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        fanned(&g, 250).await;
+        let none = [] as [(&str, Value); 0];
+        g.add_vertex("n250", "sensor", none.clone()).await.unwrap();
+        calls.reindexed();
+        let gone = std::sync::Mutex::new(None);
+        let query = |k| async {
+            let found = (g.storage.query_edges)((k, Read::Strong)).await;
+            if gone.lock().unwrap().is_none() {
+                let last = found.as_ref().unwrap().last().unwrap();
+                let target = last.key.sk.rsplit('#').next().unwrap().to_owned();
+                g.remove_edge("z", "weight", target.as_str()).await.unwrap();
+                g.add_edge("z", "weight", "n250", none.clone())
+                    .await
+                    .unwrap();
+                *gone.lock().unwrap() = Some(target);
+            }
+            found
+        };
+
+        let attached = logic::add_edge_indexed(
+            &edge("a", "has", "z").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            query,
+            |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
+        )
+        .await;
+        assert_eq!(attached, Ok(()));
+        assert_eq!(calls.reindexed(), [99, 55, 54, 99, 99, 52]);
+        let gone = gone.lock().unwrap().clone().unwrap();
+        let mut expected: Vec<_> = (fanned_at(250, "1012").into_iter())
+            .filter(|(_, target, _)| *target != gone)
+            .collect();
+        expected.push(at("z", "n250", "1012"));
+        assert_eq!(weights_from(&g, "z").await, sorted(expected));
     }
 
     /// Given z with weight edges to 250 sensors, attached under a while the first re-index
@@ -2197,7 +2249,10 @@ mod tests {
         .await;
         assert_eq!(
             attached,
-            Err(GraphError::ReindexIncomplete(v("z"), StoreError::Throttled))
+            Err(GraphError::ReindexIncomplete(
+                v("z"),
+                Box::new(GraphError::Throttled)
+            ))
         );
         assert_eq!(path_of(&g, "z").await, "1012");
         assert_eq!(weights_from(&g, "z").await.len(), 96);

@@ -76,7 +76,7 @@ pub enum GraphError {
     /// The write is done, but some out-edges of the vertex kept stale keys in the labels index.
     /// Run `reindex_out_edges` on it; retrying the write itself is refused.
     #[error("the write is done, but out-edges of {0:?} were not all re-indexed: {1}")]
-    ReindexIncomplete(VertexId, StoreError),
+    ReindexIncomplete(VertexId, Box<GraphError>),
     #[error("vertex {1:?} already has a parent in tree {0:?}")]
     TreeParentExists(TreeName, VertexId),
     #[error("vertex {1:?} has children in tree {0:?}; only a leaf is attached or detached")]
@@ -433,8 +433,9 @@ where
 /// as read and each of them still exists. The edges that fit go in the attach's transaction (96
 /// beside the 4 operations of the edge); the rest follow once it is done, with
 /// `reindex_edges_fn`, as in [`reindex_out_edges`], and keep their old keys until then. An
-/// edge removed in between is left out, and a child moved again in between is left to that
-/// move. If a follow-up fails, the attach stays and [`GraphError::ReindexIncomplete`] names the
+/// edge removed in between is left out, and then all the child's declared out-edges are queried
+/// and written again (one may have been added in its place before the commit); a child moved
+/// again in between is left to that move. If a follow-up fails, the attach stays and [`GraphError::ReindexIncomplete`] names the
 /// child: run [`reindex_out_edges`] on it.
 // shortcut: concurrent attaches under one parent conflict on its next ordinal; take the ordinal
 // with an atomic counter update first when a parent is written by many at once.
@@ -504,7 +505,7 @@ where
         StoreError::Missing(_) => GraphError::VertexMissing(edge.target.clone()),
         e => storage(e),
     })?;
-    followed(edge, later, &reindex_edges_fn).await
+    followed(edge, index, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
 /// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
@@ -584,7 +585,7 @@ where
         StoreError::Missing(key) if delete.contains(&key) => GraphError::EdgeMissing(edge.clone()),
         e => storage(e),
     })?;
-    followed(edge, later, &reindex_edges_fn).await
+    followed(edge, index, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
 /// Sets (`Some`) or removes (`None`) properties of `edge` on both its items. There is no read:
@@ -826,14 +827,35 @@ where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
-    let labels = &index.edge_labels;
-    if labels.is_none() {
+    if index.edge_labels.is_none() {
         return Ok(None);
     }
-    let prefixes = match record.degree {
+    let edges = match record.degree {
         0 => Vec::new(),
-        _ => labels.prefixes(Direction::Out, child),
+        _ => declared_out_edges(index, child, keys, skip, query_edges_fn).await?,
     };
+    Ok(Some(Reindex {
+        degree: record.degree,
+        edges,
+    }))
+}
+
+/// The out-edges of `child` of the labels `index` declares, but `skip`, each with the keys it
+/// gets from the child's `keys` (`None`: it loses them). Read strongly, one query per label
+/// prefix.
+async fn declared_out_edges<E, EF>(
+    index: &PathIndex,
+    child: &VertexId,
+    keys: Option<&IndexKeys>,
+    skip: Option<&Key>,
+    query_edges_fn: &E,
+) -> Result<Vec<(Key, Option<EdgeIndexKeys>)>, GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+{
+    let labels = &index.edge_labels;
+    let prefixes = labels.prefixes(Direction::Out, child);
     let found = futures_util::future::try_join_all(prefixes.into_iter().map(query_edges_fn));
     let mut edges = Vec::new();
     for item in found.await.map_err(storage)?.into_iter().flatten() {
@@ -843,10 +865,7 @@ where
             edges.push((item.key, keys));
         }
     }
-    Ok(Some(Reindex {
-        degree: record.degree,
-        edges,
-    }))
+    Ok(edges)
 }
 
 /// Gives `vertex`'s out-edges of the labels `index` declares the keys in the labels index that
@@ -883,6 +902,7 @@ where
     };
     in_chunks(&write, &reindex_edges_fn)
         .await
+        .map(|_| ())
         .map_err(|e| match e {
             StoreError::Moved => GraphError::Conflict,
             e => storage(e),
@@ -890,14 +910,15 @@ where
 }
 
 /// Applies `write` in chunks of 99 edges, each holding only while its source is still at
-/// `write.keys` (`StoreError::Moved` once it is not). An edge gone since is left out. One chunk
-/// after another: DynamoDB cancels transactions that run at once on one item, and every chunk
-/// checks the source.
-async fn in_chunks<R, RF>(write: &EdgeReindex, reindex_edges_fn: &R) -> Result<(), StoreError>
+/// `write.keys` (`StoreError::Moved` once it is not). An edge gone since is left out, and
+/// then the result is `true`. One chunk after another: DynamoDB cancels transactions that run
+/// at once on one item, and every chunk checks the source.
+async fn in_chunks<R, RF>(write: &EdgeReindex, reindex_edges_fn: &R) -> Result<bool, StoreError>
 where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
+    let mut left_out = false;
     for chunk in write.edges.chunks(REINDEX_CHUNK) {
         let mut chunk = chunk.to_vec();
         while !chunk.is_empty() {
@@ -908,13 +929,14 @@ where
             match reindex_edges_fn(part).await {
                 Ok(()) => break,
                 Err(StoreError::Missing(gone)) if chunk.iter().any(|(k, _)| *k == gone) => {
-                    chunk.retain(|(k, _)| *k != gone)
+                    chunk.retain(|(k, _)| *k != gone);
+                    left_out = true;
                 }
                 Err(e) => return Err(e),
             }
         }
     }
-    Ok(())
+    Ok(left_out)
 }
 
 /// Leaves in `reindex` the edges that fit in `room` operations and returns the rest, out-edges
@@ -934,27 +956,54 @@ fn overflow(
 }
 
 /// Re-indexes the out-edges the transaction of `edge`'s attach or detach had no room for, once
-/// it is done. A source moved again since is left to that move, which re-indexes all its edges.
-async fn followed<R, RF>(
+/// it is done. An edge gone since the read may have been swapped for one the degree guard did
+/// not catch, so then all the child's declared out-edges are queried and written again. A
+/// source moved again since is left to that move, which re-indexes all its edges.
+async fn followed<E, EF, R, RF>(
     edge: &Edge,
+    index: Option<&PathIndex>,
     later: Vec<EdgeReindex>,
+    query_edges_fn: &E,
     reindex_edges_fn: &R,
 ) -> Result<(), GraphError>
 where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
+    let Some(index) = index else {
+        return Ok(());
+    };
     for write in later {
-        match in_chunks(&write, reindex_edges_fn).await {
-            Ok(()) | Err(StoreError::Moved) => {}
-            Err(e) => {
-                let source = vertex_key(&edge.source) == write.source;
-                let child = if source { &edge.source } else { &edge.target };
-                return Err(GraphError::ReindexIncomplete(child.clone(), e));
-            }
+        let source = vertex_key(&edge.source) == write.source;
+        let child = if source { &edge.source } else { &edge.target };
+        let again = async || {
+            let keys = write.keys.as_ref();
+            let edges = declared_out_edges(index, child, keys, None, query_edges_fn).await?;
+            let all = EdgeReindex {
+                edges,
+                ..write.clone()
+            };
+            settled(in_chunks(&all, reindex_edges_fn).await)
+        };
+        let done = match in_chunks(&write, reindex_edges_fn).await {
+            Ok(true) => again().await,
+            first => settled(first),
+        };
+        if let Err(e) = done {
+            return Err(GraphError::ReindexIncomplete(child.clone(), Box::new(e)));
         }
     }
     Ok(())
+}
+
+/// A follow-up's outcome: done, or stopped by a later move of its source, or failed.
+fn settled(result: Result<bool, StoreError>) -> Result<(), GraphError> {
+    match result {
+        Ok(_) | Err(StoreError::Moved) => Ok(()),
+        Err(e) => Err(storage(e)),
+    }
 }
 
 /// The closure items recording `child`, labelled `label`, below each of its `ancestors`.
