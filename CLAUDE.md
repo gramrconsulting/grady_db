@@ -66,5 +66,6 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 - [docs/design.md](docs/design.md): design decisions and provisional choices.
 - [docs/storage-layout.md](docs/storage-layout.md): item kinds, keys, escaping, transaction contents.
 - [docs/traversal.md](docs/traversal.md): traversal semantics, steps, terminals, costs.
+- [docs/tree-index-proposal.md](docs/tree-index-proposal.md): proposal to index trees by ordinal paths on two GSIs, with local measurements (`examples/scale.rs`).
 - [docs/testing.md](docs/testing.md): emulator, shared table and namespaces, real DynamoDB, hierarchy test, lessons learned.
 - [reports/](reports/): research report and hierarchy import findings.
