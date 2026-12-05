@@ -22,8 +22,8 @@ The library does not create tables. Create one with a string partition key `pk` 
 
 ```sh
 aws dynamodb create-table --table-name graph \
-  --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
-  --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
+  --attribute-definitions AttributeName=#pk,AttributeType=S AttributeName=#sk,AttributeType=S \
+  --key-schema AttributeName=#pk,KeyType=HASH AttributeName=#sk,KeyType=RANGE \
   --billing-mode PAY_PER_REQUEST
 ```
 
@@ -31,10 +31,10 @@ With a tree indexed by path, add its three GSIs (all keys strings; `path` is pro
 
 ```sh
 aws dynamodb create-table --table-name graph \
-  --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+  --attribute-definitions AttributeName=#pk,AttributeType=S AttributeName=#sk,AttributeType=S \
     AttributeName=sub,AttributeType=S AttributeName=lab,AttributeType=S \
     AttributeName=kid,AttributeType=S AttributeName=sib,AttributeType=S AttributeName=path,AttributeType=S \
-  --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
+  --key-schema AttributeName=#pk,KeyType=HASH AttributeName=#sk,KeyType=RANGE \
   --billing-mode PAY_PER_REQUEST \
   --global-secondary-indexes '[
     {"IndexName":"subtree","KeySchema":[{"AttributeName":"sub","KeyType":"HASH"},{"AttributeName":"path","KeyType":"RANGE"}],

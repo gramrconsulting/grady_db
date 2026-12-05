@@ -423,9 +423,9 @@ async fn create_table(client: &Client, table: &str) {
         .create_table()
         .table_name(table)
         .billing_mode(BillingMode::PayPerRequest)
-        .key_schema(key("pk", KeyType::Hash))
-        .key_schema(key("sk", KeyType::Range));
-    for name in ["pk", "sk", "sub", "lab", "kid", "sib", "path"] {
+        .key_schema(key("#pk", KeyType::Hash))
+        .key_schema(key("#sk", KeyType::Range));
+    for name in ["#pk", "#sk", "sub", "lab", "kid", "sib", "path"] {
         request = request.attribute_definitions(
             AttributeDefinition::builder()
                 .attribute_name(name)

@@ -792,8 +792,8 @@ async fn a_vertex_item_written_before_these_conditions_is_written_as_any() {
     let nested = Value::Map([("in".to_owned(), Value::List(vec![float.clone()]))].into());
     let key_attr = |k: Key| {
         HashMap::from([
-            ("pk".to_owned(), AttributeValue::S(k.pk)),
-            ("sk".to_owned(), AttributeValue::S(k.sk)),
+            ("#pk".to_owned(), AttributeValue::S(k.pk)),
+            ("#sk".to_owned(), AttributeValue::S(k.sk)),
         ])
     };
     let mut item = key_attr(vertex_key(&v("old")));
@@ -958,8 +958,8 @@ async fn edges_beyond_one_query_page_are_all_read() {
                 AttributeValue::N(rank(target).to_string()),
             )];
             let put = PutRequest::builder()
-                .item("pk", AttributeValue::S(item.pk))
-                .item("sk", AttributeValue::S(item.sk))
+                .item("#pk", AttributeValue::S(item.pk))
+                .item("#sk", AttributeValue::S(item.sk))
                 .item("props", AttributeValue::M(props.into()))
                 .build()
                 .unwrap();
@@ -971,7 +971,8 @@ async fn edges_beyond_one_query_page_are_all_read() {
         .query()
         .table_name(&table)
         .consistent_read(true)
-        .key_condition_expression("pk = :pk")
+        .key_condition_expression("#pk = :pk")
+        .expression_attribute_names("#pk", "#pk")
         .expression_attribute_values(":pk", AttributeValue::S(format!("V#{}", v("hub").as_str())))
         .send()
         .await
@@ -1507,8 +1508,8 @@ async fn a_range_beyond_one_query_page_is_all_read() {
             let value = Value::Str(format!("{}{}", &id[1..], "t".repeat(980)));
             let key = range_key(&bulk, &value, &v(id)).unwrap();
             let put = PutRequest::builder()
-                .item("pk", AttributeValue::S(key.pk))
-                .item("sk", AttributeValue::S(key.sk))
+                .item("#pk", AttributeValue::S(key.pk))
+                .item("#sk", AttributeValue::S(key.sk))
                 .build()
                 .unwrap();
             WriteRequest::builder().put_request(put).build()
@@ -1519,7 +1520,8 @@ async fn a_range_beyond_one_query_page_is_all_read() {
         .query()
         .table_name(&table)
         .consistent_read(true)
-        .key_condition_expression("pk = :pk")
+        .key_condition_expression("#pk = :pk")
+        .expression_attribute_names("#pk", "#pk")
         .expression_attribute_values(":pk", AttributeValue::S(format!("R#{}#S", bulk.as_str())))
         .send()
         .await
@@ -2481,7 +2483,8 @@ async fn descendants_beyond_one_query_page_are_all_read() {
         .query()
         .table_name(&table)
         .consistent_read(true)
-        .key_condition_expression("pk = :pk")
+        .key_condition_expression("#pk = :pk")
+        .expression_attribute_names("#pk", "#pk")
         .expression_attribute_values(":pk", AttributeValue::S(partition))
         .send()
         .await

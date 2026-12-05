@@ -124,6 +124,11 @@ fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
         })
 }
 
+/// The table's partition and sort key. Every attribute grady writes starts with `#`, which no
+/// property key holds, so expressions name them through placeholders.
+const PK: &str = "#pk";
+const SK: &str = "#sk";
+
 /// The vertex attribute holding its ancestors in a tree, root-most first, as
 /// `keys::ancestor_list` joins them; absent when it has no parent.
 const UP: &str = "up#";
@@ -152,8 +157,8 @@ fn vertex_update(
     stay: &[Stay],
 ) -> Result<TransactWriteItem, StoreError> {
     let (mut set, mut add, mut remove) = (Vec::new(), vec!["degree :n".to_owned()], Vec::new());
-    let mut conditions = vec!["attribute_exists(pk)".to_owned()];
-    let mut names = HashMap::new();
+    let mut conditions = vec!["attribute_exists(#pk)".to_owned()];
+    let mut names = HashMap::from([("#pk".to_owned(), PK.to_owned())]);
     let number = |n: i64| AttributeValue::N(n.to_string());
     let mut values = HashMap::from([(":n".to_owned(), number(n))]);
     for (i, a) in attach.iter().enumerate() {
@@ -283,7 +288,7 @@ fn vertex_update(
         .set_key(Some(key_item(key.clone())))
         .update_expression(expression)
         .condition_expression(conditions.join(" AND "))
-        .set_expression_attribute_names((!names.is_empty()).then_some(names))
+        .set_expression_attribute_names(Some(names))
         .set_expression_attribute_values(Some(values))
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
         .build()
@@ -313,7 +318,8 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
         let put = Put::builder()
             .table_name(table)
             .set_item(Some(item))
-            .condition_expression("attribute_not_exists(pk)")
+            .condition_expression("attribute_not_exists(#pk)")
+            .expression_attribute_names("#pk", PK)
             .build()
             .map_err(other)?;
         items.push(TransactWriteItem::builder().put(put).build());
@@ -342,7 +348,10 @@ pub async fn update_edge(
     write: EdgeUpdate,
 ) -> Result<(), StoreError> {
     let (mut set, mut remove) = (Vec::new(), Vec::new());
-    let (mut names, mut values) = (HashMap::new(), HashMap::new());
+    let (mut names, mut values) = (
+        HashMap::from([("#pk".to_owned(), PK.to_owned())]),
+        HashMap::new(),
+    );
     // Placeholders, since a property key may be a reserved word or hold any character.
     for (i, (key, value)) in write.changes.into_iter().enumerate() {
         names.insert(format!("#p{i}"), key);
@@ -372,8 +381,8 @@ pub async fn update_edge(
             .table_name(table)
             .set_key(Some(key_item(key.clone())))
             .update_expression(&expression)
-            .condition_expression("attribute_exists(pk)")
-            .set_expression_attribute_names((!names.is_empty()).then(|| names.clone()))
+            .condition_expression("attribute_exists(#pk)")
+            .set_expression_attribute_names(Some(names.clone()))
             .set_expression_attribute_values((!values.is_empty()).then(|| values.clone()))
             .build()
             .map_err(other)?;
@@ -399,7 +408,8 @@ pub async fn delete_edge(
         let delete = Delete::builder()
             .table_name(table)
             .set_key(Some(key_item(key.clone())))
-            .condition_expression("attribute_exists(pk)")
+            .condition_expression("attribute_exists(#pk)")
+            .expression_attribute_names("#pk", PK)
             .build()
             .map_err(other)?;
         items.push(TransactWriteItem::builder().delete(delete).build());
@@ -424,13 +434,15 @@ fn prefix_query(client: &Client, table: &str, prefix: Key, read: Read) -> QueryF
         .query()
         .table_name(table)
         .consistent_read(read == Read::Strong)
+        .expression_attribute_names("#pk", PK)
         .expression_attribute_values(":pk", AttributeValue::S(prefix.pk));
     // DynamoDB refuses an empty key value, so an empty prefix is the whole partition.
     if prefix.sk.is_empty() {
-        return query.key_condition_expression("pk = :pk");
+        return query.key_condition_expression("#pk = :pk");
     }
     query
-        .key_condition_expression("pk = :pk AND begins_with(sk, :sk)")
+        .key_condition_expression("#pk = :pk AND begins_with(#sk, :sk)")
+        .expression_attribute_names("#sk", SK)
         .expression_attribute_values(":sk", AttributeValue::S(prefix.sk))
 }
 
@@ -517,17 +529,21 @@ pub async fn query_range(
     read: Read,
 ) -> Result<Vec<Key>, StoreError> {
     let condition = match (&range.from, &range.to) {
-        (Some(_), Some(_)) => "pk = :pk AND sk BETWEEN :from AND :to",
-        (Some(_), None) => "pk = :pk AND sk >= :from",
-        (None, Some(_)) => "pk = :pk AND sk <= :to",
-        (None, None) => "pk = :pk",
+        (Some(_), Some(_)) => "#pk = :pk AND #sk BETWEEN :from AND :to",
+        (Some(_), None) => "#pk = :pk AND #sk >= :from",
+        (None, Some(_)) => "#pk = :pk AND #sk <= :to",
+        (None, None) => "#pk = :pk",
     };
     let mut query = client
         .query()
         .table_name(table)
         .key_condition_expression(condition)
+        .expression_attribute_names("#pk", PK)
         .consistent_read(read == Read::Strong)
         .expression_attribute_values(":pk", AttributeValue::S(range.pk));
+    if range.from.is_some() || range.to.is_some() {
+        query = query.expression_attribute_names("#sk", SK);
+    }
     if let Some(from) = range.from {
         query = query.expression_attribute_values(":from", AttributeValue::S(from));
     }
@@ -557,7 +573,7 @@ async fn query_keys(query: QueryFluentBuilder) -> Result<Vec<Key>, StoreError> {
 
 fn key_of(item: &Item) -> Result<Key, StoreError> {
     let s = |name| item.get(name).and_then(|v| v.as_s().ok()).cloned();
-    match (s("pk"), s("sk")) {
+    match (s(PK), s(SK)) {
         (Some(pk), Some(sk)) => Ok(Key { pk, sk }),
         _ => Err(StoreError::Other(format!(
             "item without string pk and sk: {item:?}"
@@ -608,8 +624,8 @@ fn from_attr(attr: &AttributeValue) -> Option<Value> {
 
 fn key_item(key: Key) -> HashMap<String, AttributeValue> {
     [
-        ("pk".to_owned(), AttributeValue::S(key.pk)),
-        ("sk".to_owned(), AttributeValue::S(key.sk)),
+        (PK.to_owned(), AttributeValue::S(key.pk)),
+        (SK.to_owned(), AttributeValue::S(key.sk)),
     ]
     .into()
 }
@@ -627,12 +643,13 @@ pub async fn put_vertex(
     let number = |n: u64| AttributeValue::N(n.to_string());
     item.insert("degree".into(), number(write.record.degree));
     item.insert("revision".into(), number(write.record.revision));
-    let new = "attribute_not_exists(pk)";
+    let new = "attribute_not_exists(#pk)";
 
     if write.index.is_empty() {
         let put = client.put_item().table_name(table).set_item(Some(item));
         return put
             .condition_expression(new)
+            .expression_attribute_names("#pk", PK)
             .send()
             .await
             .map(|_| ())
@@ -650,6 +667,7 @@ pub async fn put_vertex(
         .table_name(table)
         .set_item(Some(item))
         .condition_expression(new)
+        .expression_attribute_names("#pk", PK)
         .build()
         .map_err(other)?;
     let mut items = vec![TransactWriteItem::builder().put(vertex).build()];
@@ -779,8 +797,7 @@ pub async fn get_vertex(
     let out = client
         .get_item()
         .table_name(table)
-        .key("pk", AttributeValue::S(key.pk))
-        .key("sk", AttributeValue::S(key.sk))
+        .set_key(Some(key_item(key)))
         .consistent_read(read == Read::Strong)
         .send()
         .await
