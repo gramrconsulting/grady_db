@@ -432,6 +432,35 @@ async fn an_edge_update_sets_overwrites_and_removes_on_both_ends() {
     );
 }
 
+/// Given alice knows bob (since 2020, close true) in DynamoDB, when only close is removed,
+/// then both ends see since 2020 alone: an update without values is accepted.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn an_edge_update_that_only_removes_is_applied_on_both_ends() {
+    let (client, table) = people("update-edge-remove").await;
+    let knows = edge("alice", "knows", "bob");
+    let given = props(&[("since", Value::Int(2020)), ("close", Value::Bool(true))]);
+    add_with(&client, &table, &knows, &given).await.unwrap();
+
+    let changes = BTreeMap::from([(key("close"), None)]);
+    update_edge(&knows, &changes, |w| db_update_edge(&client, &table, w))
+        .await
+        .unwrap();
+
+    let expected = vec![EdgeWithProperties {
+        edge: knows,
+        properties: props(&[("since", Value::Int(2020))]),
+    }];
+    assert_eq!(
+        read_props(&client, &table, Direction::Out, "alice", None).await,
+        expected
+    );
+    assert_eq!(
+        read_props(&client, &table, Direction::In, "bob", None).await,
+        expected
+    );
+}
+
 /// Given alice knows bob, when it is added again, then it is refused.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]

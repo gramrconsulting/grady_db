@@ -483,7 +483,10 @@ pub async fn update_edge(
                     .update_expression(e)
                     .condition_expression(exists)
                     .set_expression_attribute_names(names)
-                    .set_expression_attribute_values(Some(clauses.values.clone()))
+                    // DynamoDB rejects an empty values map, as a removal-only update has.
+                    .set_expression_attribute_values(
+                        (!clauses.values.is_empty()).then(|| clauses.values.clone()),
+                    )
                     .build()
                     .map_err(other)?;
                 TransactWriteItem::builder().update(update).build()
