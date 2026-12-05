@@ -18,7 +18,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ### The table
 
-The library does not create tables. Create one with a string partition key `pk` and a string sort key `sk`, and no secondary index:
+The library does not create tables. Create one with a string partition key `pk` and a string sort key `sk`. It needs no secondary index unless a tree is indexed by path (see [A tree indexed by path](#a-tree-indexed-by-path)):
 
 ```sh
 aws dynamodb create-table --table-name graph \
@@ -254,6 +254,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - A vertex has at most one parent per tree (`TreeParentExists`), and there are no cycles.
 - Only leaves attach and detach (`TreeHasChildren`): build a tree top-down and take it apart bottom-up. Moving a subtree is not supported.
 - A vertex may be at most 96 levels below its root (`TransactionTooLarge`).
+
+### A tree indexed by path
+
+One declared tree of a table can be indexed by path instead of closure items: name it in the handle's `path_index`. Each vertex then carries its path below its root, and three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards.
+
+```rust
+use grady_db::domain::{Label, Labels, Parent, PathIndex, Properties, Tree, TreeName, Trees};
+use grady_db::graph::Graph;
+use grady_db::memory::Memory;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let nodes = TreeName::parse("nodes")?;
+    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source };
+    let g = Graph::builder()
+        .storage(Memory::new().storage())
+        .trees(Trees::from([(nodes.clone(), tree)]))
+        // One index partition per child of a root; 0 is one per root.
+        .path_index(PathIndex { tree: nodes, partition_depth: 1 })
+        .build();
+    for (id, label) in [("site", "site"), ("meter", "meter"), ("sensor", "sensor")] {
+        g.add_vertex(id, label, Properties::new()).await?;
+    }
+    g.add_edge("site", "has_meter", "meter", Properties::new()).await?;
+    g.add_edge("meter", "has_sensor", "sensor", Properties::new()).await?;
+
+    assert_eq!(g.v(["site"]).descendants("nodes", "sensor").count().await?, 1);
+    let meters = g.v(["site"]).children("nodes", None).vertices().await?;
+    assert_eq!(meters[0].label.as_str(), "meter");
+    assert_eq!(g.v(["sensor"]).ancestors("nodes").count().await?, 2);
+    Ok(())
+}
+```
+
+- The table needs three GSIs, each projecting `label`, `props` and `path` (`INCLUDE`): `subtree` (`sub`, `path`), `labels` (`lab`, `path`) and `children` (`kid`, `sib`), all string keys. See [docs/storage-layout.md](docs/storage-layout.md).
+- Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
+- An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level while a parent has had at most 36 children.
+- Children of one parent attached at the same time conflict (`Conflict`): retry.
+- `partition_depth` sets how the subtree and label indexes are partitioned: every vertex that many levels below a root shares a partition with all below it. A read from at or below that depth is one query; from above it, one query per level down to it and one per partition. With several roots (one per tenant), 0 gives each its own partition.
+- A table written with the tree as a closure tree is not converted: there is no backfill.
 
 
 ### Traversals
@@ -492,7 +532,7 @@ Write amplification:
 
 - An edge is two items (one per end) plus an update of each vertex's degree: a transaction of 4 operations.
 - Each declared index kind adds one item per vertex and indexed key, written in the vertex's transaction. An update rewrites the index items of changed properties (a delete and a put each).
-- A tree edge adds one closure item per ancestor of the child. On the real hierarchy measured in the hierarchy import test, declaring the trees took about 1.5 times the transaction operations.
+- A tree edge adds one closure item per ancestor of the child; in a tree indexed by path it adds none, and each vertex write there also writes to the three GSIs (measurements in [docs/tree-index-proposal.md](docs/tree-index-proposal.md)). With closure items, on the real hierarchy measured in the hierarchy import test, declaring the trees took about 1.5 times the transaction operations.
 
 ## Limits and known gaps
 

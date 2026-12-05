@@ -1,21 +1,21 @@
-# Tree index proposal: ordinal paths instead of closure items
+# Tree index by path: why, and what was measured
 
-Status: a proposal with local measurements, not a decision. `docs/design.md` still describes what is built. The harness is `examples/scale.rs`.
+Status: built. One tree a table can be indexed by path (`PathIndex`); closure trees stay the default. The decision is recorded in `docs/design.md`, the layout in `docs/storage-layout.md`. The harness is `examples/scale.rs`; the measurements below are of the library, except the 1,000,000-vertex run, which is of the earlier two-index prototype.
 
 ## Summary
 
 - Today a declared tree is indexed by closure items: one key-only item per (ancestor, descendant) pair.
-- The proposal indexes a tree by an ordinal path on the vertex item, exposed through two GSIs that also project the label and the properties.
-- On a 100,000-vertex tree, loading costs about half the write units and half the stored entries (table items plus index entries).
-- Reading a subtree with its properties costs 4 to 40 times fewer read units. That gain comes from the properties arriving with the query, not from the path: it is about 4 KB divided by the size of a projected vertex (40 times at 100 bytes, 4 times at 1 KB), and closure items carrying copies of the properties would get it too. What the path itself buys is the write units and the item count.
-- The closure index stays better in one case: few vertices of one label under a large subtree.
+- The path index puts an ordinal path on the vertex item, exposed through three GSIs that also project the label and the properties.
+- On a 100,000-vertex tree, loading costs half the write units (12.0 against 23.9 a vertex) and stores 600,000 entries against 1,045,617 (table items plus index entries).
+- Reading a subtree with its properties costs 4 to 35 times fewer read units. That gain comes from the properties arriving with the query, not from the path: it is about 4 KB divided by the size of a projected vertex (35 times at 100 bytes, 4 times at 1 KB), and closure items carrying copies of the properties would get it too. What the path itself buys is the write units and the item count.
+- A property write costs more: 5 write units against 2, as it rewrites the three index entries.
 - Latency, throttling, hot partitions and index lag cannot be measured locally and are open.
 
 ## The two layouts
 
 | | Closure (built) | Ordinal path (proposed) |
 |---|---|---|
-| Index entries | one item per ancestor of each vertex, in `T#<tree>#<ancestor>` | none in the table; two GSI entries per vertex |
+| Index entries | one item per ancestor of each vertex, in `T#<tree>#<ancestor>` | none in the table; three GSI entries per vertex |
 | Descendants | closure query (keys), then `BatchGetItem` of the vertices, 100 a call | one range query on the subtree GSI; label and properties come with it |
 | Children | edge query, then `BatchGetItem` | one query on the children GSI |
 | Ancestors | `up#<tree>` on the vertex | the same |
@@ -27,12 +27,13 @@ Status: a proposal with local measurements, not a decision. `docs/design.md` sti
 - A path is one component per level: the child's ordinal in base 36, led by its digit count (`0` is `10`, `36` is `210`). No component is a prefix of another, so every descendant's path starts with its ancestor's and nothing else does.
 - A component is 2 to 5 bytes for up to 1.6 million children, so the deepest tree the library allows (96 levels) stays under 500 bytes of the 1,024-byte sort key, whatever the ids are.
 
-### The two GSIs
+### The GSIs
 
 | GSI | Partition key | Sort key | Projection |
 |---|---|---|---|
 | subtree | `T#<path of the ancestor at the partition depth>`, or the vertex's own path above that depth | the path | `label`, `props` |
 | children | `K#<parent id>` | `<label>#<id>` | `label`, `props`, the path |
+| labels (added when built) | the subtree partition plus the label | the path | `label`, `props` |
 
 - The partition depth is declared with the tree (2 in the harness: one partition per grandchild of the root).
 - A query from at or below that depth is one range query. From above it, the children GSI is walked down to that depth and each partition is then read whole, in parallel.
@@ -43,7 +44,7 @@ Status: a proposal with local measurements, not a decision. `docs/design.md` sti
 ### Method
 
 - One seeded tree for both layouts: tenants of skewed size under a root, one chain 90 deep, one parent holding 5% of all vertices, three labels by depth, three small properties.
-- The closure layout runs through the library. The path layout is a raw-SDK prototype that pays what `add_edge` pays: a strong read of both ends, both edge items, both degree updates and the guards.
+- Both layouts run through the library. (The first runs used a raw-SDK prototype of the path layout with two indexes; only the 1,000,000-vertex run below is still of that prototype.)
 - Every answer is compared with the set computed from the tree in memory; all agree in both layouts.
 - Units come from `ReturnConsumedCapacity`. Two local stores were used and checked against hand-computed cases:
 
@@ -52,58 +53,60 @@ Status: a proposal with local measurements, not a decision. `docs/design.md` sti
 | AWS Emulator | 1,000,000 items and 1 GiB a table | as DynamoDB documents | as DynamoDB documents |
 | DynamoDB Local (in memory) | none met | equal to the AWS Emulator on the 10,000-vertex run | wrong for transactions, so table units are computed from the requests (1 per item, 2 in a transaction); that reproduces the AWS Emulator's closure total to 0.01% |
 
-- The stores disagree on index writes from a transaction: the AWS Emulator bills 2 units per attach for the two GSIs, DynamoDB Local 4. Both figures are given; real DynamoDB has to settle it.
+- The stores disagree on index writes from a transaction: the AWS Emulator bills 1 unit per index entry, DynamoDB Local 2. The figures below are the AWS Emulator's; real DynamoDB has to settle it.
 - Wall-clock times are the local store's and are left out.
 
 ### Load, 100,000 vertices
 
-| | Closure | Ordinal path |
+| | Closure | Path-indexed |
 |---|---|---|
 | Requests | 299,998 | 299,998 |
-| Write units | 2,391,230 (23.9 a vertex) | 1,100,000 to 1,300,000 (11 to 13 a vertex) |
+| Write units | 2,391,230 (23.9 a vertex) | 1,200,093 (12.0 a vertex) |
 | Read units | 199,998 | 199,998 |
 | Table items | 1,045,617 | 299,998 |
-| Index entries | 0 | 199,998 |
+| Index entries | 0 | 299,997 (three a vertex) |
 | Conflicts retried | 0 | 0 |
 
-- The closure cost follows the depth: 1 unit for the vertex and 2 for each of 4 + depth operations of the attach. The path cost does not depend on depth.
+- The closure cost follows the depth: 1 unit for the vertex and 2 for each of 4 + depth operations of the attach. The path cost does not depend on depth: 1 for the vertex, 8 for the attach, 3 for the index entries.
 - No conflicts because the harness attaches the children of one parent one after another; both layouts update the parent on every attach.
+- The closure figures are from DynamoDB Local (the AWS Emulator cannot hold that table), the path figures from the AWS Emulator.
 
 ### Reads, 100,000 vertices (read units, requests)
 
-| Read | Items | Closure | Ordinal path |
+| Read | Items | Closure | Path-indexed |
 |---|---|---|---|
-| Descendants of the root | 99,999 | 50,453 units, 1,004 requests | 1,271 units, 127 requests |
-| Descendants of the root, one label | 31,242 | 15,763 units, 315 requests | 1,270 units, 120 requests |
-| Descendants of the largest tenant | 30,037 | 15,155 units, 303 requests | 379 units, 20 requests |
-| Descendants of a vertex at depth 4 | 737 | 372 units, 9 requests | 10 units, 2 requests |
-| The same, one label | 224 | 114 units, 4 requests | 10 units, 2 requests |
-| Descendants of the parent with 5,000 children | 5,000 | 2,523 units, 51 requests | 58 units, 2 requests |
-| The same, a label none of them has | 0 | 0 units, 1 request | 58 units, 2 requests |
-| Children of that parent | 5,000 | 2,525 units, 51 requests | 72 units, 1 request |
+| Descendants of the root | 99,999 | 50,453 units, 1,004 requests | 1,443 units, 121 requests |
+| Descendants of the root, one label | 31,242 | 15,763 units, 315 requests | 501 units, 120 requests |
+| Descendants of the largest tenant | 30,037 | 15,155 units, 303 requests | 431 units, 17 requests |
+| The same, one label | 9,702 | 4,895 units, 99 requests | 149 units, 16 requests |
+| Descendants of a vertex at depth 4 | 737 | 372 units, 9 requests | 11 units, 2 requests |
+| The same, one label | 224 | 114 units, 4 requests | 4 units, 2 requests |
+| Descendants of the parent with 5,000 children | 5,000 | 2,523 units, 51 requests | 66 units, 2 requests |
+| The same, a label none of them has | 0 | 0 units, 1 request | 1 unit, 2 requests |
+| Children of that parent | 5,000 | 2,525 units, 51 requests | 74 units, 1 request |
 | Children of the root | 10 | 5.5 units, 2 requests | 0.5 units, 1 request |
-| Descendants of the top of the 90-deep chain | 89 | 45 units, 2 requests | 2.5 units, 2 requests |
-| Rename a vertex (write) | 1 | 2 write units | 3 write units (4 as a transaction) |
+| Descendants of the top of the 90-deep chain | 89 | 45 units, 2 requests | 3 units, 2 requests |
+| Rename a vertex (write) | 1 | 2 write units | 5 write units |
 
 - The closure layout pays 0.5 read units per vertex, because a batch read bills each item rounded up to 4 KB. The path layout pays for the bytes read.
-- A label filter is free in the closure layout (the label leads its sort key) and is a filter after the read in the path layout: the whole subtree is paid for. The row with no match shows the worst case.
-- From above the partition depth the path layout needs one request per partition: 127 for the root here.
-- `props` is projected whole, so every property write costs one more write unit per GSI. The prototype renames with a plain update; the library's `update_vertex` is a transaction, so the fair figure is 4 against 2.
+- A label read goes through the label index, so it pays for the matches only. One of the 2 requests of a path read is the start vertex's own read, for its path.
+- From above the partition depth the path layout needs one request per partition: 121 for the root here.
+- `props` is projected whole into the three indexes, so every property write costs 3 more write units.
 
 ### The same at about 1 KB of properties per vertex (10,000 vertices, AWS Emulator)
 
-| | Closure | Ordinal path |
+| | Closure | Path-indexed |
 |---|---|---|
-| Load: write units | 277,000 (27.7 a vertex) | 158,193 (15.8 a vertex) |
-| Descendants of the root (9,999) | 5,045 units, 101 requests | 1,240 units, 42 requests |
-| Descendants of the largest tenant (5,514) | 2,782 units, 57 requests | 684 units, 20 requests |
+| Load: write units | 277,000 (27.7 a vertex) | 166,889 (16.7 a vertex) |
+| Descendants of the root (9,999) | 5,045 units, 101 requests | 1,253 units, 42 requests |
+| Descendants of the largest tenant (5,514) | 2,782 units, 57 requests | 690 units, 20 requests |
 | Descendants of a vertex at depth 4 (623) | 315 units, 8 requests | 78 units, 2 requests |
 | Children of the parent with 500 children | 253 units, 6 requests | 63 units, 1 request |
-| Rename a vertex | 4 write units | 5 write units |
+| Rename a vertex | 4 write units | 8 write units |
 
-- The read ratio is 4, against 38 with the 100-byte vertices of the other runs.
+- The read ratio is 4, against 35 with the 100-byte vertices of the other runs.
 
-### Ordinal path at 1,000,000 vertices
+### The two-index prototype at 1,000,000 vertices
 
 Only the path layout was loaded at this size: the closure layout would be about 10.5 million items, beyond the AWS Emulator's limit and a multi-hour load in DynamoDB Local. Its figures in the last column are extrapolated from the 10,000 and 100,000 runs, where its units per vertex are constant (23.7 and 23.9 write units, 0.5 read units per vertex read).
 
@@ -137,8 +140,8 @@ Only the path layout was loaded at this size: the closure layout would be about 
 - A vertex needs one pair of key attributes per declared tree, so one GSI pair per tree (20 GSIs a table by default).
 - The caller's table must have the GSIs; today the library needs only `pk` and `sk`.
 - Moving a subtree stays out: every descendant's path changes. It is one write per descendant, where the closure needs one per (ancestor, descendant) pair.
-- By-label reads under a large subtree get dearer unless a second ordering leads with the label.
-- Concurrent attaches under one parent: the prototype's `nxt = <read>` condition fails every concurrent sibling attach, where the closure layout has no such condition on the parent. The harness attaches siblings one after another, so neither layout shows a conflict. The fix is to take the ordinal first with an atomic counter update (one more request and write unit; gaps in the ordinals are harmless).
+- By-label reads go through a third index, which costs one more index write per attach and per property write.
+- Concurrent attaches under one parent: the `nxt = <read>` condition fails every concurrent sibling attach, where the closure layout has no such condition on the parent. The harness attaches siblings one after another, so neither layout shows a conflict. The fix is to take the ordinal first with an atomic counter update (one more request and write unit; gaps in the ordinals are harmless).
 
 ## Alternatives considered
 
@@ -155,7 +158,8 @@ Only the path layout was loaded at this size: the closure layout would be about 
 
 ## Open questions
 
-1. Is eventual consistency acceptable for every tree step, `nearest` included, or does a strongly consistent path remain (the `up` list on the vertex)?
-2. Keep closure items as an option per tree for label-selective reads, or add a label-first GSI ordering?
-3. The partition depth: declared per tree, and what to do when a tree's shape outgrows it.
-4. One measured run on real DynamoDB for latency, the transaction index cost and a hot parent, sized from a small sample first.
+Decided on 2026-12-05: every read through the indexes is eventually consistent; label reads get a third index; the partition depth is declared with the index. Still open:
+
+1. What to do when a tree's shape outgrows its partition depth: changing it rewrites every vertex's keys.
+2. One measured run on real DynamoDB for latency, the transaction index cost, index lag and a hot parent, sized from a small sample first.
+3. Whether closure trees stay once the path index has run on real DynamoDB.

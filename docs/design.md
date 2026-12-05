@@ -31,7 +31,13 @@
 - **Value indexes are declared by the caller** (`Indexes`, passed to every call) and stored as base-table items in the vertex's transaction, so an index item never outlives or contradicts its vertex. Nothing about the declaration is stored. Equality and range are separate kinds: the equality item has the value in its partition key, so ranges need a second layout.
 - **No backfill.** A vertex written before a key was declared, or by a writer with another declaration, is missing from the index, and a lookup cannot tell. `update_vertex` and `delete_vertex` compute index items from the declaration passed to them: a different one orphans items (an index start then yields a vertex that no longer matches or exists) or misses them. Callers pass the same declaration everywhere.
 - **Declared trees use a closure index**, chosen over a materialised-path sort key: every ancestor gets its own partition holding exactly its descendants, with no per-tenant partition scheme to configure. Tree questions then cost one or two calls instead of a walk. Declared like indexes (`Trees`), not stored, no backfill.
-- **Only leaves attach or detach.** Re-rooting a subtree rewrites more than 100 closure items, which one transaction cannot hold.
+- **One tree a table may be indexed by path instead** (decided 2026-12-05, after the measurements in [tree-index-proposal.md](tree-index-proposal.md)). The containment of objects is a strict tree and is what is read by subtree, so it gets the index that reads a subtree with its properties in one query; any other hierarchy over the same vertices stays ordinary edges or a closure tree.
+  - Each vertex carries an ordinal path; three GSIs over the vertex items answer descendants, descendants of one label, and children. An attach is 4 operations at any depth, with no closure item.
+  - All reads through these indexes are eventually consistent; no strongly consistent subtree read is offered for this tree.
+  - The label index was chosen over filtering after the read and over keeping closure items for label reads.
+  - The subtree and label indexes are partitioned at a declared depth below each root; 0 is one partition per root, which fits one root per tenant.
+  - Closure trees stay as they are, and are the default.
+- **Only leaves attach or detach.** Re-rooting a subtree rewrites more than 100 closure items, which one transaction cannot hold; in the path-indexed tree it would rewrite every descendant's path.
 
 ### Traversal language
 
@@ -56,6 +62,16 @@
 ### Edge properties
 
 - the names `EdgeWithProperties`, `EdgeItem`, `EdgeUpdate`, `CorruptEdge` (a stored edge property key that does not parse); `add_edge` takes the properties as a separate argument; an empty `props` map is always written, so per-property `SET props.#k` works; an empty change set still checks the edge exists (`SET props = props`); all changes in one update expression (a `shortcut:`, DynamoDB caps expressions at 4 KB).
+
+### The path-indexed tree
+
+- the names `PathIndex`, `path_index`, `Position`, `Indexed`, `IndexQuery`, `IndexItem`, `TreeIndex`, `PathTooLong`, `NotPathIndexed`; the attribute names `path`, `sub`, `lab`, `kid`, `sib`, `nxt` and the GSI names `subtree`, `labels`, `children`, fixed, since one tree a table uses them; the partition key prefixes `S#`, `L#`, `K#`.
+- a path component is the ordinal in base 36 led by its digit count in base 36: prefix-free, 2 bytes for the first 36 children.
+- the next ordinal is taken in the attach under the condition that it is as read, so siblings attached at once conflict (a `shortcut:` in `logic`: take it with an atomic counter update first when a parent is written by many at once).
+- `add_edge_indexed` and `remove_edge_indexed` beside `add_edge` and `remove_edge`, so callers without a path tree are unchanged; the core's terminals take a sixth closure, the tree index query, and `no_tree_index` for callers without one.
+- the handle rewrites `descendants` and `children` of the path tree into index reads at the terminal (`Traversal::indexed`), bodies included, so the builder needs no knowledge of the declaration; `children` of any other tree is refused at run time.
+- vertices found in an index are cached with label and properties but without ancestry; `ancestors` and `nearest` read those vertices' items (`load_placed`).
+- `props` is projected whole into all three indexes (no per-key projection), so every property write costs three index writes.
 
 ### Declared trees
 

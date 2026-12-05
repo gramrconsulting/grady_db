@@ -35,7 +35,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 
 ## The shared test table and namespaces
 
-- All adapter tests share one table, `grady-db-test` (`TABLE` in `tests/common/mod.rs`): string `pk` and `sk`, on demand.
+- All adapter tests share one table, `grady-db-test` (`TABLE` in `tests/common/mod.rs`): string `pk` and `sk`, on demand, with the three GSIs of a path-indexed tree (`subtree`, `labels`, `children`).
 - `emulator/test.sh` deletes that table in the emulator before each run and waits until it is gone.
 - Each test starts with `shared_table(name)`. It creates the table if missing (`ResourceInUseException` counts as success, since tests start in parallel), waits until the table is active (`ensure_table`) and sets the test's namespace. No test deletes the table.
 - A table is `CREATING` right after `CreateTable`; `ensure_table` waits for it.
@@ -46,7 +46,17 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 - `a_batch_read_over_16_mb_returns_every_vertex` exercises the BatchGetItem retry for real: the emulator implements the 16 MB response limit and returns 50 vertices of 390 KB as 43 plus 7 in `UnprocessedKeys`.
 - Provisional (Claude's choice): the table name constant `TABLE`, the helper names `shared_table`, `ensure_table`, `ns`, `key`, the thread-local rather than a context value, namespacing every property key (also non-indexed and edge ones), and the `-` separator.
 
+## Scale runs
+
+`examples/scale.rs` loads one seeded tree (skewed tenants, a 90-deep chain, a parent holding 5% of the vertices) as a closure tree or a path-indexed tree and prints requests and capacity units per load and read; every answer is checked against the tree in memory. It refuses any endpoint but a local one.
+
+- The AWS Emulator holds at most 1,000,000 items and 1 GiB a table (2 GiB in all), with no option to raise it: the closure layout fills that at about 95,000 vertices.
+- DynamoDB Local (`amazon/dynamodb-local`, `-inMemory`) has no such limit and its read units equal the emulator's, but it misreports the write units of transactions; the example computes table write units from the requests there. Its on-disk mode is far too slow for a load.
+- A counting scan is billed per item in the emulator, not per 4 KB, so it gives no byte size.
+
 ## Real DynamoDB
+
+- `path_tree_steps_read_the_indexes_in_dynamodb` reads GSIs right after writing; its first reads wait for the index (`assert_eventually`), the later ones do not, so on real DynamoDB it can fail on index lag.
 
 - `emulator/test-aws.sh <profile> <region>` runs `tests/emulator.rs` against real DynamoDB. It sets `GRADY_DB_REAL_AWS=1`, the only way the tests leave the emulator, creates the on-demand table `grady-db-test` and deletes it afterwards. It costs a little money.
 - Run it before relying on behaviour the emulator might not share. All adapter tests passed on real DynamoDB on 2026-12-04.

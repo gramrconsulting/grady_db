@@ -1,6 +1,6 @@
 # Storage layout
 
-Everything lives in one DynamoDB table with a string partition key `pk` and a string sort key `sk`, and no secondary index. A vertex is one item; an edge is two items, one in each end's partition; declared value indexes and declared trees add key-only items of their own. Every write that touches more than one item is a single DynamoDB transaction, so the items never disagree. The key formats are pure functions in `src/keys.rs`; only `src/dynamodb.rs` turns them into SDK calls.
+Everything lives in one DynamoDB table with a string partition key `pk` and a string sort key `sk`. It has no secondary index, unless one tree is indexed by path: then three GSIs over the vertex items (see [The path-indexed tree](#the-path-indexed-tree)). A vertex is one item; an edge is two items, one in each end's partition; declared value indexes and declared trees add key-only items of their own. Every write that touches more than one item is a single DynamoDB transaction, so the items never disagree. The key formats are pure functions in `src/keys.rs`; only `src/dynamodb.rs` turns them into SDK calls.
 
 ## Items
 
@@ -24,7 +24,9 @@ Every `<id>`, `<source>`, `<target>`, `<ancestor>` and `<descendant>` is escaped
 - `up#<tree>` (S): the vertex's ancestors in that tree, root-most first, each escaped, joined by `#`. Absent when it has no parent.
 - `kids#<tree>` (N): its child count in that tree. Absent until it first has a child, then left at 0 when the last one goes.
 
-`degree`, `revision`, `up#` and `kids#` are bookkeeping, never properties. Items written before these attributes existed read as malformed; there is no migration.
+- `path`, `sub`, `lab`, `kid`, `sib` (S) and `nxt` (N): its place in the path-indexed tree, below.
+
+`degree`, `revision`, `up#`, `kids#` and the path attributes are bookkeeping, never properties. Items written before these attributes existed read as malformed; there is no migration.
 
 ### Values
 
@@ -63,6 +65,33 @@ A float is binary, not a number: DynamoDB reads `1.0` back as `1` and its number
 - All descendants are one query on the partition alone (an empty prefix; DynamoDB refuses an empty key value, so the adapter queries `pk = :pk`).
 - The depth has 3 digits; the 100-operation transaction limit keeps trees far shallower.
 
+### The path-indexed tree
+
+One declared tree of a table may be indexed by path (`PathIndex`) instead of closure items. Its vertices carry these attributes, and no closure item is written for it:
+
+| Attribute | Value | Present |
+|---|---|---|
+| `path` | one component per level below the root: the vertex's ordinal among its parent's children in base 36, led by its digit count in base 36 (`0` is `10`, `36` is `210`) | while it has a parent |
+| `sub` | `S#<root>#<the first partition_depth components of path>` | while it has a parent |
+| `lab` | `L#<root>#<the same components>#<label>` | while it has a parent |
+| `kid` | `K#<parent>` | while it has a parent |
+| `sib` | `<label>#<id>` | while it has a parent |
+| `nxt` | the ordinal its next child gets | once it has had a child |
+
+- No component is a prefix of another, so a path starts with exactly its ancestors' paths. A component is 2 bytes for the first 36 children of a parent and 14 at most.
+- `nxt` only grows: a detached child's ordinal is not given out again, so a path never names two vertices.
+- A vertex `partition_depth` levels below a root and everything under it share `sub` (and `lab` per label); a vertex above that depth has a partition of its own. The root's id is in the key, so two roots never share one.
+
+The table must have three GSIs, each with string keys and projecting `label`, `props` and `path` (`INCLUDE`):
+
+| GSI | Partition key | Sort key | Answers |
+|---|---|---|---|
+| `subtree` | `sub` | `path` | the descendants of a vertex: `begins_with(path, <its path>)` in its partition |
+| `labels` | `lab` | `path` | the same, of one label |
+| `children` | `kid` | `sib` | a vertex's children, of one label with `begins_with(sib, <label>#)` |
+
+`degree`, `revision`, `up#`, `kids#` and `nxt` are not projected, so a write that only moves them writes to no index. A property write rewrites all three index entries, as `props` is projected whole.
+
 ## Escaping
 
 - Labels, property keys and tree names may not contain `#` (`ParseError::ContainsSeparator`). A label prefix query ends in `#` where it names a whole label, so `knows` never matches `knowsx`.
@@ -93,6 +122,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 - Attach (`add_edge` of an edge whose label is in a declared tree): both ends are read first (one BatchGetItem). The child's update sets `up#<tree>` under the condition that it has no `up#<tree>`, no or zero `kids#<tree>`, and its `label` as read (the closure items carry it). The parent's update adds 1 to `kids#<tree>` under the condition that its `up#<tree>` is as read (or absent). One closure item per ancestor of the child, the parent included. Operations: 2 edge items + 2 vertex updates + one per ancestor, so a vertex may be at most 96 levels below its root.
 - Detach (`remove_edge` of the edge through which the child hangs under the parent): the child is read first. The child's update removes `up#<tree>` under the condition that it is as read, the child has no children and its `label` is as read; the parent's update adds -1 to `kids#<tree>`. Its closure items are deleted.
 - Stay (`remove_edge` of a tree-label edge through which the child was read not hanging: added without the tree declared, or the child missing): the child's update is conditioned on `up#<tree>` being as read (absent if none), so an edge attached since the read is not removed from under its child.
+- In the path-indexed tree an attach writes no closure item. The child's update also sets `path`, `sub`, `lab`, `kid` and `sib`; the parent's also adds 1 to `nxt` under the condition that it is as read (absent if it never had a child). 4 operations at any depth; a path over 1,024 bytes is refused before the write (`PathTooLong`). A detach removes the five attributes from the child and leaves the parent's `nxt`.
 - A failed tree condition (a vertex changed since the read) is `Conflict`.
 
 ### How refusals are told apart
@@ -111,5 +141,6 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 | an equality index start | Query `pk = P#... AND begins_with(sk, V#)`, all pages |
 | a range index start | Query `pk = R#...` with `BETWEEN`, `>=` or `<=` on `sk`, all pages |
 | a tree's descendants | Query `pk = T#<tree>#<ancestor>`, with `begins_with(sk, <label>#)` for one label, all pages |
+| descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages; eventually consistent only (a GSI has no consistent read) |
 
 Every adapter read takes a `keys::Read`: `Strong` sets `ConsistentRead` and costs twice the read units of `Eventual`. The handle reads strongly only where a write is computed from the read.

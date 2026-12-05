@@ -67,7 +67,8 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 | `limit(n)` | both | the first n traversers | none |
 | `order(key, Order::Asc \| Order::Desc)` | both, not in a body | stable sort by the property; traversers lacking it dropped | vertex: batch read; edge: none |
 | `ancestors(tree)` | vertex | each ancestor in a declared tree | the start vertices' batch read only |
-| `descendants(tree, label)` | vertex | each descendant, of one vertex label or any | one closure query per distinct vertex, however deep; no vertex read |
+| `descendants(tree, label)` | vertex | each descendant, of one vertex label or any | closure tree: one closure query per distinct vertex, however deep; no vertex read. Path-indexed tree: the starts' batch read, then per distinct vertex one index query at or below the partition depth (above it, one per level down to that depth and one per partition); the vertices found come with label and properties |
+| `children(tree, label)` | vertex | each child in the path-indexed tree, of one vertex label or any; `NotPathIndexed` for another tree | one index query per distinct vertex; the children come with label and properties |
 | `nearest(tree, sub)` | vertex | the vertex itself if `sub` yields something from it, else its nearest ancestor that does; dropped if none | the starts' batch read, then `sub` once over all distinct candidates |
 | `repeat(body)` ... `.times(n)` | vertex | bounded repeats, below | one run of the body per round |
 
@@ -109,7 +110,7 @@ Every repeat has a bound, so there is no unbounded walk. `repeat(body)` returns 
 
 ### Tree steps
 
-`ancestors`, `descendants` and `nearest` need a tree declared when the edges were written (see the README). They take a tree name; an undeclared or misspelled name finds nothing. They jump, so paths record only the vertex reached (`nearest` adds nothing when it stays on the traverser's own vertex). Each traverser gets its own nearest.
+`ancestors`, `descendants`, `children` and `nearest` need a tree declared when the edges were written (see the README). In the tree the handle's `path_index` names, `descendants` and `children` read its GSIs: eventually consistent, and a vertex they find is not read again for its label or properties, only for its ancestors if `ancestors` or `nearest` follows. With the core, call `Traversal::indexed` with the same `PathIndex` before a terminal; without it `descendants` reads closure items, which that tree has none of. They take a tree name; an undeclared or misspelled name finds nothing. They jump, so paths record only the vertex reached (`nearest` adds nothing when it stays on the traverser's own vertex). Each traverser gets its own nearest.
 
 ## Terminals
 
