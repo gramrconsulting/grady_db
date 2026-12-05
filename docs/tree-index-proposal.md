@@ -6,7 +6,8 @@ Status: a proposal with local measurements, not a decision. `docs/design.md` sti
 
 - Today a declared tree is indexed by closure items: one key-only item per (ancestor, descendant) pair.
 - The proposal indexes a tree by an ordinal path on the vertex item, exposed through two GSIs that also project the label and the properties.
-- On a 100,000-vertex tree, loading costs about half the write units and a third of the items, and reading a subtree with its properties costs 40 times fewer read units.
+- On a 100,000-vertex tree, loading costs about half the write units and half the stored entries (table items plus index entries).
+- Reading a subtree with its properties costs 4 to 40 times fewer read units. That gain comes from the properties arriving with the query, not from the path: it is about 4 KB divided by the size of a projected vertex (40 times at 100 bytes, 4 times at 1 KB), and closure items carrying copies of the properties would get it too. What the path itself buys is the write units and the item count.
 - The closure index stays better in one case: few vertices of one label under a large subtree.
 - Latency, throttling, hot partitions and index lag cannot be measured locally and are open.
 
@@ -82,12 +83,25 @@ Status: a proposal with local measurements, not a decision. `docs/design.md` sti
 | Children of that parent | 5,000 | 2,525 units, 51 requests | 72 units, 1 request |
 | Children of the root | 10 | 5.5 units, 2 requests | 0.5 units, 1 request |
 | Descendants of the top of the 90-deep chain | 89 | 45 units, 2 requests | 2.5 units, 2 requests |
-| Rename a vertex (write) | 1 | 2 write units | 3 write units |
+| Rename a vertex (write) | 1 | 2 write units | 3 write units (4 as a transaction) |
 
 - The closure layout pays 0.5 read units per vertex, because a batch read bills each item rounded up to 4 KB. The path layout pays for the bytes read.
 - A label filter is free in the closure layout (the label leads its sort key) and is a filter after the read in the path layout: the whole subtree is paid for. The row with no match shows the worst case.
 - From above the partition depth the path layout needs one request per partition: 127 for the root here.
-- Changing a projected property costs one more write unit per GSI that projects it.
+- `props` is projected whole, so every property write costs one more write unit per GSI. The prototype renames with a plain update; the library's `update_vertex` is a transaction, so the fair figure is 4 against 2.
+
+### The same at about 1 KB of properties per vertex (10,000 vertices, AWS Emulator)
+
+| | Closure | Ordinal path |
+|---|---|---|
+| Load: write units | 277,000 (27.7 a vertex) | 158,193 (15.8 a vertex) |
+| Descendants of the root (9,999) | 5,045 units, 101 requests | 1,240 units, 42 requests |
+| Descendants of the largest tenant (5,514) | 2,782 units, 57 requests | 684 units, 20 requests |
+| Descendants of a vertex at depth 4 (623) | 315 units, 8 requests | 78 units, 2 requests |
+| Children of the parent with 500 children | 253 units, 6 requests | 63 units, 1 request |
+| Rename a vertex | 4 write units | 5 write units |
+
+- The read ratio is 4, against 38 with the 100-byte vertices of the other runs.
 
 ### Ordinal path at 1,000,000 vertices
 
@@ -96,7 +110,7 @@ Only the path layout was loaded at this size: the closure layout would be about 
 | | Ordinal path, measured | Closure, extrapolated |
 |---|---|---|
 | Load: requests | 2,999,998 | 3,000,000 |
-| Load: write units | 11.0 to 13.0 million | about 24 million |
+| Load: write units | 13.0 million as DynamoDB Local bills the index writes; 11.0 million derived with the AWS Emulator's rule | about 24 million |
 | Table items | 2,999,998 | about 10.5 million |
 | Descendants of the root (999,999) | 12,807 read units, 1,198 requests | about 505,000 read units, about 10,040 requests |
 | Descendants of the largest tenant (94,446) | 1,190 units, 38 requests | about 47,700 units, about 950 requests |
@@ -124,6 +138,20 @@ Only the path layout was loaded at this size: the closure layout would be about 
 - The caller's table must have the GSIs; today the library needs only `pk` and `sk`.
 - Moving a subtree stays out: every descendant's path changes. It is one write per descendant, where the closure needs one per (ancestor, descendant) pair.
 - By-label reads under a large subtree get dearer unless a second ordering leads with the label.
+- Concurrent attaches under one parent: the prototype's `nxt = <read>` condition fails every concurrent sibling attach, where the closure layout has no such condition on the parent. The harness attaches siblings one after another, so neither layout shows a conflict. The fix is to take the ordinal first with an atomic counter update (one more request and write unit; gaps in the ordinals are harmless).
+
+## Alternatives considered
+
+| Alternative | Verdict | Why |
+|---|---|---|
+| Closure items carrying copies of declared properties | Viable, not measured | The same read gain with strong consistency and no GSI; a change to a covered property rewrites one closure item per ancestor in its transaction, and the write units and item count of the closure stay. |
+| Full ids in the path instead of ordinals | Rejected | Depth times id length can pass the 1,024-byte sort key, since ids are any text. |
+| One partition per root for the subtree GSI | Rejected | Every tenant in one partition. DynamoDB can split one partition key's items by sort key when the table has no LSI (developer guide, "Burst and adaptive capacity"; AWS Database Blog, "Scaling DynamoDB: how partitions, hot keys, and split for heat impact performance"), but when and how is an implementation detail, so the design does not rely on it. |
+| LSI | Rejected | It caps one partition key's items at 10 GB, stops DynamoDB splitting them, must exist at table creation, and cannot return vertex properties from a closure or edge partition. |
+| Separate tables per index, as Datomic's sort orders | No gain | DynamoDB places items by the hash of the partition key, so key prefixes in one table behave like separate tables; the item families already are those sort orders. |
+| Datomic-style packed, immutable segments | Rejected for the core | Cheap reads, but they need a single writer or a background indexer and a warm cache, which the settled decisions rule out. |
+| Reachability labels for general graphs (2-hop, GRAIL) | Later, opt-in | Constant-time reachability, costly to maintain under writes; fits a mostly static graph rebuilt in batch. |
+| Vector index | Only as a start step | Nearest-neighbour search is approximate and billed per GB searched; tree and reachability questions need exact answers. |
 
 ## Open questions
 
