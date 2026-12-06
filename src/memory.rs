@@ -196,21 +196,29 @@ impl Memory {
     }
 
     fn update_vertex(&self, write: VertexUpdate) -> Result<(), StoreError> {
-        transaction(1 + write.delete.len() + write.put.len())?;
+        transaction(1 + write.membership.len() + write.delete.len() + write.put.len())?;
         let mut items = self.items();
-        let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
+        let Some(Item::Vertex(read)) = items.get(&write.key) else {
             return Err(StoreError::Missing(write.key));
         };
-        if record.revision != write.revision || record.born != write.born {
+        if read.revision != write.revision || read.born != write.born {
             return Err(StoreError::Conflict);
         }
-        for (name, value) in write.changes {
-            match value {
-                Some(value) => record.properties.insert(name, value),
-                None => record.properties.remove(&name),
-            };
+        let member = |k| matches!(items.get(k), Some(Item::Membership { .. }));
+        if let Some(missing) = write.membership.iter().find(|k| !member(k)) {
+            // Not Conflict: the vertex is as read, so a retry would fail alike.
+            return Err(StoreError::Other(format!(
+                "membership item {missing:?} is missing"
+            )));
         }
-        record.revision += 1;
+        let vertex = record(&mut items, &write.key);
+        changed(&mut vertex.properties, &write.changes);
+        vertex.revision += 1;
+        for k in &write.membership {
+            if let Some(Item::Membership { properties, .. }) = items.get_mut(k) {
+                changed(properties, &write.changes);
+            }
+        }
         for k in write.delete {
             items.remove(&k);
         }
@@ -319,12 +327,7 @@ impl Memory {
         }
         for k in &write.keys {
             if let Some(Item::Edge(properties, _)) = items.get_mut(k) {
-                for (name, value) in &write.changes {
-                    match value {
-                        Some(value) => properties.insert(name.clone(), value.clone()),
-                        None => properties.remove(name),
-                    };
-                }
+                changed(properties, &write.changes);
             }
         }
         Ok(())
@@ -471,6 +474,16 @@ fn reindexed(
         if let Some(Item::Edge(_, slot)) = items.get_mut(&key) {
             *slot = keys;
         }
+    }
+}
+
+/// Sets (`Some`) or removes (`None`) each changed property.
+fn changed(properties: &mut BTreeMap<String, Value>, changes: &BTreeMap<String, Option<Value>>) {
+    for (name, value) in changes {
+        match value {
+            Some(value) => properties.insert(name.clone(), value.clone()),
+            None => properties.remove(name),
+        };
     }
 }
 

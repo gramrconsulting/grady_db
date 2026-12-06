@@ -1569,6 +1569,80 @@ mod tests {
         }
     }
 
+    /// Given r, and c named C aged 1, in a path tree with name indexed, c attached under r
+    /// When c's name is set to D and her age removed, then her name removed
+    /// Then her membership item's copy holds name D alone, then nothing, its label and keys
+    /// unchanged; the first update is 4 operations: the vertex, the membership item, the old
+    /// and the new name item.
+    #[tokio::test]
+    async fn an_update_rewrites_the_membership_copy() {
+        let memory = Memory::new();
+        let g = Graph {
+            storage: memory.storage(),
+            indexes: Indexes::from([(key("name"), crate::domain::IndexKind::Equality)]),
+            ..pathed(0)
+        };
+        g.add_vertex("r", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let named = [("name", Value::from("C")), ("age", Value::Int(1))];
+        g.add_vertex("c", "node", named).await.unwrap();
+        g.add_edge("r", "has", "c", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let member = crate::keys::membership_key(&tree("org"), &v("c"));
+        let copy = || match memory.items().get(&member).cloned() {
+            Some(crate::memory::Item::Membership {
+                label,
+                properties,
+                keys,
+            }) => (label, properties, keys),
+            other => panic!("no membership item: {other:?}"),
+        };
+        let (label, _, keys) = copy();
+        let changes = BTreeMap::from([(key("name"), Some(Value::from("D"))), (key("age"), None)]);
+
+        logic::update_vertex(
+            &v("c"),
+            &changes,
+            &g.indexes,
+            |k| (g.storage.get_vertex)((k, Read::Strong)),
+            |w| {
+                let operations = 1 + w.membership.len() + w.delete.len() + w.put.len();
+                assert_eq!(operations, 4);
+                (g.storage.update_vertex)(w)
+            },
+        )
+        .await
+        .unwrap();
+        let d = BTreeMap::from([("name".to_owned(), Value::from("D"))]);
+        assert_eq!(copy(), (label.clone(), d, keys.clone()));
+        g.update_vertex("c", [("name", None)]).await.unwrap();
+        assert_eq!(copy(), (label, BTreeMap::new(), keys));
+    }
+
+    /// Given c attached under r in a path tree, its membership item lost
+    /// When c is updated
+    /// Then it is refused as a storage error, not a missing vertex; c keeps its properties and
+    /// no membership item is made.
+    #[tokio::test]
+    async fn an_update_does_not_recreate_a_lost_membership_item() {
+        let memory = Memory::new();
+        let g = Graph {
+            storage: memory.storage(),
+            ..pathed(0)
+        };
+        grown(&g, &[("r", "c")]).await;
+        let member = crate::keys::membership_key(&tree("org"), &v("c"));
+        memory.items().remove(&member);
+
+        let got = g.update_vertex("c", [("name", Some("C".into()))]).await;
+        assert!(matches!(got, Err(GraphError::Storage(_))), "{got:?}");
+        let c = g.get_vertex("c").await.unwrap().unwrap();
+        assert_eq!(c.properties, Properties::new());
+        assert_eq!(memory.items().get(&member), None);
+    }
+
     async fn revision_of(g: &Graph, id: &str) -> u64 {
         let key = crate::keys::vertex_key(&v(id));
         let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
