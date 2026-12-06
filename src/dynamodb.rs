@@ -482,9 +482,6 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
             .map_err(other)?;
         items.push(TransactWriteItem::builder().put(put).build());
     }
-    for key in write.attach.iter().flat_map(|a| &a.closure) {
-        items.push(put_key(table, key.clone())?);
-    }
     for a in &write.attach {
         if let Some(index) = &a.index {
             items.push(membership_put(table, &a.label, index)?);
@@ -662,13 +659,7 @@ pub async fn delete_edge(
             None,
         )?);
     }
-    let closure = write.detach.iter().flat_map(|d| &d.closure);
-    for key in closure.chain(
-        write
-            .detach
-            .iter()
-            .flat_map(|d| d.membership.as_ref().map(|m| &m.key)),
-    ) {
+    for key in (write.detach.iter()).flat_map(|d| d.membership.as_ref().map(|m| &m.key)) {
         items.push(delete_key(table, key.clone())?);
     }
     for (key, keys) in write

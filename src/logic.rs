@@ -12,7 +12,7 @@ use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
     IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Record, Reindex, Stay,
     TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
-    closure_key, edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
+    edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
     label_partition, membership_key, range_key, subtree_partition, vertex_from_membership_key,
     vertex_key,
 };
@@ -525,11 +525,11 @@ where
         Some(index) => Some(indexed_edge(index, edge, &read, &attach)?),
         None => None,
     };
-    // The two edge items and two vertex updates, plus one closure item per ancestor or the
+    // The two edge items and two vertex updates, plus the
     // membership item; the child's out-edges given keys fill the rest, and those beyond follow.
     let operations = 4 + attach
         .iter()
-        .map(|a| a.closure.len() + usize::from(a.index.is_some()))
+        .map(|a| usize::from(a.index.is_some()))
         .sum::<usize>();
     if !attach.is_empty() && operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
@@ -613,10 +613,10 @@ where
         true => (Vec::new(), Vec::new()),
         false => detaching(edge, &roles, indexes, get_vertices_fn, &query_edges_fn).await?,
     };
-    // As in an attach; a detach deletes no closure item beyond those the attach wrote.
+    // As in an attach.
     let operations = 4 + detach
         .iter()
-        .map(|d| d.closure.len() + usize::from(d.membership.is_some()))
+        .map(|d| usize::from(d.membership.is_some()))
         .sum::<usize>();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
@@ -868,17 +868,12 @@ where
             }
             None => (None, None),
         };
-        let closure = match index {
-            Some(_) => Vec::new(),
-            None => closure_items(tree, &ancestors, &label, child),
-        };
         attach.push(Attach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
             child: vertex_key(child),
             label: label.as_str().to_owned(),
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
-            closure,
             index,
             reindex,
         });
@@ -1127,19 +1122,6 @@ fn settled(result: Result<bool, StoreError>) -> Result<(), GraphError> {
     }
 }
 
-/// The closure items recording `child`, labelled `label`, below each of its `ancestors`.
-fn closure_items(
-    tree: &TreeName,
-    ancestors: &[VertexId],
-    label: &Label,
-    child: &VertexId,
-) -> Vec<Key> {
-    let depth = ancestors.len();
-    (ancestors.iter().enumerate())
-        .map(|(i, ancestor)| closure_key(tree, ancestor, label, depth - i, child))
-        .collect()
-}
-
 /// The detachments of the children in `roles` that hang under their parent through this edge,
 /// and the stays of those that do not, from one read of the children; refused if a child to
 /// detach has children.
@@ -1209,10 +1191,6 @@ where
             parent: vertex_key(parent),
             child: vertex_key(child),
             label: label.as_str().to_owned(),
-            closure: match membership {
-                Some(_) => Vec::new(),
-                None => closure_items(tree, &ancestors, &label, child),
-            },
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             membership,
             reindex,

@@ -1336,9 +1336,9 @@ mod tests {
     /// Given a path-indexed tree with one partition per child of a root
     /// When a, then b and c under a, then d under b are attached
     /// Then each child's path is its parent's plus its own ULID (the memory's 0, 1, 2 in turn),
-    /// a child of the root and all below it share its partition, and no closure item is written.
+    /// a child of the root and all below it share its partition.
     #[tokio::test]
-    async fn an_attach_in_a_path_tree_writes_index_keys_and_no_closure_item() {
+    async fn an_attach_in_a_path_tree_writes_index_keys() {
         let memory = Memory::new();
         let g = pathed_over(&memory, 1);
         grown(&g, &[("a", "b"), ("a", "c"), ("b", "d")]).await;
@@ -1379,8 +1379,6 @@ mod tests {
                 "node#d"
             ]
         );
-        let closure = crate::keys::closure_prefix(&TreeName::parse("org").unwrap(), &v("a"), None);
-        assert_eq!((g.storage.query_prefix)(closure).await, Ok(Vec::new()));
         let above_d = Traversal::v([v("d")]).ancestors(TreeName::parse("org").unwrap());
         assert_eq!(core_ids(&g, &above_d).await, [v("a"), v("b")]);
     }

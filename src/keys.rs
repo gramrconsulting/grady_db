@@ -6,7 +6,6 @@
 //! - Range:    pk = `R#<property key>#<S|I|F>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
-//! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
 //! - Membership: pk = `V#<id>`, sk = `T#<tree>`, per path-indexed tree a vertex is attached in
 //! - An out-edge of a label a path index declares, from a source in that index's tree,
 //!   also carries `lblx` = `E#<tree>#<head>#<edge label>` and `tpth` = the source's path
@@ -162,10 +161,10 @@ pub struct EdgeWrite {
 }
 
 /// Part of an edge write: `child` goes under `parent` in `tree`. The child still has no
-/// parent and no children there and is still labelled `label` (its closure items carry it),
-/// and the parent's ancestors are still `ancestors` less its last, the parent itself; then the
-/// child's ancestors become `ancestors`, the parent counts one child more, and the `closure`
-/// items are written. Both vertices are `degree` keys.
+/// parent and no children there and is still labelled `label` (its membership item carries
+/// it), and the parent's ancestors are still `ancestors` less its last, the parent itself;
+/// then the child's ancestors become `ancestors` and the parent counts one child more. Both
+/// vertices are `degree` keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attach {
     pub tree: String,
@@ -173,8 +172,7 @@ pub struct Attach {
     pub child: Key,
     pub label: String,
     pub ancestors: Vec<String>,
-    pub closure: Vec<Key>,
-    /// Set in the path-indexed tree, which has no closure items.
+    /// Set in the path-indexed tree.
     pub index: Option<Indexed>,
     /// Set in the path-indexed tree when its index declares edge labels.
     pub reindex: Option<Reindex>,
@@ -200,8 +198,7 @@ pub struct EdgeDelete {
 
 /// Part of an edge delete: `child` leaves `parent` in `tree`. The child's ancestors are still
 /// `ancestors` (the parent last), it has no children there and is still labelled `label`; then
-/// its ancestors go, the parent counts one child less, and the `closure` items go. Both
-/// vertices are `degree` keys.
+/// its ancestors go and the parent counts one child less. Both vertices are `degree` keys.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detach {
     pub tree: String,
@@ -209,7 +206,6 @@ pub struct Detach {
     pub child: Key,
     pub label: String,
     pub ancestors: Vec<String>,
-    pub closure: Vec<Key>,
     /// Set in the path-indexed tree: the child's membership item and path go too.
     pub membership: Option<Membership>,
     /// Set in the path-indexed tree when its index declares edge labels.
@@ -554,40 +550,6 @@ pub fn edge_from_key(direction: Direction, key: &Key) -> Option<Edge> {
     })
 }
 
-fn closure_partition(tree: &TreeName, ancestor: &VertexId) -> String {
-    format!("T{SEP}{}{SEP}{}", tree.as_str(), escape(ancestor.as_str()))
-}
-
-/// The item recording that `descendant`, labelled `label`, lies `depth` levels below
-/// `ancestor` in `tree`. The depth is fixed-width, so a label's descendants sort by depth;
-/// a tree is far less than 1,000 levels deep (a transaction holds at most 100 operations).
-pub fn closure_key(
-    tree: &TreeName,
-    ancestor: &VertexId,
-    label: &Label,
-    depth: usize,
-    descendant: &VertexId,
-) -> Key {
-    Key {
-        pk: closure_partition(tree, ancestor),
-        sk: format!(
-            "{}{SEP}{depth:03}{SEP}{}",
-            label.as_str(),
-            escape(descendant.as_str())
-        ),
-    }
-}
-
-/// Partition and sort-key prefix matching `ancestor`'s descendants in `tree`, of one vertex
-/// label or all (an empty prefix: the whole partition).
-pub fn closure_prefix(tree: &TreeName, ancestor: &VertexId, label: Option<&Label>) -> Key {
-    Key {
-        pk: closure_partition(tree, ancestor),
-        // The trailing separator stops label `site` from matching `sitex`.
-        sk: label.map_or_else(String::new, |l| format!("{}{SEP}", l.as_str())),
-    }
-}
-
 /// One of the three indexes over the vertices of the path-indexed tree, or the out-edges of
 /// declared labels in the `labels` index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -743,19 +705,6 @@ pub fn vertex_from_key(key: &Key) -> Option<VertexId> {
 pub fn vertex_from_membership_key(key: &Key) -> Option<VertexId> {
     TreeName::parse(key.sk.strip_prefix("T#")?).ok()?;
     id_of(key.pk.strip_prefix("V#")?)
-}
-
-/// The descendant a closure item records; `None` if the key is not a closure key.
-pub fn descendant_from_closure_key(key: &Key) -> Option<VertexId> {
-    key.pk.strip_prefix("T#")?;
-    let mut parts = key.sk.split(SEP);
-    Label::parse(parts.next()?).ok()?;
-    let depth = parts.next()?;
-    if depth.len() != 3 || !depth.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let descendant = id_of(parts.next()?)?;
-    parts.next().is_none().then_some(descendant)
 }
 
 #[cfg(test)]
@@ -1133,55 +1082,6 @@ mod tests {
         TreeName::parse("org").unwrap()
     }
 
-    #[test]
-    fn a_closure_item_is_keyed_by_tree_and_ancestor_then_label_depth_and_descendant() {
-        let (acme, kim) = (
-            VertexId::parse("acme").unwrap(),
-            VertexId::parse("kim").unwrap(),
-        );
-        let site = Label::parse("site").unwrap();
-        let item = closure_key(&tree(), &acme, &site, 2, &kim);
-        assert_eq!(item, key("T#org#acme", "site#002#kim"));
-        assert_eq!(descendant_from_closure_key(&item), Some(kim));
-    }
-
-    /// Given descendants of acme labelled site, sitex and sit, and a descendant of acmex, when
-    /// the closure prefixes of acme are built, then the label prefix matches exactly the site
-    /// items, and the unlabelled one every item of acme's partition but none of acmex's.
-    #[test]
-    fn a_closure_prefix_matches_exactly_its_ancestor_and_label() {
-        let id = |s: &str| VertexId::parse(s).unwrap();
-        let l = |s: &str| Label::parse(s).unwrap();
-        let items = [
-            closure_key(&tree(), &id("acme"), &l("site"), 1, &id("a")),
-            closure_key(&tree(), &id("acme"), &l("site"), 12, &id("b")),
-            closure_key(&tree(), &id("acme"), &l("sitex"), 1, &id("c")),
-            closure_key(&tree(), &id("acme"), &l("sit"), 1, &id("d")),
-            closure_key(&tree(), &id("acmex"), &l("site"), 1, &id("e")),
-            closure_key(
-                &TreeName::parse("meters").unwrap(),
-                &id("acme"),
-                &l("site"),
-                1,
-                &id("f"),
-            ),
-        ];
-        let under = |prefix: Key| {
-            let found = items
-                .iter()
-                .filter(|k| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk));
-            found
-                .filter_map(descendant_from_closure_key)
-                .collect::<Vec<_>>()
-        };
-        let sites = closure_prefix(&tree(), &id("acme"), Some(&l("site")));
-        assert_eq!(sites, key("T#org#acme", "site#"));
-        assert_eq!(under(sites), [id("a"), id("b")]);
-        let all = closure_prefix(&tree(), &id("acme"), None);
-        assert_eq!(all, key("T#org#acme", ""));
-        assert_eq!(under(all), [id("a"), id("b"), id("c"), id("d")]);
-    }
-
     /// Given a stored path of two ordinal components of an earlier layout, `13` and `214`
     /// Then it parses, and so does a child's path below it by a ULID; only a non-empty sequence
     /// of components parses as a path.
@@ -1285,42 +1185,6 @@ mod tests {
         assert_eq!(keys.len(), 4 * pairs.len());
     }
 
-    /// Given descendants of one label at depths 96, 10, 2 and 1, with ids running against
-    /// depth, when their closure items are sorted by sort key, then they come nearest first.
-    #[test]
-    fn closure_items_of_a_label_sort_by_depth() {
-        let acme = VertexId::parse("acme").unwrap();
-        let site = Label::parse("site").unwrap();
-        let mut keys: Vec<Key> = [(96, "a"), (10, "b"), (2, "c"), (1, "d")]
-            .map(|(depth, id)| {
-                closure_key(&tree(), &acme, &site, depth, &VertexId::parse(id).unwrap())
-            })
-            .into();
-        keys.sort();
-        let ids: Vec<VertexId> = keys
-            .iter()
-            .filter_map(descendant_from_closure_key)
-            .collect();
-        assert_eq!(
-            ids,
-            ["d", "c", "b", "a"].map(|s| VertexId::parse(s).unwrap())
-        );
-    }
-
-    #[test]
-    fn a_key_that_is_not_a_closure_key_records_no_descendant() {
-        for (pk, sk) in [
-            ("V#acme", "site#001#kim"),
-            ("T#org#acme", "site#01#kim"),
-            ("T#org#acme", "site#0x1#kim"),
-            ("T#org#acme", "site#001"),
-            ("T#org#acme", "site#001#kim#x"),
-            ("T#org#acme", "#001#kim"),
-        ] {
-            assert_eq!(descendant_from_closure_key(&key(pk, sk)), None, "{pk} {sk}");
-        }
-    }
-
     /// Vertex ids built to break a key: the escape character and escapes, NUL, `|`, ids that
     /// are prefixes of one another or look like other keys, and a long one.
     fn hostile_ids() -> Vec<VertexId> {
@@ -1416,9 +1280,9 @@ mod tests {
                     let item = edge_key(direction, &e);
                     assert_eq!(edge_from_key(direction, &item), Some(e.clone()));
                 }
-                let closure = closure_key(&tree(), a, &knows, 7, b);
-                assert_eq!(descendant_from_closure_key(&closure), Some(b.clone()));
             }
+            let member = membership_key(&tree(), a);
+            assert_eq!(vertex_from_membership_key(&member).as_ref(), Some(a));
             for value in [Value::Int(-1), Value::Str("a#b".into())] {
                 let index = index_key(&age(), &value, a).unwrap();
                 assert_eq!(vertex_from_index_key(&index).as_ref(), Some(a));
@@ -1438,23 +1302,26 @@ mod tests {
         );
     }
 
-    /// Given hostile ids, then no two share a vertex or closure partition, and no vertex item,
-    /// whatever its id looks like, decodes as an edge or matches an edge prefix.
+    /// Given hostile ids, then no two share a vertex partition or membership key, and no vertex
+    /// or membership item, whatever its id looks like, decodes as an edge or matches an edge
+    /// prefix.
     #[test]
     fn hostile_ids_keep_their_partitions_apart() {
         let ids = hostile_ids();
         let vertices: std::collections::BTreeSet<String> =
             ids.iter().map(|id| vertex_key(id).pk).collect();
         assert_eq!(vertices.len(), ids.len());
-        let closures: std::collections::BTreeSet<String> = (ids.iter())
-            .map(|id| closure_prefix(&tree(), id, None).pk)
-            .collect();
-        assert_eq!(closures.len(), ids.len());
+        let members: std::collections::BTreeSet<Key> =
+            ids.iter().map(|id| membership_key(&tree(), id)).collect();
+        assert_eq!(members.len(), ids.len());
         for id in &ids {
             for direction in [Direction::Out, Direction::In] {
-                assert_eq!(edge_from_key(direction, &vertex_key(id)), None);
-                let prefix = edge_prefix(direction, id, None);
-                assert!(!vertex_key(id).sk.starts_with(&prefix.sk));
+                let member = membership_key(&tree(), id);
+                for item in [vertex_key(id), member] {
+                    assert_eq!(edge_from_key(direction, &item), None);
+                    let prefix = edge_prefix(direction, id, None);
+                    assert!(!item.sk.starts_with(&prefix.sk));
+                }
             }
         }
     }

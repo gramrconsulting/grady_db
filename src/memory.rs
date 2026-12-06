@@ -31,7 +31,6 @@ pub(crate) enum Item {
     /// Its properties, and on an out-edge item of a declared label its keys in the labels index.
     Edge(BTreeMap<String, Value>, Option<EdgeIndexKeys>),
     Index,
-    Closure,
     /// A vertex's place in the path-indexed tree, with copies of its label and properties.
     Membership {
         label: String,
@@ -251,7 +250,7 @@ impl Memory {
     fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
         let attached = |a: &Attach| {
             let reindexed = a.reindex.as_ref().map_or(0, |r| r.edges.len());
-            a.closure.len() + usize::from(a.index.is_some()) + reindexed
+            usize::from(a.index.is_some()) + reindexed
         };
         transaction(write.degree.len() + 2 + write.attach.iter().map(attached).sum::<usize>())?;
         let mut items = self.items();
@@ -324,7 +323,6 @@ impl Memory {
                 items.insert(i.membership, member);
             }
             reindexed(&mut items, a.reindex.into_iter().flat_map(|r| r.edges));
-            items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
         }
         Ok(())
     }
@@ -346,7 +344,7 @@ impl Memory {
     fn delete_edge(&self, write: EdgeDelete) -> Result<(), StoreError> {
         let detached = |d: &Detach| {
             let reindexed = d.reindex.as_ref().map_or(0, |r| r.edges.len());
-            d.closure.len() + usize::from(d.membership.is_some()) + reindexed
+            usize::from(d.membership.is_some()) + reindexed
         };
         let detach = write.detach.iter().map(detached).sum::<usize>();
         transaction(write.degree.len() + write.delete.len() + detach)?;
@@ -412,9 +410,6 @@ impl Memory {
             reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));
             let parent = &mut record(&mut items, &d.parent).trees;
             parent.entry(d.tree).or_default().children -= 1;
-            for k in d.closure {
-                items.remove(&k);
-            }
         }
         Ok(())
     }

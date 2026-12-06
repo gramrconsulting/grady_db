@@ -25,9 +25,9 @@ use crate::domain::{
 };
 use crate::keys::{
     EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
-    children_partition, children_prefix, closure_prefix, descendant_from_closure_key, edge_key,
-    edge_label_prefix, edge_partition, edge_prefix, index_prefix, label_partition, range_of,
-    subtree_partition, vertex_from_index_key, vertex_from_membership_key, vertex_from_range_key,
+    children_partition, children_prefix, edge_key, edge_label_prefix, edge_partition, edge_prefix,
+    index_prefix, label_partition, range_of, subtree_partition, vertex_from_index_key,
+    vertex_from_membership_key, vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -667,8 +667,8 @@ impl<At> Traversal<At> {
 
 impl<At> Traversal<At> {
     /// This traversal with the tree steps of each tree `trees` declares set to read its
-    /// indexes. In any other tree `descendants` reads closure items, of which a declared tree
-    /// has none, and `children` and `subtree_out_e` are refused.
+    /// indexes. In any other tree `descendants` yields nothing, as no vertex is attached there,
+    /// and `children` and `subtree_out_e` are refused.
     pub fn indexed(mut self, trees: &Trees) -> Self {
         // shortcut: the trees as PathIndexes, until the internals take the trees alone.
         let indexes = &PathIndexes::from(trees);
@@ -901,9 +901,9 @@ impl Traversal {
     }
 
     /// Moves each traverser to each descendant of its vertex in the declared tree `tree`, of
-    /// the vertex label `label` or of any: one query of the tree's closure items per distinct
-    /// vertex, however deep the subtree, and no vertex read. The path records only the
-    /// descendant reached.
+    /// the vertex label `label` or of any, read from the tree's path index (see
+    /// [`Traversal::indexed`]) with their labels and properties, eventually consistent. The path
+    /// records only the descendant reached.
     pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
         self.then(Step::Descendants(tree, label))
     }
@@ -1558,38 +1558,6 @@ where
     Ok(reached)
 }
 
-/// Each traverser replaced by the descendants of its vertex in `tree`, of `label` or any. Each
-/// distinct vertex is queried once, however many traversers sit on it.
-async fn descend<Q, QF>(
-    frontier: &[(VertexId, Path)],
-    tree: &TreeName,
-    label: Option<&Label>,
-    query_prefix_fn: &Q,
-) -> Result<Vec<(VertexId, Path)>, GraphError>
-where
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
-{
-    let vertices = distinct(frontier.iter().map(|(id, _)| id));
-    let found: HashMap<&VertexId, Vec<VertexId>> = bounded(vertices, |vertex| async move {
-        let prefix = closure_prefix(tree, vertex, label);
-        let keys = query_prefix_fn(prefix).await.map_err(storage)?;
-        let descendants = (keys.into_iter())
-            .map(|k| descendant_from_closure_key(&k).ok_or(GraphError::CorruptKey(k)))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, GraphError>((vertex, descendants))
-    })
-    .await?
-    .into_iter()
-    .collect();
-    let mut reached = Vec::new();
-    for (id, path) in frontier {
-        let reach = |d: &VertexId| (d.clone(), visit(path, || Element::Vertex(d.clone())));
-        reached.extend(found[id].iter().map(reach));
-    }
-    Ok(reached)
-}
-
 /// The label and properties of each traverser's element, in order; a vertex that does not
 /// exist is left out. Vertices are read through the cache, edges carry their own.
 async fn described<G, GF>(
@@ -1693,8 +1661,8 @@ where
             query_edges_fn,
             get_vertices_fn,
             get_edges_fn,
-            query_prefix_fn,
             query_index_fn,
+            ..
         } = *self;
         use Frontier::{Edges, Vertices};
         if frontier.is_empty() {
@@ -1824,9 +1792,8 @@ where
                 };
                 Vertices(ids.into_iter().zip(chains).filter_map(nearest).collect())
             }
-            (Step::Descendants(tree, label), Vertices(ids)) => {
-                Vertices(descend(&ids, tree, label.as_ref(), query_prefix_fn).await?)
-            }
+            // No tree declared: nothing is attached there.
+            (Step::Descendants(..), Vertices(_)) => Vertices(Vec::new()),
             (Step::PathDescendants(depth, tree, label), Vertices(ids)) => {
                 let (depth, label) = (*depth, label.as_ref());
                 // A start at the partition depth heads a partition: that is read whole beside the
