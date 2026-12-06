@@ -742,6 +742,12 @@ pub fn vertex_from_key(key: &Key) -> Option<VertexId> {
     id_of(key.pk.strip_prefix("V#")?)
 }
 
+/// The vertex a membership key belongs to; `None` if the key is not a membership key.
+pub fn vertex_from_membership_key(key: &Key) -> Option<VertexId> {
+    TreeName::parse(key.sk.strip_prefix("T#")?).ok()?;
+    id_of(key.pk.strip_prefix("V#")?)
+}
+
 /// The descendant a closure item records; `None` if the key is not a closure key.
 pub fn descendant_from_closure_key(key: &Key) -> Option<VertexId> {
     key.pk.strip_prefix("T#")?;
@@ -859,6 +865,27 @@ mod tests {
                     .sk
                     .starts_with(&edge_prefix(direction, &alice, None).sk)
             );
+        }
+    }
+
+    /// Given membership keys, then each names its vertex, unescaped; a vertex key, an edge key
+    /// and a membership key with no tree name none.
+    #[test]
+    fn a_membership_key_names_its_vertex() {
+        let org = TreeName::parse("org").unwrap();
+        for id in ["alice", "a#b", "%23"] {
+            let id = VertexId::parse(id).unwrap();
+            assert_eq!(
+                vertex_from_membership_key(&membership_key(&org, &id)),
+                Some(id)
+            );
+        }
+        for (pk, sk) in [
+            ("V#alice", "V"),
+            ("V#alice", "O#knows#bob"),
+            ("V#alice", "T#"),
+        ] {
+            assert_eq!(vertex_from_membership_key(&key(pk, sk)), None);
         }
     }
 
