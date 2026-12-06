@@ -244,8 +244,8 @@ When some edges form a hierarchy (site, building, meter, sensor), declare them a
 | Descendants | one query with the vertices' labels and properties |
 | Children | `children`: one query with labels and properties |
 | Consistency of those reads | eventually consistent only (GSIs) |
-| Attach | 5 operations at any depth, at most about 37 levels (the 1,024-byte path) |
-| Load, 10,000 vertices* | 14.0 write units a vertex |
+| Attach | 5 operations at any depth plus the parent's count (one UpdateItem); 512 levels of 2-byte components, at worst 204 (the 1,024-byte path) |
+| Load, 10,000 vertices* | 15.0 write units a vertex (14.0 measured, plus the parent's count) |
 | Subtree of 5,488 vertices* | 240 read units, 19 requests |
 | A property write | one transaction: the vertex item and each of its membership items; 7 write units for a vertex in one tree* |
 | Several hierarchies over the same vertices | yes, one declaration and one membership item each |
@@ -322,7 +322,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and `children` (`prnt`, `chld`). See [docs/storage-layout.md](docs/storage-layout.md). [docs/one-graph.html](docs/one-graph.html) draws an example table and its GSIs.
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item.
-- An attach is 5 operations at any depth (two edge items, two vertex updates, the membership item), so the depth limit is the path: 1,024 bytes (`PathTooLong`), 27 bytes a level, so about 37 levels.
+- An attach is 5 operations at any depth (two edge items, two vertex updates, the membership item) and, before them, one UpdateItem counting the parent's children (`nxt#<tree>`): one more request and write unit. The depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level for a parent's first 35 children, at most 5 bytes up to about 1.68 million, so 512 levels down to 204 at worst.
 - The vertex item is in no GSI: its counters (`dgr`, `chldn#`) and a vertex outside every tree are written once. A property write updates the vertex and each of its membership items in one transaction.
 - `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
   - From a vertex at that depth, `descendants` is one round trip: the vertex's read and the query of its partition run together.
@@ -600,7 +600,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | `add_vertex` | 1 write (a transaction if the vertex has index items) |
 | `update_vertex` | 1 strongly consistent read + 1 write (a transaction if index items change; none if no value changes) |
 | `delete_vertex` | 1 strongly consistent read + 1 write (a transaction if the vertex has index items) |
-| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges |
+| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach adds 1 UpdateItem per tree (the parent's count); an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges |
 | `update_edge` | 1 transaction, no read |
 | `logic::edges` | 1 query (all pages) |
 
@@ -628,7 +628,7 @@ Write amplification:
 
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
 - **Item size per tree.** A membership item copies the vertex's properties, so a vertex near DynamoDB's 400 KB item limit cannot be attached (the membership put fails as `GraphError::Storage`).
-- **Tree depth.** A tree is limited by its 1,024-byte path (`PathTooLong`): 27 bytes a level (a ULID led by its length), so about 37 levels; levels attached before ULIDs took 2 to 14 bytes and leave more room below them.
+- **Tree depth.** A tree is limited by its 1,024-byte path (`PathTooLong`): a level takes 2 to 5 bytes (the ordinal among its parent's children, led by its digit count) up to about 1.68 million children of one parent, so 512 levels at best and 204 at worst; levels attached with ULIDs took 27 bytes and leave less room below them.
 - **Transaction size.** A vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. An update is also refused before its read when its changed keys could need more than 100 operations (2 per declared index kind each), even if the values turn out unchanged. There are no cascading deletes: a vertex with edges cannot be deleted until they are removed.
 - **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
