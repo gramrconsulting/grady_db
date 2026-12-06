@@ -156,14 +156,7 @@ const DEGREE: &str = "dgr";
 const REVISION: &str = "rev";
 const BORN: &str = "crtd";
 
-/// A creation stamp no other vertex item gets: the time and a random number.
-fn stamp() -> String {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    let nanos = since.map_or(0, |d| d.as_nanos());
-    format!("{nanos:x}-{:016x}", RandomState::new().hash_one(()))
-}
-
-/// A ULID no other path component gets: the time and 80 random bits.
+/// A ULID no other path component or creation stamp gets: the time and 80 random bits.
 pub fn ulid() -> Ulid {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let millis = since.map_or(0, |d| d.as_millis() as u64);
@@ -849,7 +842,7 @@ pub async fn put_vertex(
     table: &str,
     write: VertexWrite,
 ) -> Result<(), StoreError> {
-    let (key, record, index) = write.record(stamp());
+    let (key, record, index) = write.record(ulid().to_string());
     let mut item = key_item(key);
     item.insert(LABEL.into(), AttributeValue::S(record.label));
     item.extend(attributes(record.properties));

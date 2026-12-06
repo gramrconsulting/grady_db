@@ -49,7 +49,7 @@ pub struct Record {
     /// Moves on with every property write, so a write based on a read can check nothing
     /// changed since; edge writes leave it alone.
     pub revision: u64,
-    /// The stamp storage gave the item when it was written, unique per add: a vertex deleted
+    /// The ULID storage gave the item when it was written (`crtd`), unique per add: a vertex deleted
     /// and added again restarts its revision but gets a new stamp.
     pub born: String,
     /// Its place in each tree it was ever attached in or under, by tree name: storage

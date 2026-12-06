@@ -3766,6 +3766,9 @@ async fn properties_named_like_grady_attributes_round_trip() {
     assert_eq!(raw.get("props"), Some(&n(1)));
     assert_eq!(raw.get("path"), None);
     assert_eq!(raw.get("lbl"), Some(&AttributeValue::S("site".into())));
+    let crtd = raw.get("crtd").unwrap().as_s().unwrap();
+    let crockford = |c: char| c.is_ascii_digit() || "abcdefghjkmnpqrstvwxyz".contains(c);
+    assert!(crtd.len() == 26 && crtd.chars().all(crockford), "{crtd}");
 }
 
 /// Given a graph handle over the table declaring "name" for equality, "level" for ranges and

@@ -181,7 +181,8 @@ impl Memory {
         }
         // A counter is stamp enough: the items live and die with this process.
         static BORN: AtomicU64 = AtomicU64::new(0);
-        let (key, record, index) = write.record(BORN.fetch_add(1, Ordering::Relaxed).to_string());
+        let born = Ulid::new(0, BORN.fetch_add(1, Ordering::Relaxed).into());
+        let (key, record, index) = write.record(born.to_string());
         items.insert(key, Item::Vertex(record));
         items.extend(index.into_iter().map(|k| (k, Item::Index)));
         Ok(())
@@ -490,6 +491,27 @@ mod tests {
         let (one, two) = (Memory::new().storage(), Memory::new().storage());
         let counted = [(one.ulid)(), (one.ulid)(), (two.ulid)(), (one.ulid)()];
         assert_eq!(counted, [0, 1, 0, 2].map(|n| Ulid::new(0, n)));
+    }
+
+    /// Given two vertices added, then each is stamped with its own ULID: 26 lower-case
+    /// Crockford digits, as DynamoDB's adapter stamps it.
+    #[tokio::test]
+    async fn a_vertex_is_stamped_with_a_ulid() {
+        let s = Memory::new().storage();
+        let mut stamps = Vec::new();
+        for id in ["a", "b"] {
+            let vertex = vertex(id, Properties::new());
+            let added = add_vertex(&vertex, &Indexes::new(), |w| (s.put_vertex)(w)).await;
+            added.unwrap();
+            let key = crate::keys::vertex_key(&v(id));
+            let record = (s.get_vertex)((key, Read::Strong)).await.unwrap().unwrap();
+            stamps.push(record.born);
+        }
+        assert_ne!(stamps[0], stamps[1]);
+        for stamp in stamps {
+            let crockford = |c: char| c.is_ascii_digit() || "abcdefghjkmnpqrstvwxyz".contains(c);
+            assert!(stamp.len() == 26 && stamp.chars().all(crockford), "{stamp}");
+        }
     }
 
     /// Given a vertex added with "name" declared for equality, when it is added again, then it is
