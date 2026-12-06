@@ -332,11 +332,11 @@ fn vertex_update(
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
             // The child's path extends the parent's as read: a parent moved since has another.
-            names.insert(placeholder(PATH), PATH.to_owned());
+            names.insert(format!("#pp{i}"), format!("{PTH}{}", a.tree));
             match &index.above {
-                None => conditions.push(format!("attribute_not_exists(#{PATH})")),
+                None => conditions.push(format!("attribute_not_exists(#pp{i})")),
                 Some(above) => {
-                    conditions.push(format!("#{PATH} = :above"));
+                    conditions.push(format!("#pp{i} = :above"));
                     let above = AttributeValue::S(above.as_str().to_owned());
                     values.insert(":above".into(), above);
                 }

@@ -266,9 +266,7 @@ impl Memory {
             if record(&mut items, &a.child).label != a.label {
                 return Err(StoreError::Conflict);
             }
-            let parent = &record(&mut items, &a.parent).position;
-            let path = parent.keys.as_ref().map(|k| &k.path);
-            let moved = |i: &Indexed| i.above.as_ref() != path;
+            let moved = |i: &Indexed| i.above != parent.path;
             if a.index.as_ref().is_some_and(moved) {
                 return Err(StoreError::Conflict);
             }
