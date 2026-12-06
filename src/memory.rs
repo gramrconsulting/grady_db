@@ -175,6 +175,7 @@ impl Memory {
     }
 
     fn put_vertex(&self, write: VertexWrite) -> Result<(), StoreError> {
+        transaction(1 + write.index.len())?;
         let mut items = self.items();
         if items.contains_key(&write.key) {
             return Err(StoreError::AlreadyExists);
@@ -189,6 +190,7 @@ impl Memory {
     }
 
     fn update_vertex(&self, write: VertexUpdate) -> Result<(), StoreError> {
+        transaction(1 + write.delete.len() + write.put.len())?;
         let mut items = self.items();
         let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
             return Err(StoreError::Missing(write.key));
@@ -211,6 +213,7 @@ impl Memory {
     }
 
     fn delete_vertex(&self, write: VertexDelete) -> Result<(), StoreError> {
+        transaction(1 + write.index.len())?;
         let mut items = self.items();
         let Some(Item::Vertex(record)) = items.get(&write.key) else {
             return Err(StoreError::Missing(write.key));
@@ -396,6 +399,16 @@ fn under<'a>(
 }
 
 /// Refuses what BatchGetItem refuses: no key, more than 100, or a key twice.
+/// DynamoDB refuses a transaction of more than 100 operations.
+fn transaction(operations: usize) -> Result<(), StoreError> {
+    if operations > 100 {
+        return Err(StoreError::Other(format!(
+            "a transaction takes at most 100 operations, not {operations}"
+        )));
+    }
+    Ok(())
+}
+
 fn batch(keys: &[Key]) -> Result<(), StoreError> {
     let distinct: BTreeSet<&Key> = keys.iter().collect();
     if keys.is_empty() || keys.len() > 100 || distinct.len() != keys.len() {
@@ -638,6 +651,22 @@ mod tests {
 
     /// Given keys for a batch read, then none, more than 100, or one key twice are refused, as
     /// BatchGetItem refuses them.
+    #[tokio::test]
+    async fn a_vertex_write_takes_at_most_a_hundred_operations() {
+        let s = Memory::new().storage();
+        let key = |i: usize| crate::keys::vertex_key(&v(&i.to_string()));
+        let index: Vec<Key> = (1..=100).map(key).collect();
+        let write = |n| crate::keys::VertexWrite {
+            key: key(0),
+            label: "person".into(),
+            properties: Default::default(),
+            index: index[..n].to_vec(),
+        };
+
+        assert!((s.put_vertex)(write(100)).await.is_err());
+        (s.put_vertex)(write(99)).await.unwrap();
+    }
+
     #[tokio::test]
     async fn batch_reads_take_one_to_a_hundred_distinct_keys() {
         let s = Memory::new().storage();
