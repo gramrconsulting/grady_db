@@ -303,8 +303,6 @@ fn vertex_update(
                 index.revision,
                 &index.born,
             );
-            add.push(format!("#{REVISION} :one"));
-            values.insert(":one".into(), number(1));
             let keys = &index.keys;
             set.push(format!("#ap{i} = :ap{i}"));
             names.insert(format!("#ap{i}"), format!("{PTH}{}", a.tree));
@@ -319,9 +317,9 @@ fn vertex_update(
             match &index.above {
                 None => conditions.push(format!("attribute_not_exists(#pp{i})")),
                 Some(above) => {
-                    conditions.push(format!("#pp{i} = :above"));
+                    conditions.push(format!("#pp{i} = :above{i}"));
                     let above = AttributeValue::S(above.as_str().to_owned());
-                    values.insert(":above".into(), above);
+                    values.insert(format!(":above{i}"), above);
                 }
             }
         }
@@ -364,8 +362,6 @@ fn vertex_update(
                 m.revision,
                 &m.born,
             );
-            add.push(format!("#{REVISION} :one"));
-            values.insert(":one".into(), number(1));
             remove.push(format!("#dp{i}"));
             names.insert(format!("#dp{i}"), format!("{PTH}{}", d.tree));
         }
@@ -399,6 +395,16 @@ fn vertex_update(
                 );
             }
         }
+    }
+    // One revision step however many path-indexed trees the write moves the vertex in: an
+    // update names `rev` once.
+    let moved = attach.iter().any(|a| a.child == *key && a.index.is_some())
+        || detach
+            .iter()
+            .any(|d| d.child == *key && d.membership.is_some());
+    if moved {
+        add.push(format!("#{REVISION} :one"));
+        values.insert(":one".into(), number(1));
     }
     let mut expression = format!("ADD {}", add.join(", "));
     if !set.is_empty() {

@@ -2424,6 +2424,258 @@ async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
     assert_eq!(revision().await, 4);
 }
 
+/// `id`'s membership item in `tree`, if it has one.
+async fn member_item(
+    client: &Client,
+    table: &str,
+    tree: &str,
+    id: &str,
+) -> Option<HashMap<String, AttributeValue>> {
+    let member = membership_key(&TreeName::parse(tree).unwrap(), &v(id));
+    let get = (client.get_item().table_name(table))
+        .key("pk", AttributeValue::S(member.pk))
+        .key("sk", AttributeValue::S(member.sk))
+        .consistent_read(true)
+        .send();
+    get.await.unwrap().item
+}
+
+/// A graph over the shared table with two path-indexed trees, each declaring one edge label:
+/// org (`org_edge` edges, parent at the source) declaring weight, site (in edges, parent at
+/// the target) declaring feeds.
+fn two_trees(client: &Client, table: &str, org_edge: &str) -> Graph {
+    let index = |name, label| PathIndex {
+        tree: TreeName::parse(name).unwrap(),
+        partition_depth: 0,
+        edge_labels: Labels::from(Label::parse(label).unwrap()),
+    };
+    let tree_of = |label, parent| Tree {
+        edges: Labels::from(Label::parse(label).unwrap()),
+        parent,
+    };
+    let org_parent = if org_edge == "in" {
+        Parent::Target
+    } else {
+        Parent::Source
+    };
+    Graph::builder()
+        .storage(dynamodb::storage(client.clone(), table))
+        .trees(Trees::from([
+            (
+                TreeName::parse("org").unwrap(),
+                tree_of(org_edge, org_parent),
+            ),
+            (
+                TreeName::parse("site").unwrap(),
+                tree_of("in", Parent::Target),
+            ),
+        ]))
+        .path_index(PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap())
+        .build()
+}
+
+/// Given two path-indexed trees on the same GSIs in DynamoDB: org (r has a, r has b, a has m)
+/// and site (m in h, b in h), m and b in both, m with a weight and a feeds edge to x
+/// When m's name is updated, then m is detached from site
+/// Then each tree's descendants, children and label reads hold only its members, each edge
+/// comes with m's path in the tree declaring its label; the update rewrites both membership
+/// items; the detach drops site's alone, so org still finds m and site no longer does.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn two_path_indexed_trees_share_the_gsis_in_dynamodb() {
+    let (client, table) = shared_table("two-trees").await;
+    let g = two_trees(&client, &table, "has");
+    let none = [] as [(&str, Value); 0];
+    for (id, label) in [
+        ("r", "node"),
+        ("a", "node"),
+        ("b", "node"),
+        ("h", "hall"),
+        ("x", "node"),
+    ] {
+        unthrottled(async || g.add_vertex(ns(id), label, none.clone()).await)
+            .await
+            .unwrap();
+    }
+    unthrottled(async || {
+        g.add_vertex(ns("m"), "meter", [("name", Value::from("m"))])
+            .await
+    })
+    .await
+    .unwrap();
+    for (source, label, target) in [
+        ("r", "has", "a"),
+        ("r", "has", "b"),
+        ("a", "has", "m"),
+        ("m", "in", "h"),
+        ("b", "in", "h"),
+        ("m", "weight", "x"),
+        ("m", "feeds", "x"),
+    ] {
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let ids = |ids: &[&str]| ids.iter().map(|id| v(id)).collect::<Vec<_>>();
+    let sorted = |found: Result<Vec<VertexId>, GraphError>| {
+        let mut found = found.unwrap();
+        found.sort();
+        found
+    };
+    let below = async |id: &str, tree: &str, label: Option<&str>| {
+        let label = label.map(|l| Label::parse(l).unwrap());
+        sorted(g.v_unchecked([ns(id)]).descendants(tree, label).ids().await)
+    };
+    let kids = async |id: &str, tree: &str| {
+        sorted(g.v_unchecked([ns(id)]).children(tree, None).ids().await)
+    };
+    let path_in = async |tree: &str| {
+        let raw = raw_vertex(&client, &table, "m").await;
+        raw.get(&format!("pth#{tree}"))
+            .map(|p| p.as_s().unwrap().clone())
+    };
+    let from = async |id: &str, tree: &str, label: &str| {
+        let found = g.v_unchecked([ns(id)]).subtree_out_e(tree, label);
+        (found.edges_with_paths().await.unwrap().into_iter())
+            .map(|(e, path)| (e.edge.source, path.map(|p| p.as_str().to_owned())))
+            .collect::<Vec<_>>()
+    };
+    let name_in = async |tree: &str| {
+        let item = member_item(&client, &table, tree, "m").await;
+        item.and_then(|i| i.get("name").cloned())
+    };
+
+    // A GSI lags its table on real DynamoDB.
+    assert_eventually(
+        async || below("r", "org", None).await,
+        ids(&["a", "b", "m"]),
+    )
+    .await;
+    assert_eventually(async || below("h", "site", None).await, ids(&["b", "m"])).await;
+    assert_eq!(below("r", "site", None).await, ids(&[]));
+    assert_eq!(below("h", "site", Some("meter")).await, ids(&["m"]));
+    assert_eq!(below("r", "org", Some("meter")).await, ids(&["m"]));
+    assert_eq!(kids("a", "org").await, ids(&["m"]));
+    assert_eq!(kids("h", "site").await, ids(&["b", "m"]));
+    assert_eq!(kids("h", "org").await, ids(&[]));
+    let (org_path, site_path) = (path_in("org").await, path_in("site").await);
+    assert_ne!(org_path, site_path);
+    assert_eventually(
+        async || from("r", "org", "weight").await,
+        vec![(v("m"), org_path.clone())],
+    )
+    .await;
+    assert_eventually(
+        async || from("h", "site", "feeds").await,
+        vec![(v("m"), site_path)],
+    )
+    .await;
+
+    unthrottled(async || {
+        g.update_vertex(ns("m"), [("name", Some(Value::from("meter m")))])
+            .await
+    })
+    .await
+    .unwrap();
+    let renamed = Some(AttributeValue::S("meter m".into()));
+    assert_eq!(name_in("org").await, renamed);
+    assert_eq!(name_in("site").await, renamed);
+
+    unthrottled(async || g.remove_edge(ns("m"), "in", ns("h")).await)
+        .await
+        .unwrap();
+    assert_eq!(member_item(&client, &table, "site", "m").await, None);
+    assert_eq!(name_in("org").await, renamed);
+    assert_eq!(path_in("site").await, None);
+    assert_eq!(path_in("org").await, org_path);
+    assert_eventually(async || below("h", "site", None).await, ids(&["b"])).await;
+    let named = async || {
+        g.v_unchecked([ns("r")])
+            .descendants("org", "meter")
+            .values("name")
+            .await
+    };
+    assert_eventually(named, Ok(vec![Value::from("meter m")])).await;
+}
+
+/// Given org and site both made of in edges and path-indexed in DynamoDB, org declaring weight
+/// edges and site feeds edges, m with two of each
+/// When m in h is added, then m's name is updated, then the edge is removed
+/// Then the one edge attaches m in both trees in one transaction (one revision step) with its
+/// edges' keys, the update rewrites both membership items and the removal detaches m from
+/// both.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn one_edge_attaches_in_two_path_indexed_trees_in_dynamodb() {
+    let (client, table) = shared_table("two-trees-edge").await;
+    let g = two_trees(&client, &table, "in");
+    let none = [] as [(&str, Value); 0];
+    for (id, label) in [("h", "hall"), ("x", "node"), ("y", "node")] {
+        unthrottled(async || g.add_vertex(ns(id), label, none.clone()).await)
+            .await
+            .unwrap();
+    }
+    unthrottled(async || {
+        g.add_vertex(ns("m"), "meter", [("name", Value::from("m"))])
+            .await
+    })
+    .await
+    .unwrap();
+    for (label, target) in [
+        ("weight", "x"),
+        ("weight", "y"),
+        ("feeds", "x"),
+        ("feeds", "y"),
+    ] {
+        unthrottled(async || g.add_edge(ns("m"), label, ns(target), none.clone()).await)
+            .await
+            .unwrap();
+    }
+    let revision = async || {
+        let raw = raw_vertex(&client, &table, "m").await;
+        raw["rev"].as_n().unwrap().parse::<u64>().unwrap()
+    };
+    let indexed = async |tree: &str, label: &str| {
+        g.v_unchecked([ns("h")])
+            .subtree_out_e(tree, label)
+            .count()
+            .await
+    };
+    let name_in = async |tree: &str| {
+        let item = member_item(&client, &table, tree, "m").await;
+        item.and_then(|i| i.get("name").cloned())
+    };
+
+    unthrottled(async || g.add_edge(ns("m"), "in", ns("h"), none.clone()).await)
+        .await
+        .unwrap();
+    assert_eq!(revision().await, 1);
+    assert_eventually(async || indexed("org", "weight").await, Ok(2)).await;
+    assert_eventually(async || indexed("site", "feeds").await, Ok(2)).await;
+
+    unthrottled(async || {
+        g.update_vertex(ns("m"), [("name", Some(Value::from("meter m")))])
+            .await
+    })
+    .await
+    .unwrap();
+    let renamed = Some(AttributeValue::S("meter m".into()));
+    assert_eq!(name_in("org").await, renamed);
+    assert_eq!(name_in("site").await, renamed);
+
+    unthrottled(async || g.remove_edge(ns("m"), "in", ns("h")).await)
+        .await
+        .unwrap();
+    assert_eq!(revision().await, 3);
+    assert_eq!(member_item(&client, &table, "org", "m").await, None);
+    assert_eq!(member_item(&client, &table, "site", "m").await, None);
+    assert_eventually(async || indexed("org", "weight").await, Ok(0)).await;
+    assert_eventually(async || indexed("site", "feeds").await, Ok(0)).await;
+}
+
 /// `id`'s keys in the path-indexed tree, held by its membership item, its path also on its
 /// vertex item (`pth#org`); `None` with neither.
 async fn position(client: &Client, table: &str, id: &str) -> Option<IndexKeys> {
