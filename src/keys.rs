@@ -590,8 +590,8 @@ pub struct IndexItem {
 /// The longest sort key DynamoDB takes, in bytes: the limit of a path.
 pub const MAX_PATH: usize = 1024;
 
-/// A ULID: a 48-bit time in milliseconds and 80 random bits, made by storage, never by logic.
-/// A path component needs only to differ from its siblings'; the order does not matter.
+/// A ULID: a 48-bit time in milliseconds and 80 random bits, made by storage, never by logic:
+/// a vertex's creation stamp (paths written before ordinal components hold them too).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ulid(u128);
 
@@ -623,16 +623,9 @@ impl std::fmt::Display for Ulid {
 pub struct TreePath(String);
 
 impl TreePath {
-    /// The path of a child under a parent at `above`, or under a root, by the child's `ulid`:
-    /// its 26 characters led by their count in base 36, `q`.
-    pub fn below(above: Option<&TreePath>, ulid: Ulid) -> Self {
-        let above = above.map_or("", TreePath::as_str);
-        Self(format!("{above}q{ulid}"))
-    }
-
     /// The path of a child under a parent at `above`, or under a root, by the child's
     /// `ordinal` among its parent's children: its base-36 digits led by their count.
-    pub fn below_ordinal(above: Option<&TreePath>, ordinal: u64) -> Self {
+    pub fn below(above: Option<&TreePath>, ordinal: u64) -> Self {
         let mut digits = Vec::new();
         let mut n = ordinal;
         loop {
@@ -1104,13 +1097,19 @@ mod tests {
         TreeName::parse("org").unwrap()
     }
 
+    /// A child's path by a ULID component, as written before ordinal components.
+    fn below_ulid(above: Option<&TreePath>, ulid: Ulid) -> TreePath {
+        let above = above.map_or("", TreePath::as_str);
+        TreePath::parse(&format!("{above}q{ulid}")).unwrap()
+    }
+
     /// Given a stored path of two ordinal components of an earlier layout, `13` and `214`
     /// Then it parses, and so does a child's path below it by a ULID; only a non-empty sequence
     /// of components parses as a path.
     #[test]
     fn a_tree_path_extends_its_parents_and_parses_only_whole_components() {
         let old = TreePath::parse("13214").unwrap();
-        let below = TreePath::below(Some(&old), Ulid::new(0, 40));
+        let below = below_ulid(Some(&old), Ulid::new(0, 40));
         assert_eq!(below.as_str(), "13214q00000000000000000000000018");
         assert_eq!(TreePath::parse(below.as_str()), Some(below));
         // Empty, a count without its digits, a count of none, a digit that is none.
@@ -1137,10 +1136,10 @@ mod tests {
     fn a_ulid_component_extends_a_path_beside_ordinal_ones() {
         let parent = TreePath::parse("1010").unwrap();
         let ulid = Ulid::new(1_469_918_176_385, 1);
-        let child = TreePath::below(Some(&parent), ulid);
+        let child = below_ulid(Some(&parent), ulid);
         assert_eq!(child.as_str(), "1010q01aryz6s410000000000000001");
         assert_eq!(TreePath::parse(child.as_str()), Some(child.clone()));
-        assert_eq!(TreePath::below(None, ulid).as_str().len(), 27);
+        assert_eq!(below_ulid(None, ulid).as_str().len(), 27);
         let new = &child.as_str()[4..];
         for old in ["10", "1z", "210", "d3w5e11264sgsf"] {
             assert!(!new.starts_with(old) && !old.starts_with(new), "{old}");
@@ -1151,7 +1150,7 @@ mod tests {
     /// Then each component is its base-36 digits led by their count, and extends a ULID path.
     #[test]
     fn an_ordinal_component_is_its_digits_led_by_their_count() {
-        let component = |n| TreePath::below_ordinal(None, n).as_str().to_owned();
+        let component = |n| TreePath::below(None, n).as_str().to_owned();
         let cases = [
             (0, "10"),
             (35, "1z"),
@@ -1164,8 +1163,8 @@ mod tests {
         }
         assert_eq!(component(1_679_615), "4zzzz");
         assert_eq!(component(u64::MAX), "d3w5e11264sgsf");
-        let ulid = TreePath::below(None, Ulid::new(1_469_918_176_385, 1));
-        let mixed = TreePath::below_ordinal(Some(&ulid), 36);
+        let ulid = below_ulid(None, Ulid::new(1_469_918_176_385, 1));
+        let mixed = TreePath::below(Some(&ulid), 36);
         assert_eq!(mixed.as_str(), "q01aryz6s410000000000000001210");
         assert_eq!(TreePath::parse(mixed.as_str()), Some(mixed));
     }

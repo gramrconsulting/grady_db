@@ -14,7 +14,7 @@ use crate::domain::{
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange,
-    Read, Record, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite,
+    Read, Record, TreePath, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
 use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
@@ -82,9 +82,6 @@ pub struct Storage {
     /// path component (`dynamodb::next_ordinal`).
     #[builder(setter(transform = |f: impl Fn((Key, String)) -> Stored<u64> + Send + Sync + 'static| Box::new(f) as Port<(Key, String), u64>))]
     pub next_ordinal: Port<(Key, String), u64>,
-    /// A new ULID, a child's path component in the path-indexed tree (`dynamodb::ulid`).
-    #[builder(setter(transform = |f: impl Fn() -> Ulid + Send + Sync + 'static| Box::new(f) as Box<dyn Fn() -> Ulid + Send + Sync>))]
-    pub ulid: Box<dyn Fn() -> Ulid + Send + Sync>,
 }
 
 /// A plain argument: text, a Rust literal or an already parsed value, parsed when it is used.
@@ -336,8 +333,8 @@ impl Graph {
             |w| (self.storage.put_edge)(w),
             |w| (self.storage.reindex_edges)(w),
         );
-        let (trees, ulid) = (&self.trees, &self.storage.ulid);
-        logic::add_edge_indexed(&edge, &properties, trees, get, edges, put, reindex, ulid).await
+        let (trees, next) = (&self.trees, |k| (self.storage.next_ordinal)(k));
+        logic::add_edge_indexed(&edge, &properties, trees, get, edges, put, reindex, next).await
     }
 
     /// Sets (`Some`) or removes (`None`) edge properties, as [`logic::update_edge`].
@@ -1165,8 +1162,6 @@ mod tests {
                 })
             },
             next_ordinal: counting(s.next_ordinal, calls, |c| &c.writes),
-            // Not a storage call: it reads nothing.
-            ulid: s.ulid,
         }
     }
 
@@ -1284,12 +1279,11 @@ mod tests {
             .build()
     }
 
-    /// The path of a vertex whose ancestors, then itself, got the memory's ULIDs `ulids`; the
-    /// tests write it as those numbers, `0 7` for `path(&[0, 7])`.
-    fn path(ulids: &[u128]) -> String {
-        ulids
-            .iter()
-            .map(|&n| format!("q{}", Ulid::new(0, n)))
+    /// The path of a vertex whose ancestors, then itself, are the `ordinals`-th children of
+    /// their parents; the tests write it as those numbers, `1 3` for `path(&[1, 3])`.
+    fn path(ordinals: &[u64]) -> String {
+        (ordinals.iter())
+            .map(|&n| TreePath::below(None, n).as_str().to_owned())
             .collect()
     }
 
@@ -1340,8 +1334,8 @@ mod tests {
 
     /// Given a path-indexed tree with one partition per child of a root
     /// When a, then b and c under a, then d under b are attached
-    /// Then each child's path is its parent's plus its own ULID (the memory's 0, 1, 2 in turn),
-    /// a child of the root and all below it share its partition.
+    /// Then each child's path is its parent's plus its ordinal among its parent's children (b 1,
+    /// c 2, d b's 1), a child of the root and all below it share its partition.
     #[tokio::test]
     async fn an_attach_in_a_path_tree_writes_index_keys() {
         let memory = Memory::new();
@@ -1368,16 +1362,16 @@ mod tests {
         assert_eq!(a, None);
         assert_eq!(
             keys(&b),
-            [&path(&[0]), "S#org#b", "L#org#b#node", "K#org#a", "node#b"]
+            [&path(&[1]), "S#org#b", "L#org#b#node", "K#org#a", "node#b"]
         );
         assert_eq!(
             keys(&c),
-            [&path(&[1]), "S#org#c", "L#org#c#node", "K#org#a", "node#c"]
+            [&path(&[2]), "S#org#c", "L#org#c#node", "K#org#a", "node#c"]
         );
         assert_eq!(
             keys(&d),
             [
-                &path(&[0, 2]),
+                &path(&[1, 1]),
                 "S#org#b",
                 "L#org#b#node",
                 "K#org#b",
@@ -1389,7 +1383,8 @@ mod tests {
     }
 
     /// Given two roots, each with a child
-    /// Then each child's path is one component and each has its own root's partition.
+    /// Then each child's path is one component, the same under each root (its first child), and
+    /// each has its own root's partition.
     #[tokio::test]
     async fn two_roots_of_a_path_tree_share_no_partition() {
         let memory = Memory::new();
@@ -1400,7 +1395,7 @@ mod tests {
         let (x, y) = (x.unwrap(), y.unwrap());
         assert_eq!(
             (x.path.as_str(), y.path.as_str()),
-            (&path(&[0])[..], &path(&[1])[..])
+            (&path(&[1])[..], &path(&[1])[..])
         );
         assert_eq!(
             (x.subtree.as_str(), y.subtree.as_str()),
@@ -1414,7 +1409,7 @@ mod tests {
 
     /// Given a with children b and c
     /// When c is detached and attached again
-    /// Then detached it has no index key, and attached again it has a new path.
+    /// Then detached it has no index key, and attached again it has a new path (a's third child).
     #[tokio::test]
     async fn a_detach_in_a_path_tree_removes_the_index_keys() {
         let memory = Memory::new();
@@ -1426,12 +1421,12 @@ mod tests {
         g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(path_of(&g, "c").await, path(&[2]));
+        assert_eq!(path_of(&g, "c").await, path(&[3]));
     }
 
     /// Given a and b in a path tree
     /// When b is attached under a, then detached
-    /// Then attached, b's vertex keeps its path (the memory's ULID 0) in its place in org;
+    /// Then attached, b's vertex keeps its path (a's first child, 1) in its place in org;
     /// detached, it has none.
     #[tokio::test]
     async fn the_vertex_keeps_its_path_in_its_place() {
@@ -1444,15 +1439,15 @@ mod tests {
         grown(&g, &[("a", "b")]).await;
 
         let attached = place().await.path.map(|p| p.as_str().to_owned());
-        assert_eq!(attached, Some(path(&[0])));
+        assert_eq!(attached, Some(path(&[1])));
         g.remove_edge("a", "has", "b").await.unwrap();
         assert_eq!(place().await.path, None);
     }
 
     /// Given an attach of c under a computed from a read
     /// When b is attached under a after that read
-    /// Then the attach of c succeeds too: siblings take no counter of their parent's, so c gets
-    /// a path of its own beside b's, and a has both children.
+    /// Then the attach of c succeeds too: it takes a's next ordinal after the read, so c gets a
+    /// path of its own beside b's (2 and 1), and a has both children.
     #[tokio::test]
     async fn a_sibling_attached_since_the_read_does_not_conflict_in_a_path_tree() {
         let g = pathed(0);
@@ -1481,12 +1476,12 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(late, Ok(()));
-        assert_eq!(path_of(&g, "b").await, path(&[0]));
-        assert_eq!(path_of(&g, "c").await, path(&[1]));
+        assert_eq!(path_of(&g, "b").await, path(&[1]));
+        assert_eq!(path_of(&g, "c").await, path(&[2]));
         let children = g.v(["a"]).children("org", None).ids().await;
         assert_eq!(names(children.unwrap()), ["b", "c"]);
     }
@@ -1512,7 +1507,7 @@ mod tests {
         g.add_edge("r", "has", "p", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(path_of(&g, "p").await, path(&[1]));
+        assert_eq!(path_of(&g, "p").await, path(&[2]));
 
         let late = logic::add_edge_indexed(
             &edge("p", "has", "c").unwrap(),
@@ -1522,20 +1517,21 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
         g.add_edge("p", "has", "c", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(path_of(&g, "c").await, path(&[1, 3]));
+        // The conflicting attach took p's first ordinal.
+        assert_eq!(path_of(&g, "c").await, path(&[2, 2]));
     }
 
     /// Given r, and c labelled node and named C, in a path tree partitioned at its roots
     /// When c is attached under r, then detached
     /// Then attached, c's membership item (V#c, T#org) holds its label, its properties as read
-    /// and its keys: path 0, partition S#org#r, L#org#r#node, K#org#r and node#c; detached, it
+    /// and its keys: path 1, partition S#org#r, L#org#r#node, K#org#r and node#c; detached, it
     /// is gone.
     #[tokio::test]
     async fn an_attach_puts_the_membership_item_and_a_detach_deletes_it() {
@@ -1561,7 +1557,7 @@ mod tests {
             label: "node".into(),
             properties: BTreeMap::from([("name".into(), Value::Str("C".into()))]),
             keys: crate::keys::IndexKeys {
-                path: crate::keys::TreePath::parse(&path(&[0])).unwrap(),
+                path: crate::keys::TreePath::parse(&path(&[1])).unwrap(),
                 subtree: "S#org#r".into(),
                 labels: "L#org#r#node".into(),
                 children: "K#org#r".into(),
@@ -1793,16 +1789,9 @@ mod tests {
         };
         let trees = &g.trees;
         let props = Properties::new();
-        let late = logic::add_edge_indexed(
-            &has,
-            &props,
-            trees,
-            get,
-            edges,
-            put,
-            reindex,
-            &g.storage.ulid,
-        );
+        let late = logic::add_edge_indexed(&has, &props, trees, get, edges, put, reindex, |k| {
+            (g.storage.next_ordinal)(k)
+        });
         assert_eq!(late.await, Err(GraphError::Conflict));
         assert_eq!(position(&memory, "c").await, None);
 
@@ -1815,11 +1804,12 @@ mod tests {
         };
         let late = logic::remove_edge_indexed(&has, trees, get, edges, delete, reindex);
         assert_eq!(late.await, Err(GraphError::Conflict));
-        assert_eq!(path_of(&g, "c").await, path(&[1]));
+        // The conflicting attach took r's first ordinal.
+        assert_eq!(path_of(&g, "c").await, path(&[2]));
     }
 
-    /// Given a chain in a path tree, each level adding a 27-byte component to the path
-    /// Then level 37 (999 bytes) is attached and level 38 (1,026) is refused.
+    /// Given a chain in a path tree, each level a first child adding a 2-byte component (11)
+    /// Then level 512 (1,024 bytes) is attached and level 513 (1,026) is refused.
     #[tokio::test]
     async fn a_path_longer_than_a_sort_key_is_refused() {
         let g = pathed(0);
@@ -1827,7 +1817,7 @@ mod tests {
         g.add_vertex(id(0), "node", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        for i in 1..=38 {
+        for i in 1..=513 {
             g.add_vertex(id(i), "node", [] as [(&str, Value); 0])
                 .await
                 .unwrap();
@@ -1835,15 +1825,15 @@ mod tests {
                 .add_edge(id(i - 1), "has", id(i), [] as [(&str, Value); 0])
                 .await;
             match i {
-                38 => assert_eq!(attached, Err(GraphError::PathTooLong(1026))),
+                513 => assert_eq!(attached, Err(GraphError::PathTooLong(1026))),
                 _ => assert_eq!(attached, Ok(())),
             }
         }
-        assert_eq!(path_of(&g, "n37").await.len(), 999);
+        assert_eq!(path_of(&g, "n512").await.len(), 1024);
     }
 
     /// Attaches `child` under `parent` as the code before ULID components did: at the ordinal
-    /// path `old`, written in place of the path the attach would give.
+    /// path `old`, written in place of the path the attach would give (its count still taken).
     async fn attach_at_ordinal(g: &Graph, parent: &str, child: &str, old: &str) {
         let put = |mut w: EdgeWrite| {
             for i in w.attach.iter_mut().map(|a| &mut a.index) {
@@ -1859,19 +1849,19 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             put,
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await
         .unwrap();
     }
 
     /// Given a tree whose b and c were attached at the ordinal paths 10 and 1010 of the earlier
-    /// layout (taking the memory's ULIDs 0 and 1 all the same)
+    /// layout (each taking its parent's count all the same: a's 1, b's 1)
     /// When d is attached under b and e under c now
-    /// Then d and e get ULID components below the old paths, and descendants and children read
-    /// old and new paths alike.
+    /// Then d (b's 2) and e (c's 1) get counted components below the old paths, and
+    /// descendants and children read old and new paths alike.
     #[tokio::test]
-    async fn a_tree_with_ordinal_paths_grows_with_ulid_components() {
+    async fn a_tree_with_ordinal_paths_grows_with_counted_components() {
         let g = pathed(0);
         for id in ["a", "b", "c", "d", "e"] {
             g.add_vertex(id, "node", [] as [(&str, Value); 0])
@@ -1887,7 +1877,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(path_of(&g, "d").await, format!("10{}", path(&[2])));
-        assert_eq!(path_of(&g, "e").await, format!("1010{}", path(&[3])));
+        assert_eq!(path_of(&g, "e").await, format!("1010{}", path(&[1])));
         let below = |id| descendants_of(&g, id, None);
         assert_eq!(below("a").await, [v("b"), v("c"), v("d"), v("e")]);
         assert_eq!(below("b").await, [v("c"), v("d"), v("e")]);
@@ -2134,8 +2124,8 @@ mod tests {
             let found = g.v_unchecked([start]).subtree_out_e(tree, label);
             sourced(found.edges_with_paths().await.unwrap())
         };
-        // The memory's ULIDs in attach order: a 0, b 1, m 2 in org, then m 3 and b 4 in site.
-        let (in_org, in_site) = (path(&[0, 2]), path(&[3]));
+        // Ordinals: a 1, b 2 under r and m 1 under a in org; m 1 and b 2 under h in site.
+        let (in_org, in_site) = (path(&[1, 1]), path(&[1]));
         assert_eq!(path_in(&g, "org", "m").await, Some(in_org.clone()));
         assert_eq!(from("r", "org", "weight").await, [at("m", "x", &in_org)]);
         assert_eq!(from("h", "site", "feeds").await, [at("m", "x", &in_site)]);
@@ -2282,7 +2272,7 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             reindex,
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
 
@@ -2502,7 +2492,7 @@ mod tests {
 
     /// Given the weighted forest
     /// When the weight edges of a's subtree are read, a heading its partition
-    /// Then they are a's, c's and e's, each with its source's path (the forest's ULIDs: a 0, c 0 2, e 0 2 4),
+    /// Then they are a's, c's and e's, each with its source's path (a 1, c 1 1, e 1 1 1),
     /// for the read of a and one index query; adding a declared edge cost one read of its ends
     /// and the write, an undeclared one the write alone.
     #[tokio::test]
@@ -2519,9 +2509,9 @@ mod tests {
         assert_eq!(
             found,
             [
-                at("a", "m1", &path(&[0])),
-                at("c", "m2", &path(&[0, 2])),
-                at("e", "m3", &path(&[0, 2, 4]))
+                at("a", "m1", &path(&[1])),
+                at("c", "m2", &path(&[1, 1])),
+                at("e", "m3", &path(&[1, 1, 1]))
             ]
         );
         assert_eq!(spent(), ([0, 1, 0, 0, 0, 0, 0], 1));
@@ -2550,18 +2540,18 @@ mod tests {
         assert_eq!(
             below,
             [
-                at("c", "m2", &path(&[0, 2])),
-                at("e", "m3", &path(&[0, 2, 4]))
+                at("c", "m2", &path(&[1, 1])),
+                at("e", "m3", &path(&[1, 1, 1]))
             ]
         );
         assert_eq!(spent(), (1, 2));
         let all = g.v_unchecked(["r"]).subtree_out_e("org", "weight");
         let all = sourced(all.edges_with_paths().await.unwrap());
         let expected = [
-            at("a", "m1", &path(&[0])),
-            at("c", "m2", &path(&[0, 2])),
-            at("e", "m3", &path(&[0, 2, 4])),
-            at("f", "m4", &path(&[1, 5])),
+            at("a", "m1", &path(&[1])),
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
+            at("f", "m4", &path(&[2, 1])),
         ];
         assert_eq!(all, expected);
         assert_eq!(spent(), (1, 4));
@@ -2640,7 +2630,7 @@ mod tests {
         assert_eq!(of_e.0.properties.get(&key("share")), Some(&Value::Int(7)));
         assert_eq!(
             sourced(found),
-            [at("a", "m1", &path(&[0])), at("e", "m3", &path(&[0, 2, 4]))]
+            [at("a", "m1", &path(&[1])), at("e", "m3", &path(&[1, 1, 1]))]
         );
     }
 
@@ -2674,7 +2664,7 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
@@ -2686,15 +2676,15 @@ mod tests {
             .v_unchecked(["y"])
             .subtree_out_e("org", "weight")
             .edges_with_paths();
-        assert_eq!(sourced(found.await.unwrap()), [at("y", "m1", &path(&[7]))]);
+        assert_eq!(sourced(found.await.unwrap()), [at("y", "m1", &path(&[3]))]);
     }
 
     /// Given the weighted forest, x outside the tree with a weight edge to m1
     /// When x is attached under a, then detached, then attached under b
-    /// Then attached under a its edge is found from a with x's path 0 7 (the forest took
-    /// ULIDs 0 to 6), the attach costing the read of both ends, one strong query of x's weight edges and
+    /// Then attached under a its edge is found from a with x's path 1 3 (a's third child), the
+    /// attach costing the read of both ends, one strong query of x's weight edges, a's count and
     /// the write; detached it is found from neither, though x still has it; under b it is found
-    /// from b with path 1 8 (beside f at 1 5), and no longer from a.
+    /// from b with path 2 2 (beside f at 2 1), and no longer from a.
     #[tokio::test]
     async fn the_declared_edges_of_a_source_follow_its_attach_and_detach() {
         let calls = Arc::new(Calls::default());
@@ -2707,12 +2697,12 @@ mod tests {
         g.add_edge("a", "has", "x", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(calls.take(), [1, 1, 0, 0, 0, 0, 1]);
+        assert_eq!(calls.take(), [1, 1, 0, 0, 0, 0, 2]);
         let under_a = [
-            at("a", "m1", &path(&[0])),
-            at("c", "m2", &path(&[0, 2])),
-            at("e", "m3", &path(&[0, 2, 4])),
-            at("x", "m1", &path(&[0, 7])),
+            at("a", "m1", &path(&[1])),
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
+            at("x", "m1", &path(&[1, 3])),
         ];
         assert_eq!(from("a").await, under_a);
         g.remove_edge("a", "has", "x").await.unwrap();
@@ -2724,14 +2714,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             from("b").await,
-            [at("f", "m4", &path(&[1, 5])), at("x", "m1", &path(&[1, 8]))]
+            [at("f", "m4", &path(&[2, 1])), at("x", "m1", &path(&[2, 2]))]
         );
         assert_eq!(from("a").await, under_a[..3]);
     }
 
     /// Given the weighted forest
     /// When y, a node with no edge, is attached under a
-    /// Then the attach reads both ends and writes, with no edge query.
+    /// Then the attach reads both ends, takes a's count and writes, with no edge query.
     #[tokio::test]
     async fn attaching_a_vertex_without_edges_queries_none() {
         let calls = Arc::new(Calls::default());
@@ -2744,7 +2734,7 @@ mod tests {
         g.add_edge("a", "has", "y", [] as [(&str, Value); 0])
             .await
             .unwrap();
-        assert_eq!(calls.take(), [0, 1, 0, 0, 0, 0, 1]);
+        assert_eq!(calls.take(), [0, 1, 0, 0, 0, 0, 2]);
     }
 
     /// Given an attach of x under a computed from a read of x
@@ -2774,7 +2764,7 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
@@ -2813,9 +2803,9 @@ mod tests {
 
     /// Given z, outside the tree, with weight edges to 250 sensors
     /// When z is attached under a, then detached
-    /// Then attached, all 250 edges are found from z at z's path 0 7 (the forest took ULIDs 0 to 6)
-    /// and from a beside a's, c's and e's; the attach read both ends, queried z's weight edges
-    /// once and wrote once with 95 edges, then re-indexed the other 155 in writes of 99 and 56.
+    /// Then attached, all 250 edges are found from z at z's path 1 3 (a's third child) and from
+    /// a beside a's, c's and e's; the attach read both ends, queried z's weight edges once, took
+    /// a's count and wrote once with 95 edges, then re-indexed the other 155 in writes of 99 and 56.
     /// Detached, none is found from a or z, for the same calls; z keeps its 250 edges.
     #[tokio::test]
     async fn a_vertex_with_250_declared_edges_attaches_and_detaches() {
@@ -2826,15 +2816,15 @@ mod tests {
         spent();
         let none = [] as [(&str, Value); 0];
         let own = [
-            at("a", "m1", &path(&[0])),
-            at("c", "m2", &path(&[0, 2])),
-            at("e", "m3", &path(&[0, 2, 4])),
+            at("a", "m1", &path(&[1])),
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
         ];
 
         g.add_edge("a", "has", "z", none.clone()).await.unwrap();
-        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], vec![99, 56]));
-        assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[0, 7])));
-        let mut under_a = fanned_at(250, &path(&[0, 7]));
+        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 2], vec![99, 56]));
+        assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[1, 3])));
+        let mut under_a = fanned_at(250, &path(&[1, 3]));
         under_a.extend(own.clone());
         assert_eq!(weights_from(&g, "a").await, sorted(under_a));
         spent();
@@ -2862,7 +2852,7 @@ mod tests {
             assert_eq!(calls.reindexed(), follow);
             assert_eq!(
                 weights_from(&g, "z").await,
-                fanned_at(count, &path(&[0, 7]))
+                fanned_at(count, &path(&[1, 3]))
             );
             g.remove_edge("a", "has", "z").await.unwrap();
             assert_eq!(calls.reindexed(), follow);
@@ -2874,7 +2864,7 @@ mod tests {
     /// start only after another writer detached z again
     /// When the follow-ups run
     /// Then the attach succeeds, its first follow-up is refused (z moved) and the rest skipped,
-    /// so none of z's edges is left at the attach's path 0 7: the detach's own re-index writes
+    /// so none of z's edges is left at the attach's path 1 3: the detach's own re-index writes
     /// of 99 and 56 edges, then the attach's refused one of 99.
     #[tokio::test]
     async fn a_follow_up_does_not_overwrite_a_source_moved_again() {
@@ -2899,16 +2889,16 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             reindex,
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(attached, Ok(()));
         assert_eq!(calls.reindexed(), [99, 56, 99]);
         assert_eq!(position(&memory, "z").await, None);
         let own = [
-            at("a", "m1", &path(&[0])),
-            at("c", "m2", &path(&[0, 2])),
-            at("e", "m3", &path(&[0, 2, 4])),
+            at("a", "m1", &path(&[1])),
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
         ];
         assert_eq!(weights_from(&g, "a").await, own);
     }
@@ -2918,7 +2908,7 @@ mod tests {
     /// When the follow-ups run
     /// Then the attach succeeds: the chunk of 99 refused for the missing edge is written again
     /// with 98, then the last 56; as an edge went, z's edges are queried and all 249 written
-    /// again (99, 99, 51), and found from z at 0 7.
+    /// again (99, 99, 51), and found from z at 1 3.
     #[tokio::test]
     async fn an_edge_removed_before_its_follow_up_does_not_fail_the_attach() {
         let calls = Arc::new(Calls::default());
@@ -2945,13 +2935,13 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             reindex,
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(attached, Ok(()));
         assert_eq!(calls.reindexed(), [99, 98, 56, 99, 99, 51]);
         let gone = gone.lock().unwrap().clone().unwrap();
-        let expected: Vec<_> = (fanned_at(250, &path(&[0, 7])).into_iter())
+        let expected: Vec<_> = (fanned_at(250, &path(&[1, 3])).into_iter())
             .filter(|(_, target, _)| *target != gone)
             .collect();
         assert_eq!(expected.len(), 249);
@@ -2964,7 +2954,7 @@ mod tests {
     /// z's degree is as read
     /// Then the attach succeeds; its follow-ups find the removed edge gone (99, 56 refused, 55),
     /// so they query z's edges again and write all 250 (99, 99, 52): n250's edge is found from z
-    /// at 0 7 with the other 249, the removed one not.
+    /// at 1 3 with the other 249, the removed one not.
     #[tokio::test]
     async fn an_edge_swapped_in_before_the_attach_commits_is_re_indexed() {
         let calls = Arc::new(Calls::default());
@@ -2996,16 +2986,16 @@ mod tests {
             query,
             |w| (g.storage.put_edge)(w),
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(attached, Ok(()));
         assert_eq!(calls.reindexed(), [99, 56, 55, 99, 99, 52]);
         let gone = gone.lock().unwrap().clone().unwrap();
-        let mut expected: Vec<_> = (fanned_at(250, &path(&[0, 7])).into_iter())
+        let mut expected: Vec<_> = (fanned_at(250, &path(&[1, 3])).into_iter())
             .filter(|(_, target, _)| *target != gone)
             .collect();
-        expected.push(at("z", "n250", &path(&[0, 7])));
+        expected.push(at("z", "n250", &path(&[1, 3])));
         assert_eq!(weights_from(&g, "z").await, sorted(expected));
     }
 
@@ -3013,7 +3003,7 @@ mod tests {
     /// write after the attach is cancelled by a concurrent transaction
     /// When the follow-ups run
     /// Then that chunk is sent again and the attach succeeds: writes of 99 and 56 reach storage,
-    /// and all 250 edges are found from z at 0 7.
+    /// and all 250 edges are found from z at 1 3.
     #[tokio::test]
     async fn a_follow_up_cancelled_by_a_concurrent_transaction_is_sent_again() {
         let calls = Arc::new(Calls::default());
@@ -3036,19 +3026,19 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             reindex,
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(attached, Ok(()));
         assert_eq!(calls.reindexed(), [99, 56]);
-        assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[0, 7])));
+        assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[1, 3])));
     }
 
     /// Given z with weight edges to 250 sensors, attached under a while the first re-index
     /// write after the attach is throttled
     /// When the attach returns, and z's out-edges are re-indexed
     /// Then the attach is done but reported as ReindexIncomplete(z, Throttled), with the 95
-    /// edges of its transaction at 0 7 and the rest not; the re-index then writes all 250 in
+    /// edges of its transaction at 1 3 and the rest not; the re-index then writes all 250 in
     /// writes of 99, 99 and 52, and all are found.
     #[tokio::test]
     async fn a_failed_follow_up_is_reported_and_repaired_by_a_reindex() {
@@ -3064,7 +3054,7 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             |_| std::future::ready(Err(StoreError::Throttled)),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(
@@ -3074,18 +3064,18 @@ mod tests {
                 Box::new(GraphError::Throttled)
             ))
         );
-        assert_eq!(path_of(&g, "z").await, path(&[0, 7]));
+        assert_eq!(path_of(&g, "z").await, path(&[1, 3]));
         assert_eq!(weights_from(&g, "z").await.len(), 95);
         calls.reindexed();
         g.reindex_out_edges("z").await.unwrap();
         assert_eq!(calls.reindexed(), [99, 99, 52]);
-        assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[0, 7])));
+        assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[1, 3])));
     }
 
     /// Given a tree "part" whose edges "in" point from child to parent, path-indexed with "in"
     /// declared as an edge label
     /// When x is attached in p, then detached
-    /// Then attached, the tree edge itself, an out-edge of the child, carries x's new path 0;
+    /// Then attached, the tree edge itself, an out-edge of the child, carries x's new path 1;
     /// detached, the edge goes and nothing is indexed.
     #[tokio::test]
     async fn a_tree_edge_from_its_child_is_indexed_with_the_new_path() {
@@ -3109,7 +3099,7 @@ mod tests {
             .v_unchecked(["p"])
             .subtree_out_e("part", "in")
             .edges_with_paths();
-        assert_eq!(sourced(found.await.unwrap()), [at("x", "p", &path(&[0]))]);
+        assert_eq!(sourced(found.await.unwrap()), [at("x", "p", &path(&[1]))]);
         g.remove_edge("x", "in", "p").await.unwrap();
         let found = g
             .v_unchecked(["p"])
@@ -3192,7 +3182,7 @@ mod tests {
             |_| std::future::ready(Ok(edges.clone())),
             |w| (g.storage.put_edge)(w),
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
@@ -3212,13 +3202,13 @@ mod tests {
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
-        assert_eq!(path_of(&g, "x").await, path(&[0, 8]));
+        assert_eq!(path_of(&g, "x").await, path(&[1, 4]));
     }
 
-    /// Given the weighted forest, a at path 0 heading its partition with a weight edge to m1
+    /// Given the weighted forest, a at path 1 heading its partition with a weight edge to m1
     /// When the edge re-index port is given a's edge with a's keys as they are not (none), then
     /// with an edge to m9 that does not exist, then right, removing the edge's keys, then
-    /// setting them to E#a#weight and 0 again
+    /// setting them to E#a#weight and 1 again
     /// Then the first is Moved and the second Missing(a -> m9), each writing nothing; the third
     /// takes a's edge out of a's subtree, the fourth puts it back.
     #[tokio::test]
@@ -3232,9 +3222,9 @@ mod tests {
             sourced(found.edges_with_paths().await.unwrap())
         };
         let all = [
-            at("a", "m1", &path(&[0])),
-            at("c", "m2", &path(&[0, 2])),
-            at("e", "m3", &path(&[0, 2, 4])),
+            at("a", "m1", &path(&[1])),
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
         ];
         let keys = position(&memory, "a").await;
         let out = |target: &str| {
@@ -3262,7 +3252,7 @@ mod tests {
         assert_eq!(from_a().await, all[1..]);
         let set = EdgeIndexKeys {
             labels: "E#org#a#weight".to_owned(),
-            path: TreePath::parse(&path(&[0])).unwrap(),
+            path: TreePath::parse(&path(&[1])).unwrap(),
         };
         let back = (g.storage.reindex_edges)(write(keys, vec![(out("m1"), Some(set))]));
         assert_eq!(back.await, Ok(()));
@@ -3303,9 +3293,9 @@ mod tests {
             .await
             .unwrap();
         let all = [
-            at("a", "m1", &path(&[0])),
-            at("c", "m2", &path(&[0, 2])),
-            at("e", "m3", &path(&[0, 2, 4])),
+            at("a", "m1", &path(&[1])),
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
         ];
         assert_eq!(from("a").await, all[1..]);
         spent();
@@ -3349,10 +3339,10 @@ mod tests {
         assert_eq!(late, Err(GraphError::Conflict));
         let found = g.v_unchecked(["x"]).subtree_out_e("org", "weight");
         let found = sourced(found.edges_with_paths().await.unwrap());
-        assert_eq!(found, [at("x", "m1", &path(&[0, 7]))]);
+        assert_eq!(found, [at("x", "m1", &path(&[1, 3]))]);
     }
 
-    /// Given the weighted forest and c (under r and a, at 0 2) read as if under s and t at
+    /// Given the weighted forest and c (under r and a, at 1 1) read as if under s and t at
     /// the same path, as a path repeats across roots
     /// When a weight edge c -> m3 is added, and c's out-edges re-indexed, from that read
     /// Then both conflict, writing nothing: the ancestors as read no longer hold.
@@ -3377,7 +3367,7 @@ mod tests {
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
             |w| (g.storage.reindex_edges)(w),
-            &g.storage.ulid,
+            |k| (g.storage.next_ordinal)(k),
         )
         .await;
         assert_eq!(added, Err(GraphError::Conflict));
@@ -3394,9 +3384,9 @@ mod tests {
         let found = g.v_unchecked(["a"]).subtree_out_e("org", "weight");
         let found = sourced(found.edges_with_paths().await.unwrap());
         let wanted = [
-            at("a", "m1", &path(&[0])),
-            at("c", "m2", &path(&[0, 2])),
-            at("e", "m3", &path(&[0, 2, 4])),
+            at("a", "m1", &path(&[1])),
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
         ];
         assert_eq!(found, wanted);
     }

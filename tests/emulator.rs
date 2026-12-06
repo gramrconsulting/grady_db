@@ -18,7 +18,7 @@ use grady_db::domain::{
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
     get_vertices, put_edge, put_vertex, query_edges, query_index, query_prefix, query_range,
-    reindex_edges, ulid, update_edge as db_update_edge, update_vertex as db_update_vertex,
+    reindex_edges, update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
@@ -2026,7 +2026,10 @@ where
     let edges = |k| query_edges(client, table, k, Read::Strong);
     let reindex = |w| reindex_edges(client, table, w);
     let props = Properties::new();
-    add_edge_indexed(e, &props, &trees, read, edges, write, reindex, ulid).await
+    add_edge_indexed(e, &props, &trees, read, edges, write, reindex, |k| {
+        dynamodb::next_ordinal(client, table, k)
+    })
+    .await
 }
 
 /// Removes `e` as [`attach_planned`] adds one.
@@ -2285,7 +2288,7 @@ async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
             edges,
             write,
             |w| reindex_edges(client, table, w),
-            ulid,
+            |k| dynamodb::next_ordinal(client, table, k),
         )
         .await
     })
@@ -2314,15 +2317,15 @@ async fn path_of(client: &Client, table: &str, id: &str) -> String {
     path.as_str().to_owned()
 }
 
-/// `id`'s stored path, asserted to be `above`'s (empty under a root) plus one ULID component:
-/// `q`, its length in base 36, then 26 lower-case Crockford digits.
+/// `id`'s stored path, asserted to be `above`'s (empty under a root) plus one ordinal
+/// component: its digit count in base 36, then that many base-36 digits.
 async fn path_under(client: &Client, table: &str, id: &str, above: &str) -> String {
     let path = path_of(client, table, id).await;
     let component = path.strip_prefix(above).expect("under its parent");
-    let crockford = |c: char| c.is_ascii_digit() || c.is_ascii_lowercase() && !"ilou".contains(c);
-    let digits = component.strip_prefix('q').unwrap_or_default();
+    let count = component.chars().next().and_then(|c| c.to_digit(36));
     assert!(
-        digits.len() == 26 && digits.chars().all(crockford),
+        count.is_some_and(|n| n as usize + 1 == component.len())
+            && TreePath::parse(component).is_some(),
         "{path}"
     );
     path
@@ -2385,7 +2388,9 @@ async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
         put_edge(&client, &table, w).await
     };
     let props = Properties::new();
-    let late = add_edge_indexed(&site, &props, &trees, get, edges, put, reindex, ulid);
+    let late = add_edge_indexed(&site, &props, &trees, get, edges, put, reindex, |k| {
+        dynamodb::next_ordinal(&client, &table, k)
+    });
     assert_eq!(late.await, Err(GraphError::Conflict));
     assert_eq!(position(&client, &table, "north").await, None);
     assert_eq!(revision().await, 4);
@@ -2672,7 +2677,7 @@ async fn position(client: &Client, table: &str, id: &str) -> Option<IndexKeys> {
 
 /// Given acme, north, hall, m1 and zeta in DynamoDB and the org tree indexed by path
 /// When acme has_site north, north has_building hall and acme has_sensor m1 are added
-/// Then each child's membership item holds its index keys, its path (one ULID component a
+/// Then each child's membership item holds its index keys, its path (one ordinal component a
 /// level) also on its vertex item, acme no
 /// #nxt; detached, m1 holds no index key; an attach under acme
 /// computed before m1 was detached and attached again succeeds, as siblings do not conflict; an
@@ -2755,7 +2760,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_membership_items() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(late, Ok(()));
@@ -2778,7 +2783,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_membership_items() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -3029,7 +3034,7 @@ async fn attach_at_ordinal(client: &Client, table: &str, e: &Edge, old: &str, ne
         |k| query_edges(client, table, k, Read::Strong),
         put,
         |w| reindex_edges(client, table, w),
-        ulid,
+        |k| dynamodb::next_ordinal(client, table, k),
     )
     .await
     .unwrap();
@@ -3048,12 +3053,12 @@ async fn attach_at_ordinal(client: &Client, table: &str, e: &Edge, old: &str, ne
 /// Given acme over north at the ordinal path 10 and north over hall at 1010, written as the
 /// code before ULID components did, acme and north each with the #nxt counter it left
 /// When m1 is attached under north and zeta under hall now
-/// Then acme and north read as before; m1 and zeta get ULID components below the old paths;
+/// Then acme and north read as before; m1 and zeta get counted components below the old paths;
 /// descendants and children from the GSIs hold old and new paths alike; north's #nxt is left
 /// as it was.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
-async fn a_tree_with_ordinal_paths_grows_with_ulid_components_in_dynamodb() {
+async fn a_tree_with_ordinal_paths_grows_with_counted_components_in_dynamodb() {
     let (client, table) = plant("path-ordinal").await;
     attach_at_ordinal(&client, &table, &edge("acme", "has_site", "north"), "10", 1).await;
     attach_at_ordinal(
@@ -3215,7 +3220,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -3300,7 +3305,7 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -3457,7 +3462,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
         |_| std::future::ready(Ok(edges.clone())),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -3657,7 +3662,7 @@ async fn a_write_from_a_read_at_the_same_path_under_other_ancestors_conflicts_in
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(added, Err(GraphError::Conflict));
@@ -3760,7 +3765,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         reindex,
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(attached, Ok(()));
@@ -3826,7 +3831,7 @@ async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         removing,
-        ulid,
+        |k| dynamodb::next_ordinal(&client, &table, k),
     )
     .await;
     assert_eq!(attached, Ok(()));

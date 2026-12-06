@@ -22,7 +22,6 @@ use crate::logic::StoreError;
 #[derive(Debug, Clone, Default)]
 pub struct Memory(
     Arc<Mutex<BTreeMap<Key, Item>>>,
-    Arc<AtomicU64>,
     Arc<Mutex<BTreeMap<(Key, String), u64>>>,
 );
 
@@ -66,10 +65,6 @@ impl Memory {
             .delete_edge(self.port(Self::delete_edge))
             .reindex_edges(self.port(Self::reindex_edges))
             .next_ordinal(self.port(Self::next_ordinal))
-            .ulid({
-                let memory = self.clone();
-                move || memory.ulid()
-            })
             .build()
     }
 
@@ -79,11 +74,6 @@ impl Memory {
     ) -> impl Fn(In) -> Stored<Out> + Send + Sync + 'static {
         let memory = self.clone();
         move |input| Box::pin(ready(op(&memory, input)))
-    }
-
-    /// The ULIDs 0, 1, 2, ... in the order asked for, so tests can tell the paths they get.
-    fn ulid(&self) -> Ulid {
-        Ulid::new(0, self.1.fetch_add(1, Ordering::Relaxed).into())
     }
 
     pub(crate) fn items(&self) -> MutexGuard<'_, BTreeMap<Key, Item>> {
@@ -250,7 +240,7 @@ impl Memory {
             items.remove(&k);
         }
         // The counters are attributes of the vertex item, so they go with it.
-        let mut counters = self.2.lock().expect("a writer panicked while counting");
+        let mut counters = self.1.lock().expect("a writer panicked while counting");
         counters.retain(|(k, _), _| *k != write.key);
         Ok(())
     }
@@ -261,7 +251,7 @@ impl Memory {
         if !matches!(items.get(&parent), Some(Item::Vertex(_))) {
             return Err(StoreError::Missing(parent));
         }
-        let mut counters = self.2.lock().expect("a writer panicked while counting");
+        let mut counters = self.1.lock().expect("a writer panicked while counting");
         let count = counters.entry((parent, tree)).or_default();
         *count += 1;
         Ok(*count)
@@ -596,15 +586,6 @@ mod tests {
         assert_eq!(next("a", "org").await, Ok(1));
     }
 
-    /// Given two memories
-    /// Then each gives the ULIDs 0, 1, 2, ... in turn, apart from the other.
-    #[test]
-    fn a_memory_counts_its_ulids() {
-        let (one, two) = (Memory::new().storage(), Memory::new().storage());
-        let counted = [(one.ulid)(), (one.ulid)(), (two.ulid)(), (one.ulid)()];
-        assert_eq!(counted, [0, 1, 0, 2].map(|n| Ulid::new(0, n)));
-    }
-
     /// Given two vertices added, then each is stamped with its own ULID: 26 lower-case
     /// Crockford digits, as DynamoDB's adapter stamps it.
     #[tokio::test]
@@ -682,7 +663,7 @@ mod tests {
         for (source, target) in [("root", "mid"), ("mid", "leaf")] {
             let (get, put) = (|k| (s.get_vertices)((k, Read::Strong)), |w| (s.put_edge)(w));
             let e = edge(source, target);
-            let ulid = || (s.ulid)();
+            let next = |k| (s.next_ordinal)(k);
             add_edge_indexed(
                 &e,
                 &Properties::new(),
@@ -691,7 +672,7 @@ mod tests {
                 edges,
                 put,
                 reindex,
-                ulid,
+                next,
             )
             .await
             .unwrap();

@@ -22,7 +22,7 @@ use grady_db::domain::{
     Value, Vertex, VertexId,
 };
 use grady_db::dynamodb::{
-    self, get_vertices, put_edge, put_vertex, query_edges, reindex_edges, ulid,
+    self, get_vertices, next_ordinal, put_edge, put_vertex, query_edges, reindex_edges,
 };
 use grady_db::graph::{Branches, Graph as Handle, Port, Storage, Sub, between, gte};
 use grady_db::keys;
@@ -514,8 +514,9 @@ async fn import() -> Imported {
                     };
                     let edges = |k| query_edges(client, TABLE, k, keys::Read::Strong);
                     let reindex = |w| reindex_edges(client, TABLE, w);
+                    let next = |k| next_ordinal(client, TABLE, k);
                     let added =
-                        add_edge_indexed(edge, props, trees, read, edges, write, reindex, ulid);
+                        add_edge_indexed(edge, props, trees, read, edges, write, reindex, next);
                     match added.await {
                         Err(GraphError::Conflict) => bump(conflicts),
                         Err(e) => return Err(e),

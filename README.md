@@ -290,7 +290,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### The path index
 
-Every declared tree is indexed by path, with the partition depth and edge labels its `Tree` declares. A vertex attached in a tree gets a membership item there with its path below its root (one 27-byte component per level: a ULID given when it is attached), its label and a copy of its properties, and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` read the vertex item.
+Every declared tree is indexed by path, with the partition depth and edge labels its `Tree` declares. A vertex attached in a tree gets a membership item there with its path below its root (one component per level: its ordinal among its parent's children, counted when it is attached, in base 36 led by its digit count, 2 to 5 bytes up to about 1.6 million children), its label and a copy of its properties, and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` read the vertex item.
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
@@ -367,8 +367,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(e, path)| (e.edge.source.as_str(), path.as_ref().map_or("", |p| p.as_str())))
         .collect();
     let [(north, above), (hall, path)] = sources[..] else { panic!("two edges") };
-    // One 27-byte component a level: a ULID led by its length.
-    assert_eq!((north, hall, above.len(), &path[..27]), ("north", "hall", 27, above));
+    // One component a level: the ordinal among its parent's children, led by its digit count.
+    assert_eq!((north, hall, above, path), ("north", "hall", "11", "1111"));
     Ok(())
 }
 ```

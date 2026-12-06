@@ -75,7 +75,6 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         .delete_edge(port!(delete_edge))
         .reindex_edges(port!(reindex_edges))
         .next_ordinal(port!(next_ordinal))
-        .ulid(ulid)
         .build()
 }
 
@@ -255,7 +254,7 @@ const DEGREE: &str = "dgr";
 const REVISION: &str = "rev";
 const BORN: &str = "crtd";
 
-/// A ULID no other path component or creation stamp gets: the time and 80 random bits.
+/// A ULID no other creation stamp gets: the time and 80 random bits.
 pub fn ulid() -> Ulid {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let millis = since.map_or(0, |d| d.as_millis() as u64);

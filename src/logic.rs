@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use futures_util::future::try_join_all;
+
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Labels, Parent, ParseError, Predicate,
     Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
@@ -10,7 +12,7 @@ use crate::domain::{
 use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
     IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Record, Reindex, Stay,
-    TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
+    TreePath, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
     edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
     label_partition, membership_key, range_key, subtree_partition, vertex_from_membership_key,
     vertex_key,
@@ -435,7 +437,9 @@ where
     let no_read = |_| std::future::ready(Ok(Vec::new()));
     let no_edges = |_| std::future::ready(Ok(Vec::new()));
     let no_reindex = |_| std::future::ready(Ok(()));
-    let no_ulid = || unreachable!("only an attach in a declared tree takes a ULID");
+    let no_ordinal = |_| -> std::future::Ready<Result<u64, StoreError>> {
+        unreachable!("only an attach in a declared tree takes an ordinal")
+    };
     let none = &Trees::new();
     add_edge_indexed(
         edge,
@@ -445,7 +449,7 @@ where
         no_edges,
         put_edge_fn,
         no_reindex,
-        no_ulid,
+        no_ordinal,
     )
     .await
 }
@@ -460,7 +464,10 @@ where
 /// and retry. There is no backfill: an edge added without its tree declared is not in the tree.
 ///
 /// The attach writes the child's membership item, so it is 5 operations at any depth. The child's path is the parent's as read
-/// plus a ULID from `ulid_fn`, so siblings attached at once do not conflict; a parent moved
+/// plus the parent's next ordinal in that tree, counted by `next_ordinal_fn` (one call per tree
+/// attached in, only once nothing read refuses it; a gap if the write then fails), so siblings
+/// attached at once do not conflict; a parent gone since the read is
+/// [`GraphError::VertexMissing`]. A parent moved
 /// since the read is a [`GraphError::Conflict`], as is a child whose revision moved since: the
 /// attach copies its properties, and moves its revision on. A path over 1,024 bytes is refused
 /// ([`GraphError::PathTooLong`], after the read).
@@ -481,7 +488,7 @@ where
 /// again in between is left to that move. If a follow-up fails, the attach stays and [`GraphError::ReindexIncomplete`] names the
 /// child: run [`reindex_out_edges`] on it.
 #[allow(clippy::too_many_arguments)]
-pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF, U>(
+pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF, O, OF>(
     edge: &Edge,
     properties: &Properties,
     trees: &Trees,
@@ -489,7 +496,7 @@ pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF, U>(
     query_edges_fn: E,
     put_edge_fn: F,
     reindex_edges_fn: R,
-    ulid_fn: U,
+    next_ordinal_fn: O,
 ) -> Result<(), GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
@@ -500,8 +507,9 @@ where
     Fut: Future<Output = Result<(), StoreError>>,
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
-    // Fn: one ULID per path-indexed tree the edge attaches its child in.
-    U: Fn() -> Ulid,
+    // Fn: one ordinal per tree the edge attaches its child in.
+    O: Fn((Key, String)) -> OF,
+    OF: Future<Output = Result<u64, StoreError>>,
 {
     let source = vertex_key(&edge.source);
     let roles = tree_roles(edge, trees);
@@ -516,7 +524,7 @@ where
     };
     let mut attach = match roles.is_empty() {
         true => Vec::new(),
-        false => attaching(edge, &roles, &read, &query_edges_fn, &ulid_fn).await?,
+        false => attaching(edge, &roles, &read, &query_edges_fn, &next_ordinal_fn).await?,
     };
     let indexed = match declaring {
         Some((tree, declared)) => Some(indexed_edge(tree, declared, edge, &read, &attach)?),
@@ -809,17 +817,18 @@ fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, Graph
 /// The attachments of `edge`'s child end under its parent end, one per tree in `roles`, from
 /// the `read` of both vertices; refused if a child has a parent or children there. Every
 /// refusal is decided before a path component is taken.
-async fn attaching<E, EF, U>(
+async fn attaching<E, EF, O, OF>(
     edge: &Edge,
     roles: &[Role<'_>],
     read: &HashMap<Key, Record>,
     query_edges_fn: &E,
-    ulid_fn: &U,
+    next_ordinal_fn: &O,
 ) -> Result<Vec<Attach>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    U: Fn() -> Ulid,
+    O: Fn((Key, String)) -> OF,
+    OF: Future<Output = Result<u64, StoreError>>,
 {
     let record = |id: &VertexId| {
         read.get(&vertex_key(id))
@@ -842,8 +851,17 @@ where
         }
         let label = Label::parse(&child_record.label)
             .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
-        let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
+        let parent_record = record(parent)?;
+        let mut ancestors = ancestors_in(parent, parent_record, tree)?;
         ancestors.push((*parent).clone());
+        // The shortest component, so a parent too deep is refused without taking a count.
+        let above = parent_record.trees.get(tree.as_str());
+        let above = above
+            .and_then(|p| p.path.as_ref())
+            .map_or(0, |p| p.as_str().len());
+        if above + 2 > MAX_PATH {
+            return Err(GraphError::PathTooLong(above + 2));
+        }
         planned.push((
             tree,
             *declared,
@@ -854,8 +872,19 @@ where
             ancestors,
         ));
     }
+    let counted = planned.iter().map(|(tree, _, parent, ..)| async move {
+        let key = vertex_key(parent);
+        let ordinal = next_ordinal_fn((key, tree.as_str().to_owned())).await;
+        ordinal.map_err(|e| match e {
+            StoreError::Missing(_) => GraphError::VertexMissing((*parent).clone()),
+            e => storage(e),
+        })
+    });
+    let ordinals = try_join_all(counted).await?;
     let mut attach = Vec::new();
-    for (tree, declared, parent, child, child_record, label, ancestors) in planned {
+    for ((tree, declared, parent, child, child_record, label, ancestors), ordinal) in
+        planned.into_iter().zip(ordinals)
+    {
         let indexed = indexed(
             tree,
             declared,
@@ -864,7 +893,7 @@ where
             &ancestors,
             &label,
             child,
-            ulid_fn(),
+            ordinal,
         )?;
         let keys = Some(&indexed.keys);
         // The edge added here gets its keys from its put; re-indexing it too would be a second
@@ -894,7 +923,7 @@ where
 }
 
 /// The index keys of `child`, labelled `label` and read as `child_record`, with the path
-/// component `ulid` under the vertex `parent` as read, the last of `ancestors`.
+/// component `ordinal` under the vertex `parent` as read, the last of `ancestors`.
 #[allow(clippy::too_many_arguments)]
 fn indexed(
     tree: &TreeName,
@@ -904,11 +933,11 @@ fn indexed(
     ancestors: &[VertexId],
     label: &Label,
     child: &VertexId,
-    ulid: Ulid,
+    ordinal: u64,
 ) -> Result<Indexed, GraphError> {
     let parent_place = parent.trees.get(tree.as_str());
     let parent_path = parent_place.and_then(|p| p.path.as_ref());
-    let path = TreePath::below(parent_path, ulid);
+    let path = TreePath::below(parent_path, ordinal);
     if path.as_str().len() > MAX_PATH {
         return Err(GraphError::PathTooLong(path.as_str().len()));
     }
@@ -1494,8 +1523,8 @@ mod tests {
         {
             let edges = |k| self.query_edges(k);
             let reindex = |w| (self.1.reindex_edges)(w);
-            let ulid = || (self.1.ulid)();
-            add_edge_indexed(e, properties, trees, get, edges, put, reindex, ulid).await
+            let next = |k| (self.1.next_ordinal)(k);
+            add_edge_indexed(e, properties, trees, get, edges, put, reindex, next).await
         }
 
         /// Removes `e` as [`Store::add_planned`] adds one.
@@ -3688,10 +3717,11 @@ mod tests {
         assert_send(add_edge(&edge, &Properties::new(), written));
         assert_send(update_edge(&edge, &changes, written));
         assert_send(remove_edge(&edge, written));
-        let ulid = || -> Ulid { unreachable!("no attach runs") };
+        let next =
+            |_| -> std::future::Ready<Result<u64, StoreError>> { unreachable!("no attach runs") };
         let props = Properties::new();
         assert_send(add_edge_indexed(
-            &edge, &props, &trees, records, edge_items, written, written, ulid,
+            &edge, &props, &trees, records, edge_items, written, written, next,
         ));
         assert_send(remove_edge_indexed(
             &edge, &trees, records, edge_items, written, written,
