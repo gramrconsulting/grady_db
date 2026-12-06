@@ -1646,19 +1646,16 @@ fn sorted<T>(traversers: Vec<T>, value: impl Fn(&T) -> Option<Value>, order: Ord
     kept.into_iter().map(|(_, t)| t).collect()
 }
 
-/// One step applied to a frontier. Filters, `dedup` and `limit` keep the frontier's order
-/// (`dedup` the first traverser per element, `limit` the first n): `order` relies on it.
-#[allow(clippy::too_many_arguments)]
-async fn apply<E, EF, G, GF, B, BF, Q, QF, X, XF>(
-    step: &Step,
-    frontier: Frontier,
-    query_edges_fn: &E,
-    get_vertices_fn: &G,
-    get_edges_fn: &B,
-    query_prefix_fn: &Q,
-    query_index_fn: &X,
-    cache: &mut Cache,
-) -> Result<Frontier, GraphError>
+/// The storage closures that a run calls many times, bound once for the steps below.
+struct Stores<'a, E, G, B, Q, X> {
+    query_edges_fn: &'a E,
+    get_vertices_fn: &'a G,
+    get_edges_fn: &'a B,
+    query_prefix_fn: &'a Q,
+    query_index_fn: &'a X,
+}
+
+impl<E, EF, G, GF, B, BF, Q, QF, X, XF> Stores<'_, E, G, B, Q, X>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
@@ -1671,286 +1668,293 @@ where
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
-    use Frontier::{Edges, Vertices};
-    if frontier.is_empty() {
-        return Ok(frontier);
-    }
-    let keep = |edges: Vec<(EdgeAt, Path)>, test: &dyn Fn(&EdgeWithProperties) -> bool| {
-        Edges(edges.into_iter().filter(|((e, _), _)| test(e)).collect())
-    };
-    let reach = |id: VertexId, path: &Path| {
-        let path = visit(path, || Element::Vertex(id.clone()));
-        (id, path)
-    };
-    let ends = |edges: Vec<(EdgeAt, Path)>, end: fn(EdgeAt) -> VertexId| {
-        Vertices(
-            edges
-                .into_iter()
-                .map(|(at, path)| reach(end(at), &path))
-                .collect(),
-        )
-    };
-    Ok(match (step, frontier) {
-        (Step::Edges(directions, labels, in_path), Vertices(ids)) => {
-            Edges(expand(&ids, directions, labels, *in_path, query_edges_fn).await?)
+    /// One step applied to a frontier. Filters, `dedup` and `limit` keep the frontier's order
+    /// (`dedup` the first traverser per element, `limit` the first n): `order` relies on it.
+    async fn apply(
+        &self,
+        step: &Step,
+        frontier: Frontier,
+        cache: &mut Cache,
+    ) -> Result<Frontier, GraphError> {
+        let Self {
+            query_edges_fn,
+            get_vertices_fn,
+            get_edges_fn,
+            query_prefix_fn,
+            query_index_fn,
+        } = *self;
+        use Frontier::{Edges, Vertices};
+        if frontier.is_empty() {
+            return Ok(frontier);
         }
-        (Step::EdgesWith(directions, labels, others, in_path), Vertices(ids)) => {
-            let found = between(
-                &ids,
-                directions,
-                labels,
-                others,
-                *in_path,
-                cache,
-                get_edges_fn,
-            );
-            Edges(found.await?)
-        }
-        (Step::InV, Edges(edges)) => ends(edges, |(e, _)| e.edge.target),
-        (Step::OutV, Edges(edges)) => ends(edges, |(e, _)| e.edge.source),
-        (Step::OtherV, Edges(edges)) => ends(edges, |(e, from)| match from {
-            Direction::Out => e.edge.target,
-            Direction::In => e.edge.source,
-        }),
-        (Step::BothV, Edges(edges)) => Vertices(
-            edges
-                .into_iter()
-                .flat_map(|((e, _), path)| {
-                    [e.edge.source, e.edge.target].map(|id| reach(id, &path))
-                })
-                .collect(),
-        ),
-        (Step::Dedup, Vertices(ids)) => {
-            let mut seen = HashSet::new();
+        let keep = |edges: Vec<(EdgeAt, Path)>, test: &dyn Fn(&EdgeWithProperties) -> bool| {
+            Edges(edges.into_iter().filter(|((e, _), _)| test(e)).collect())
+        };
+        let reach = |id: VertexId, path: &Path| {
+            let path = visit(path, || Element::Vertex(id.clone()));
+            (id, path)
+        };
+        let ends = |edges: Vec<(EdgeAt, Path)>, end: fn(EdgeAt) -> VertexId| {
             Vertices(
-                ids.into_iter()
-                    .filter(|(id, path)| seen.insert((origin(path), id.clone())))
-                    .collect(),
-            )
-        }
-        (Step::Limit(n), Vertices(ids)) => Vertices(limited(ids, *n)),
-        (Step::Dedup, Edges(edges)) => {
-            let mut seen = HashSet::new();
-            Edges(
                 edges
                     .into_iter()
-                    .filter(|((e, _), path)| seen.insert((origin(path), e.edge.clone())))
+                    .map(|(at, path)| reach(end(at), &path))
                     .collect(),
             )
-        }
-        (Step::Limit(n), Edges(edges)) => Edges(limited(edges, *n)),
-        (Step::Union(branches), frontier) => {
-            let mut found = Vec::new();
-            for branch in branches {
-                let mut reached = frontier.clone();
-                for step in branch {
-                    let next = apply(
-                        step,
-                        reached,
-                        query_edges_fn,
-                        get_vertices_fn,
-                        get_edges_fn,
-                        query_prefix_fn,
-                        query_index_fn,
-                        cache,
-                    );
-                    reached = Box::pin(next).await?;
+        };
+        Ok(match (step, frontier) {
+            (Step::Edges(directions, labels, in_path), Vertices(ids)) => {
+                Edges(expand(&ids, directions, labels, *in_path, query_edges_fn).await?)
+            }
+            (Step::EdgesWith(directions, labels, others, in_path), Vertices(ids)) => {
+                let found = between(
+                    &ids,
+                    directions,
+                    labels,
+                    others,
+                    *in_path,
+                    cache,
+                    get_edges_fn,
+                );
+                Edges(found.await?)
+            }
+            (Step::InV, Edges(edges)) => ends(edges, |(e, _)| e.edge.target),
+            (Step::OutV, Edges(edges)) => ends(edges, |(e, _)| e.edge.source),
+            (Step::OtherV, Edges(edges)) => ends(edges, |(e, from)| match from {
+                Direction::Out => e.edge.target,
+                Direction::In => e.edge.source,
+            }),
+            (Step::BothV, Edges(edges)) => Vertices(
+                edges
+                    .into_iter()
+                    .flat_map(|((e, _), path)| {
+                        [e.edge.source, e.edge.target].map(|id| reach(id, &path))
+                    })
+                    .collect(),
+            ),
+            (Step::Dedup, Vertices(ids)) => {
+                let mut seen = HashSet::new();
+                Vertices(
+                    ids.into_iter()
+                        .filter(|(id, path)| seen.insert((origin(path), id.clone())))
+                        .collect(),
+                )
+            }
+            (Step::Limit(n), Vertices(ids)) => Vertices(limited(ids, *n)),
+            (Step::Dedup, Edges(edges)) => {
+                let mut seen = HashSet::new();
+                Edges(
+                    edges
+                        .into_iter()
+                        .filter(|((e, _), path)| seen.insert((origin(path), e.edge.clone())))
+                        .collect(),
+                )
+            }
+            (Step::Limit(n), Edges(edges)) => Edges(limited(edges, *n)),
+            (Step::Union(branches), frontier) => {
+                let mut found = Vec::new();
+                for branch in branches {
+                    let mut reached = frontier.clone();
+                    for step in branch {
+                        let next = self.apply(step, reached, cache);
+                        reached = Box::pin(next).await?;
+                    }
+                    found.push(reached);
                 }
-                found.push(reached);
+                joined(found)
             }
-            joined(found)
-        }
-        (Step::Where(sub), frontier) => {
-            sifted(
-                sub,
-                true,
-                frontier,
-                query_edges_fn,
-                get_vertices_fn,
-                get_edges_fn,
-                query_prefix_fn,
-                query_index_fn,
-                cache,
-            )
-            .await?
-        }
-        (Step::Not(sub), frontier) => {
-            sifted(
-                sub,
-                false,
-                frontier,
-                query_edges_fn,
-                get_vertices_fn,
-                get_edges_fn,
-                query_prefix_fn,
-                query_index_fn,
-                cache,
-            )
-            .await?
-        }
-        (Step::Order(key, order), Vertices(ids)) => {
-            load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
-            let value = |(id, _): &(VertexId, Path)| {
-                cache.vertices[id].as_ref()?.properties.get(key).cloned()
-            };
-            Vertices(sorted(ids, value, *order))
-        }
-        (Step::Order(key, order), Edges(edges)) => Edges(sorted(
-            edges,
-            |((e, _), _)| e.properties.get(key).cloned(),
-            *order,
-        )),
-        (Step::Ancestors(tree), Vertices(ids)) => {
-            load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
-            let mut above = Vec::new();
-            for (id, path) in &ids {
-                let ancestors = cache.ancestors.get(id).and_then(|a| a.get(tree));
-                above.extend((ancestors.into_iter().flatten()).map(|a| reach(a.clone(), path)));
+            (Step::Where(sub), frontier) => {
+                sifted(
+                    sub,
+                    true,
+                    frontier,
+                    query_edges_fn,
+                    get_vertices_fn,
+                    get_edges_fn,
+                    query_prefix_fn,
+                    query_index_fn,
+                    cache,
+                )
+                .await?
             }
-            Vertices(above)
-        }
-        (Step::Nearest(tree, sub), Vertices(ids)) => {
-            load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
-            // Each traverser's candidates: its vertex, then its ancestors nearest first.
-            let chains: Vec<Vec<VertexId>> = (ids.iter())
-                .map(|(id, _)| {
-                    let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
-                    let above = above.into_iter().flatten().rev();
-                    std::iter::once(id).chain(above).cloned().collect()
-                })
-                .collect();
-            let candidates = distinct(chains.iter().flatten()).into_iter();
-            let candidates = Vertices(candidates.map(|id| (id.clone(), None)).collect());
-            let passed = sifted(
-                sub,
-                true,
-                candidates,
-                query_edges_fn,
-                get_vertices_fn,
-                get_edges_fn,
-                query_prefix_fn,
-                query_index_fn,
-                cache,
-            );
-            let passed: HashSet<VertexId> = (Box::pin(passed).await?.vertices().into_iter())
-                .map(|(id, _)| id)
-                .collect();
-            let nearest = |((id, path), chain): ((VertexId, Path), Vec<VertexId>)| {
-                let found = chain.into_iter().find(|c| passed.contains(c))?;
-                Some(match found == id {
-                    true => (id, path),
-                    false => reach(found, &path),
-                })
-            };
-            Vertices(ids.into_iter().zip(chains).filter_map(nearest).collect())
-        }
-        (Step::Descendants(tree, label), Vertices(ids)) => {
-            Vertices(descend(&ids, tree, label.as_ref(), query_prefix_fn).await?)
-        }
-        (Step::PathDescendants(depth, tree, label), Vertices(ids)) => {
-            let (depth, label) = (*depth, label.as_ref());
-            // A start at the partition depth heads a partition: that is read whole beside the
-            // read of the starts, which tells whether it was the right guess.
-            let starts = distinct(ids.iter().map(|(id, _)| id));
-            let guessed = bounded(starts, |start| async move {
-                let query = partition_query(start, label, "");
-                let found = query_index_fn(query).await.map_err(storage)?;
-                Ok::<_, GraphError>((start, found))
-            });
-            let placed = load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn);
-            let (guessed, ()) = futures_util::future::try_join(guessed, placed).await?;
-            let guessed: HashMap<&VertexId, Vec<IndexItem>> = guessed.into_iter().collect();
-            let places = places(&ids, cache, tree);
-            let (places, guessed) = (&places, &guessed);
-            let found = from_index(&ids, cache, |start| async move {
-                let Some((above, path)) = places.get(start) else {
-                    return Ok(Vec::new());
+            (Step::Not(sub), frontier) => {
+                sifted(
+                    sub,
+                    false,
+                    frontier,
+                    query_edges_fn,
+                    get_vertices_fn,
+                    get_edges_fn,
+                    query_prefix_fn,
+                    query_index_fn,
+                    cache,
+                )
+                .await?
+            }
+            (Step::Order(key, order), Vertices(ids)) => {
+                load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+                let value = |(id, _): &(VertexId, Path)| {
+                    cache.vertices[id].as_ref()?.properties.get(key).cloned()
                 };
-                let mut found = match above.len().cmp(&depth) {
-                    std::cmp::Ordering::Equal => guessed[start].clone(),
-                    // Below the partition depth: the part of its head's partition under its path.
-                    std::cmp::Ordering::Greater => {
-                        // A vertex with ancestors has a path.
-                        let path = path
-                            .as_ref()
-                            .ok_or(GraphError::CorruptVertex(start.clone()))?;
-                        let query = partition_query(&above[depth], label, path.as_str());
-                        query_index_fn(query).await.map_err(storage)?
-                    }
-                    std::cmp::Ordering::Less => {
-                        below(start, depth - above.len(), label, query_index_fn).await?
-                    }
+                Vertices(sorted(ids, value, *order))
+            }
+            (Step::Order(key, order), Edges(edges)) => Edges(sorted(
+                edges,
+                |((e, _), _)| e.properties.get(key).cloned(),
+                *order,
+            )),
+            (Step::Ancestors(tree), Vertices(ids)) => {
+                load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+                let mut above = Vec::new();
+                for (id, path) in &ids {
+                    let ancestors = cache.ancestors.get(id).and_then(|a| a.get(tree));
+                    above.extend((ancestors.into_iter().flatten()).map(|a| reach(a.clone(), path)));
+                }
+                Vertices(above)
+            }
+            (Step::Nearest(tree, sub), Vertices(ids)) => {
+                load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
+                // Each traverser's candidates: its vertex, then its ancestors nearest first.
+                let chains: Vec<Vec<VertexId>> = (ids.iter())
+                    .map(|(id, _)| {
+                        let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
+                        let above = above.into_iter().flatten().rev();
+                        std::iter::once(id).chain(above).cloned().collect()
+                    })
+                    .collect();
+                let candidates = distinct(chains.iter().flatten()).into_iter();
+                let candidates = Vertices(candidates.map(|id| (id.clone(), None)).collect());
+                let passed = sifted(
+                    sub,
+                    true,
+                    candidates,
+                    query_edges_fn,
+                    get_vertices_fn,
+                    get_edges_fn,
+                    query_prefix_fn,
+                    query_index_fn,
+                    cache,
+                );
+                let passed: HashSet<VertexId> = (Box::pin(passed).await?.vertices().into_iter())
+                    .map(|(id, _)| id)
+                    .collect();
+                let nearest = |((id, path), chain): ((VertexId, Path), Vec<VertexId>)| {
+                    let found = chain.into_iter().find(|c| passed.contains(c))?;
+                    Some(match found == id {
+                        true => (id, path),
+                        false => reach(found, &path),
+                    })
                 };
-                found.retain(|item| Some(&item.path) != path.as_ref());
-                Ok(found)
-            });
-            Vertices(found.await?)
-        }
-        (Step::PathChildren(label), Vertices(ids)) => {
-            let label = label.as_ref();
-            let found = from_index(&ids, cache, |parent| async move {
-                let query = IndexQuery {
-                    index: TreeIndex::Children,
-                    partition: children_partition(parent),
-                    prefix: children_prefix(label),
-                };
-                query_index_fn(query).await.map_err(storage)
-            });
-            Vertices(found.await?)
-        }
-        (Step::Children(tree, _), Vertices(_)) | (Step::SubtreeOutE(tree, _), Vertices(_)) => {
-            return Err(GraphError::NotPathIndexed(tree.clone()));
-        }
-        (Step::PathOutE(.., label, false), Vertices(_)) => {
-            return Err(GraphError::NotEdgeIndexed(label.clone()));
-        }
-        (Step::PathOutE(depth, tree, label, true), Vertices(ids)) => {
-            let found = subtree_edges(
-                &ids,
-                *depth,
-                tree,
-                label,
-                get_vertices_fn,
-                query_index_fn,
-                cache,
-            );
-            Edges(found.await?)
-        }
-        (Step::HasId(wanted), Vertices(ids)) => Vertices(
-            ids.into_iter()
-                .filter(|(id, _)| wanted.contains(id))
-                .collect(),
-        ),
-        (Step::SimplePath, Vertices(ids)) => Vertices(
-            ids.into_iter()
-                .filter(|(_, path)| is_simple(path))
-                .collect(),
-        ),
-        (Step::SimplePath, Edges(edges)) => Edges(
-            edges
-                .into_iter()
-                .filter(|(_, path)| is_simple(path))
-                .collect(),
-        ),
-        (Step::HasLabel(label), Edges(edges)) => keep(edges, &|e| e.edge.label == *label),
-        (Step::Has(key, value), Edges(edges)) => {
-            keep(edges, &|e| e.properties.get(key) == Some(value))
-        }
-        (Step::HasWhere(key, predicate), Edges(edges)) => keep(edges, &|e| {
-            e.properties.get(key).is_some_and(|x| predicate.test(x))
-        }),
-        (Step::HasKey(key), Edges(edges)) => keep(edges, &|e| e.properties.contains_key(key)),
-        (Step::HasNot(key), Edges(edges)) => keep(edges, &|e| !e.properties.contains_key(key)),
-        (
-            Step::HasLabel(_)
-            | Step::Has(..)
-            | Step::HasWhere(..)
-            | Step::HasKey(_)
-            | Step::HasNot(_),
-            Vertices(ids),
-        ) => Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?),
-        (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
-    })
+                Vertices(ids.into_iter().zip(chains).filter_map(nearest).collect())
+            }
+            (Step::Descendants(tree, label), Vertices(ids)) => {
+                Vertices(descend(&ids, tree, label.as_ref(), query_prefix_fn).await?)
+            }
+            (Step::PathDescendants(depth, tree, label), Vertices(ids)) => {
+                let (depth, label) = (*depth, label.as_ref());
+                // A start at the partition depth heads a partition: that is read whole beside the
+                // read of the starts, which tells whether it was the right guess.
+                let starts = distinct(ids.iter().map(|(id, _)| id));
+                let guessed = bounded(starts, |start| async move {
+                    let query = partition_query(start, label, "");
+                    let found = query_index_fn(query).await.map_err(storage)?;
+                    Ok::<_, GraphError>((start, found))
+                });
+                let placed = load_placed(cache, ids.iter().map(|(id, _)| id), get_vertices_fn);
+                let (guessed, ()) = futures_util::future::try_join(guessed, placed).await?;
+                let guessed: HashMap<&VertexId, Vec<IndexItem>> = guessed.into_iter().collect();
+                let places = places(&ids, cache, tree);
+                let (places, guessed) = (&places, &guessed);
+                let found = from_index(&ids, cache, |start| async move {
+                    let Some((above, path)) = places.get(start) else {
+                        return Ok(Vec::new());
+                    };
+                    let mut found = match above.len().cmp(&depth) {
+                        std::cmp::Ordering::Equal => guessed[start].clone(),
+                        // Below the partition depth: the part of its head's partition under its path.
+                        std::cmp::Ordering::Greater => {
+                            // A vertex with ancestors has a path.
+                            let path = path
+                                .as_ref()
+                                .ok_or(GraphError::CorruptVertex(start.clone()))?;
+                            let query = partition_query(&above[depth], label, path.as_str());
+                            query_index_fn(query).await.map_err(storage)?
+                        }
+                        std::cmp::Ordering::Less => {
+                            below(start, depth - above.len(), label, query_index_fn).await?
+                        }
+                    };
+                    found.retain(|item| Some(&item.path) != path.as_ref());
+                    Ok(found)
+                });
+                Vertices(found.await?)
+            }
+            (Step::PathChildren(label), Vertices(ids)) => {
+                let label = label.as_ref();
+                let found = from_index(&ids, cache, |parent| async move {
+                    let query = IndexQuery {
+                        index: TreeIndex::Children,
+                        partition: children_partition(parent),
+                        prefix: children_prefix(label),
+                    };
+                    query_index_fn(query).await.map_err(storage)
+                });
+                Vertices(found.await?)
+            }
+            (Step::Children(tree, _), Vertices(_)) | (Step::SubtreeOutE(tree, _), Vertices(_)) => {
+                return Err(GraphError::NotPathIndexed(tree.clone()));
+            }
+            (Step::PathOutE(.., label, false), Vertices(_)) => {
+                return Err(GraphError::NotEdgeIndexed(label.clone()));
+            }
+            (Step::PathOutE(depth, tree, label, true), Vertices(ids)) => {
+                let found = subtree_edges(
+                    &ids,
+                    *depth,
+                    tree,
+                    label,
+                    get_vertices_fn,
+                    query_index_fn,
+                    cache,
+                );
+                Edges(found.await?)
+            }
+            (Step::HasId(wanted), Vertices(ids)) => Vertices(
+                ids.into_iter()
+                    .filter(|(id, _)| wanted.contains(id))
+                    .collect(),
+            ),
+            (Step::SimplePath, Vertices(ids)) => Vertices(
+                ids.into_iter()
+                    .filter(|(_, path)| is_simple(path))
+                    .collect(),
+            ),
+            (Step::SimplePath, Edges(edges)) => Edges(
+                edges
+                    .into_iter()
+                    .filter(|(_, path)| is_simple(path))
+                    .collect(),
+            ),
+            (Step::HasLabel(label), Edges(edges)) => keep(edges, &|e| e.edge.label == *label),
+            (Step::Has(key, value), Edges(edges)) => {
+                keep(edges, &|e| e.properties.get(key) == Some(value))
+            }
+            (Step::HasWhere(key, predicate), Edges(edges)) => keep(edges, &|e| {
+                e.properties.get(key).is_some_and(|x| predicate.test(x))
+            }),
+            (Step::HasKey(key), Edges(edges)) => keep(edges, &|e| e.properties.contains_key(key)),
+            (Step::HasNot(key), Edges(edges)) => keep(edges, &|e| !e.properties.contains_key(key)),
+            (
+                Step::HasLabel(_)
+                | Step::Has(..)
+                | Step::HasWhere(..)
+                | Step::HasKey(_)
+                | Step::HasNot(_),
+                Vertices(ids),
+            ) => Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?),
+            (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
+        })
+    }
 }
 
 /// The traversers of all `parts`, which are of one kind unless empty.
@@ -2011,6 +2015,13 @@ where
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
+    let stores = Stores {
+        query_edges_fn,
+        get_vertices_fn,
+        get_edges_fn,
+        query_prefix_fn,
+        query_index_fn,
+    };
     let (origins, firsts) = match &frontier {
         Frontier::Vertices(ids) => numbered(ids.iter().map(|(id, _)| id)),
         Frontier::Edges(edges) => {
@@ -2043,17 +2054,7 @@ where
         if reached.is_empty() {
             break;
         }
-        reached = Box::pin(apply(
-            step,
-            reached,
-            query_edges_fn,
-            get_vertices_fn,
-            get_edges_fn,
-            query_prefix_fn,
-            query_index_fn,
-            cache,
-        ))
-        .await?;
+        reached = Box::pin(stores.apply(step, reached, cache)).await?;
     }
     let reached: HashSet<usize> = reached.origins();
     let mut keep = origins.into_iter().map(|o| reached.contains(&o) == wanted);
@@ -2092,6 +2093,13 @@ where
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
+    let stores = Stores {
+        query_edges_fn,
+        get_vertices_fn,
+        get_edges_fn,
+        query_prefix_fn,
+        query_index_fn,
+    };
     let mut taken = HashSet::new();
     let mut fresh = |traversers: Vec<(VertexId, Path)>| match repeat.once {
         true => (traversers.into_iter())
@@ -2110,17 +2118,7 @@ where
         }
         let mut frontier = Frontier::Vertices(current);
         for step in body {
-            frontier = apply(
-                step,
-                frontier,
-                query_edges_fn,
-                get_vertices_fn,
-                get_edges_fn,
-                query_prefix_fn,
-                query_index_fn,
-                cache,
-            )
-            .await?;
+            frontier = stores.apply(step, frontier, cache).await?;
         }
         current = fresh(frontier.vertices());
         match &repeat.ends {
@@ -2175,6 +2173,13 @@ where
     R: FnOnce(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
+    let stores = Stores {
+        query_edges_fn,
+        get_vertices_fn,
+        get_edges_fn,
+        query_prefix_fn,
+        query_index_fn,
+    };
     let start: Vec<VertexId> = match &traversal.start {
         Start::Ids(ids) => {
             load(cache, ids, get_vertices_fn).await?;
@@ -2208,17 +2213,7 @@ where
     for stage in &traversal.stages {
         match stage {
             Stage::Step(step) => {
-                frontier = apply(
-                    step,
-                    frontier,
-                    query_edges_fn,
-                    get_vertices_fn,
-                    get_edges_fn,
-                    query_prefix_fn,
-                    query_index_fn,
-                    cache,
-                )
-                .await?;
+                frontier = stores.apply(step, frontier, cache).await?;
             }
             Stage::Repeat { body, repeat } => {
                 let start = frontier.vertices();
