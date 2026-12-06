@@ -16,7 +16,7 @@ use aws_sdk_dynamodb::types::{
     ReturnValuesOnConditionCheckFailure, TransactWriteItem, Update,
 };
 
-use crate::domain::{Float, Value};
+use crate::domain::{Float, RESERVED, SEP, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
@@ -772,11 +772,11 @@ fn key_of(item: &Item) -> Result<Key, StoreError> {
     }
 }
 
-/// The properties of a vertex or edge item: every attribute not named with `#`; `None` if one
-/// is not a supported value.
+/// The properties of a vertex or edge item: every attribute that is neither reserved nor holds
+/// `#`; `None` if one is not a supported value.
 fn properties_of(item: &Item) -> Option<BTreeMap<String, Value>> {
     (item.iter())
-        .filter(|(name, _)| !name.starts_with('#'))
+        .filter(|(name, _)| !RESERVED.contains(&name.as_str()) && !name.contains(SEP))
         .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
         .collect()
 }
@@ -1177,6 +1177,21 @@ mod tests {
                 "{u}"
             );
         }
+    }
+
+    /// Given an item with reserved attributes, per-tree ones holding `#` and two others, then
+    /// only the two others are its properties.
+    #[test]
+    fn a_property_is_an_attribute_neither_reserved_nor_holding_the_separator() {
+        let s = |text: &str| AttributeValue::S(text.into());
+        let mut item = item("V#a");
+        for name in RESERVED.into_iter().chain(["up#org", "chldn#org", "#nxt"]) {
+            item.insert(name.into(), s("x"));
+        }
+        item.extend([("name".into(), s("hall")), ("PK".into(), s("k"))]);
+        let expected = [("PK", "k"), ("name", "hall")];
+        let expected = expected.map(|(k, v)| (k.to_owned(), Value::Str(v.into())));
+        assert_eq!(properties_of(&item), Some(expected.into()));
     }
 
     /// Given a list holding a map, a float and an empty list, and a map holding a list, then

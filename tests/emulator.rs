@@ -3678,7 +3678,7 @@ async fn nested_values_round_trip_and_are_replaced_whole() {
 }
 
 /// Given acme over east in the path-indexed tree, east and the edge with properties
-/// named like grady's own attributes (pk, sk, label, path, degree, revision, born, props), then
+/// named like grady's own attributes (up, chldn, label, path, degree, revision, born, props), then
 /// each reads back as written: from its item, from the children GSI and from both edge items;
 /// after east's "label" property is set and its "path" property removed, it reads back so,
 /// with its real label and tree path unchanged, each property a top-level attribute.
@@ -3693,7 +3693,7 @@ async fn properties_named_like_grady_attributes_round_trip() {
         .build();
     let alike = |i: i64| {
         let names = [
-            "pk", "sk", "label", "path", "degree", "revision", "born", "props",
+            "up", "chldn", "label", "path", "degree", "revision", "born", "props",
         ];
         names.map(|n| (n, Value::Int(i)))
     };

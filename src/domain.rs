@@ -6,12 +6,20 @@ use std::collections::{BTreeMap, BTreeSet};
 /// queries cannot over-match. Vertex ids may: the keys escape them.
 pub const SEP: char = '#';
 
+/// The attribute names grady keeps for itself, short to keep items small; a property key may
+/// not be one. Its per-tree names contain [`SEP`], so no property key can equal them either.
+pub const RESERVED: [&str; 11] = [
+    "pk", "sk", "lbl", "dgr", "rev", "crtd", "tpth", "sbtr", "lblx", "prnt", "chld",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ParseError {
     #[error("{0} must not be empty")]
     Empty(&'static str),
     #[error("{0} must not contain '#': {1}")]
     ContainsSeparator(&'static str, String),
+    #[error("{0} is a name grady keeps for its own attributes")]
+    Reserved(String),
     #[error("a float must be finite, not {0}")]
     NotFinite(String),
 }
@@ -75,7 +83,11 @@ pub struct PropertyKey(String);
 
 impl PropertyKey {
     pub fn parse(s: &str) -> Result<Self, ParseError> {
-        segment("property key", s).map(Self)
+        let key = segment("property key", s)?;
+        match RESERVED.contains(&key.as_str()) {
+            true => Err(ParseError::Reserved(key)),
+            false => Ok(Self(key)),
+        }
     }
 
     pub fn as_str(&self) -> &str {
@@ -735,5 +747,20 @@ mod tests {
             Label::parse("knows#"),
             Err(ParseError::ContainsSeparator("label", "knows#".into()))
         );
+    }
+
+    /// Given each name grady keeps for its attributes, then it is refused as a property key;
+    /// the same name in another case, or as a label, is fine.
+    #[test]
+    fn a_reserved_attribute_name_is_no_property_key() {
+        for name in RESERVED {
+            assert_eq!(
+                PropertyKey::parse(name),
+                Err(ParseError::Reserved(name.into()))
+            );
+        }
+        assert_eq!(PropertyKey::parse("PK").unwrap().as_str(), "PK");
+        assert_eq!(PropertyKey::parse("label").unwrap().as_str(), "label");
+        assert_eq!(Label::parse("lbl").unwrap().as_str(), "lbl");
     }
 }
