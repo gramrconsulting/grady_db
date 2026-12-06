@@ -423,10 +423,10 @@ where
 }
 
 /// [`add_edge`] where the tree `index` names is indexed by path: an attach there writes no
-/// closure item, so it is 4 operations at any depth. The child gets the parent's path and its
-/// own ordinal, the parent's next ordinal as read; a sibling attached since the read is a
-/// [`GraphError::Conflict`]. A path over 1,024 bytes is refused ([`GraphError::PathTooLong`],
-/// after the read).
+/// closure item, so it is 4 operations at any depth. The child's path is the parent's as read
+/// plus a ULID from `ulid_fn`, so siblings attached at once do not conflict; a parent moved
+/// since the read is a [`GraphError::Conflict`]. A path over 1,024 bytes is refused
+/// ([`GraphError::PathTooLong`], after the read).
 ///
 /// An edge of a label `index` declares in its `edge_labels` reads its source first, strongly
 /// consistent, and its out-edge item carries the source's place in the path-indexed tree (none
@@ -443,8 +443,6 @@ where
 /// and written again (one may have been added in its place before the commit); a child moved
 /// again in between is left to that move. If a follow-up fails, the attach stays and [`GraphError::ReindexIncomplete`] names the
 /// child: run [`reindex_out_edges`] on it.
-// shortcut: concurrent attaches under one parent conflict on its next ordinal; take the ordinal
-// with an atomic counter update first when a parent is written by many at once.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF, U>(
     edge: &Edge,
@@ -546,8 +544,7 @@ where
 }
 
 /// [`remove_edge`] where the tree `index` names is indexed by path: a detach there removes the
-/// child's index keys with its ancestors. The parent's next ordinal stays, so the path is not
-/// given to another child. When `index` declares edge labels, the child's out-edges of those
+/// child's index keys with its ancestors. When `index` declares edge labels, the child's out-edges of those
 /// labels lose their keys, read, guarded and split between the transaction and follow-ups with
 /// `reindex_edges_fn` as in [`add_edge_indexed`].
 pub async fn remove_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
@@ -799,7 +796,6 @@ fn indexed(
     ulid: Ulid,
 ) -> Result<Indexed, GraphError> {
     let above = &ancestors[ancestors.len() - 1];
-    let ordinal = parent.position.next;
     let parent_path = parent.position.keys.as_ref().map(|k| &k.path);
     let path = TreePath::below(parent_path, ulid);
     if path.as_str().len() > MAX_PATH {
@@ -817,7 +813,6 @@ fn indexed(
             children: children_partition(above),
             sibling: children_sort(label, child),
         },
-        ordinal,
     })
 }
 

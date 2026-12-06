@@ -1350,7 +1350,6 @@ mod tests {
             .map(str::to_owned)
         };
         assert_eq!(a.keys, None);
-        assert_eq!((a.next, b.next, c.next), (2, 1, 0));
         assert_eq!(keys(&b), [&path(&[0]), "S#b", "L#b#node", "K#a", "node#b"]);
         assert_eq!(keys(&c), [&path(&[1]), "S#c", "L#c#node", "K#a", "node#c"]);
         assert_eq!(
@@ -1385,16 +1384,14 @@ mod tests {
 
     /// Given a with children b and c
     /// When c is detached and attached again
-    /// Then detached it has no index key, and attached again it has a new ordinal: the old
-    /// path is not given out twice.
+    /// Then detached it has no index key, and attached again it has a new path.
     #[tokio::test]
-    async fn a_detach_in_a_path_tree_removes_the_index_keys_and_keeps_the_ordinal() {
+    async fn a_detach_in_a_path_tree_removes_the_index_keys() {
         let g = pathed(0);
         grown(&g, &[("a", "b"), ("a", "c")]).await;
         g.remove_edge("a", "has", "c").await.unwrap();
 
         assert_eq!(position(&g, "c").await, crate::keys::Position::default());
-        assert_eq!(position(&g, "a").await.next, 2);
         g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
             .await
             .unwrap();
@@ -1403,9 +1400,10 @@ mod tests {
 
     /// Given an attach of c under a computed from a read
     /// When b is attached under a after that read
-    /// Then the attach of c conflicts and writes nothing, and succeeds when read again.
+    /// Then the attach of c succeeds too: siblings take no counter of their parent's, so c gets
+    /// a path of its own beside b's, and a has both children.
     #[tokio::test]
-    async fn a_sibling_attached_since_the_read_conflicts_in_a_path_tree() {
+    async fn a_sibling_attached_since_the_read_does_not_conflict_in_a_path_tree() {
         let g = pathed(0);
         for id in ["a", "b", "c"] {
             g.add_vertex(id, "node", [] as [(&str, Value); 0])
@@ -1436,12 +1434,11 @@ mod tests {
             &g.storage.ulid,
         )
         .await;
-        assert_eq!(late, Err(GraphError::Conflict));
-        assert_eq!(position(&g, "c").await, crate::keys::Position::default());
-        g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
-            .await
-            .unwrap();
-        assert_eq!(path_of(&g, "c").await, path(&[2]));
+        assert_eq!(late, Ok(()));
+        assert_eq!(path_of(&g, "b").await, path(&[0]));
+        assert_eq!(path_of(&g, "c").await, path(&[1]));
+        let children = g.v(["a"]).children("org", None).ids().await;
+        assert_eq!(names(children.unwrap()), ["b", "c"]);
     }
 
     /// Given p under r, and an attach of c under p computed from a read

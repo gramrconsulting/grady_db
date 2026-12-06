@@ -2243,9 +2243,10 @@ async fn position(client: &Client, table: &str, id: &str) -> Position {
 
 /// Given acme, north, hall, m1 and zeta in DynamoDB and the org tree indexed by path
 /// When acme has_site north, north has_building hall and acme has_sensor m1 are added
-/// Then each child's item holds its path, one ULID component a level, and index keys, acme its
-/// next ordinal, and no closure item is written; an attach computed before m1 was detached and attached again conflicts and
-/// writes nothing; detached, m1 holds no index key.
+/// Then each child's item holds its path, one ULID component a level, and index keys, acme no
+/// #nxt, and no closure item is written; detached, m1 holds no index key; an attach under acme
+/// computed before m1 was detached and attached again succeeds, as siblings do not conflict; an
+/// attach under m1 computed before m1 moved conflicts and writes nothing.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
@@ -2296,8 +2297,14 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     );
     let m1 = path_under(&client, &table, "m1", "").await;
     assert_ne!(m1, north);
-    let root = position(&client, &table, "acme").await;
-    assert_eq!((root.keys, root.next), (None, 2));
+    assert_eq!(position(&client, &table, "acme").await.keys, None);
+    let acme_item = vertex_key(&v("acme"));
+    let raw = (client.get_item().table_name(&table))
+        .key("#pk", AttributeValue::S(acme_item.pk))
+        .key("#sk", AttributeValue::S(acme_item.sk))
+        .consistent_read(true)
+        .send();
+    assert!(!raw.await.unwrap().item.unwrap().contains_key("#nxt"));
     assert_eq!(closure(&client, &table, "acme", None).await, [""; 0]);
     assert_eq!(
         place(&client, &table, "hall").await.ancestors,
@@ -2325,11 +2332,12 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         ulid,
     )
     .await;
-    assert_eq!(late, Err(GraphError::Conflict));
-    assert_eq!(position(&client, &table, "zeta").await, Position::default());
-    assert_eq!(position(&client, &table, "acme").await.next, 3);
+    assert_eq!(late, Ok(()));
+    path_under(&client, &table, "zeta", "").await;
+    let company = edge("acme", "has_company", "zeta");
+    detach_path(&client, &table, &company).await.unwrap();
 
-    // m1, read under its path 12, is moved to 13 (same ancestors) before zeta attaches under it.
+    // m1, read under one path, is moved to another (same ancestors) before zeta attaches under it.
     let stale_keys = vec![vertex_key(&v("m1")), vertex_key(&v("zeta"))];
     let stale = get_vertices(&client, &table, stale_keys, Read::Strong)
         .await

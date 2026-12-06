@@ -142,13 +142,12 @@ const KIDS: &str = "#kids#";
 
 /// The vertex attributes of the path-indexed tree: the path (sort key of the `subtree` and
 /// `labels` GSIs), their partition keys, the partition and sort key of the `children` GSI,
-/// and the next child's ordinal. All but the last are absent while the vertex has no parent.
+/// all absent while the vertex has no parent.
 const PATH: &str = "#path";
 const SUBTREE: &str = "#sub";
 const LABELS: &str = "#lab";
 const CHILDREN: &str = "#kid";
 const SIBLING: &str = "#sib";
-const NEXT: &str = "#nxt";
 
 /// The vertex's label, its edge item count, its property revision and its creation stamp.
 const LABEL: &str = "#label";
@@ -248,15 +247,6 @@ fn vertex_update(
             }
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
-            add.push(format!("{NEXT} :one"));
-            names.insert(NEXT.to_owned(), NEXT.to_owned());
-            match index.ordinal {
-                0 => conditions.push(format!("attribute_not_exists({NEXT})")),
-                n => {
-                    conditions.push(format!("{NEXT} = {}", value_of(NEXT)));
-                    values.insert(value_of(NEXT), number(n as i64));
-                }
-            }
             // The child's path extends the parent's as read: a parent moved since has another.
             names.insert(PATH.to_owned(), PATH.to_owned());
             match &index.above {
@@ -1057,13 +1047,7 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
                 sibling: text(SIBLING)?,
             }),
         };
-        let position = Position {
-            keys,
-            next: match item.contains_key(NEXT) {
-                true => number(NEXT)?,
-                false => 0,
-            },
-        };
+        let position = Position { keys };
         Some(Record {
             label,
             properties,

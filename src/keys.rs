@@ -63,8 +63,6 @@ pub struct Record {
 pub struct Position {
     /// Its keys in the three indexes; `None` while it has no parent there.
     pub keys: Option<IndexKeys>,
-    /// The ordinal its next child gets; never reused, so a path never names two vertices.
-    pub next: u64,
 }
 
 /// A vertex's keys in the three tree indexes: it has all of them or none.
@@ -121,13 +119,11 @@ pub struct EdgeReindex {
 }
 
 /// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
-/// path (`above`, `None` for a root) and `next` as read, which must both still hold; `next`
-/// then moves on by one.
+/// path as read (`above`, `None` for a root), which must still hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Indexed {
     pub above: Option<TreePath>,
     pub keys: IndexKeys,
-    pub ordinal: u64,
 }
 
 /// Where a vertex stands in one tree, as stored.
@@ -600,24 +596,6 @@ pub struct IndexItem {
 /// The longest sort key DynamoDB takes, in bytes: the limit of a path.
 pub const MAX_PATH: usize = 1024;
 
-/// One level of a path: a child's ordinal under its parent in base 36, led by its digit count
-/// (in base 36 too), so no component is a prefix of another and neither is a path of a
-/// sibling's. 2 bytes for the first 36 children, 14 at most.
-fn path_component(mut ordinal: u64) -> String {
-    let mut digits = Vec::new();
-    loop {
-        digits.push(std::char::from_digit((ordinal % 36) as u32, 36).expect("below 36"));
-        ordinal /= 36;
-        if ordinal == 0 {
-            break;
-        }
-    }
-    let count = std::char::from_digit(digits.len() as u32, 36).expect("at most 13 digits");
-    std::iter::once(count)
-        .chain(digits.into_iter().rev())
-        .collect()
-}
-
 /// A ULID: a 48-bit time in milliseconds and 80 random bits, made by storage, never by logic.
 /// A path component needs only to differ from its siblings'; the order does not matter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,12 +629,6 @@ impl std::fmt::Display for Ulid {
 pub struct TreePath(String);
 
 impl TreePath {
-    /// The path of the child with `ordinal` under a parent at `above`, or under a root.
-    pub fn under(above: Option<&TreePath>, ordinal: u64) -> Self {
-        let above = above.map_or("", TreePath::as_str);
-        Self(format!("{above}{}", path_component(ordinal)))
-    }
-
     /// The path of a child under a parent at `above`, or under a root, by the child's `ulid`:
     /// its 26 characters led by their count in base 36, `q`.
     pub fn below(above: Option<&TreePath>, ulid: Ulid) -> Self {
@@ -1128,45 +1100,17 @@ mod tests {
         assert_eq!(under(all), [id("a"), id("b"), id("c"), id("d")]);
     }
 
-    /// Given a parent's children by ordinal
-    /// Then no child's component is a prefix of another's, however many digits they take.
-    #[test]
-    fn no_path_component_is_a_prefix_of_another() {
-        let ordinals = [
-            0,
-            1,
-            9,
-            10,
-            35,
-            36,
-            37,
-            1295,
-            1296,
-            46_655,
-            46_656,
-            u64::MAX,
-        ];
-        let components: Vec<String> = ordinals.map(path_component).to_vec();
-        assert_eq!(&components[..6], ["10", "11", "19", "1a", "1z", "210"]);
-        assert_eq!(components[11], "d3w5e11264sgsf");
-        for (i, a) in components.iter().enumerate() {
-            for (j, b) in components.iter().enumerate() {
-                assert!(i == j || !b.starts_with(a.as_str()), "{a} starts {b}");
-            }
-        }
-    }
-
-    /// Given a parent's path
-    /// Then a child's path extends it by the child's ordinal, and only a non-empty sequence of
-    /// components parses as a path.
+    /// Given a stored path of two ordinal components of an earlier layout, `13` and `214`
+    /// Then it parses, and so does a child's path below it by a ULID; only a non-empty sequence
+    /// of components parses as a path.
     #[test]
     fn a_tree_path_extends_its_parents_and_parses_only_whole_components() {
-        let first = TreePath::under(None, 3);
-        let below = TreePath::under(Some(&first), 40);
-        assert_eq!((first.as_str(), below.as_str()), ("13", "13214"));
-        assert_eq!(TreePath::parse("13214"), Some(below));
+        let old = TreePath::parse("13214").unwrap();
+        let below = TreePath::below(Some(&old), Ulid::new(0, 40));
+        assert_eq!(below.as_str(), "13214q00000000000000000000000018");
+        assert_eq!(TreePath::parse(below.as_str()), Some(below));
         // Empty, a count without its digits, a count of none, a digit that is none.
-        for broken in ["", "2a", "0", "1A", "1321"] {
+        for broken in ["", "2a", "0", "1A", "1321", "q0000"] {
             assert_eq!(TreePath::parse(broken), None, "{broken}");
         }
     }

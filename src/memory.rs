@@ -247,7 +247,7 @@ impl Memory {
             }
             let parent = &record(&mut items, &a.parent).position;
             let path = parent.keys.as_ref().map(|k| &k.path);
-            let moved = |i: &Indexed| i.ordinal != parent.next || i.above.as_ref() != path;
+            let moved = |i: &Indexed| i.above.as_ref() != path;
             if a.index.as_ref().is_some_and(moved) {
                 return Err(StoreError::Conflict);
             }
@@ -279,7 +279,6 @@ impl Memory {
             let parent = record(&mut items, &a.parent);
             parent.trees.entry(a.tree).or_default().children += 1;
             if let Some(i) = a.index {
-                parent.position.next += 1;
                 record(&mut items, &a.child).position.keys = Some(i.keys);
             }
             reindexed(&mut items, a.reindex.into_iter().flat_map(|r| r.edges));
@@ -357,7 +356,6 @@ impl Memory {
             let child = &mut record(&mut items, &d.child).trees;
             child.entry(d.tree.clone()).or_default().ancestors.clear();
             if d.indexed {
-                // The next ordinal stays: a path is never given to another vertex.
                 record(&mut items, &d.child).position.keys = None;
             }
             reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));
