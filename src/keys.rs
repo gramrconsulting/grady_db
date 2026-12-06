@@ -618,6 +618,33 @@ fn path_component(mut ordinal: u64) -> String {
         .collect()
 }
 
+/// A ULID: a 48-bit time in milliseconds and 80 random bits, made by storage, never by logic.
+/// A path component needs only to differ from its siblings'; the order does not matter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ulid(u128);
+
+impl Ulid {
+    /// The ULID of the time `millis` (its low 48 bits) and `random` (its low 80 bits).
+    pub fn new(millis: u64, random: u128) -> Self {
+        let (time, rest) = (
+            u128::from(millis) & ((1 << 48) - 1),
+            random & ((1 << 80) - 1),
+        );
+        Self(time << 80 | rest)
+    }
+}
+
+/// Crockford's base 32, lower case: 26 characters, all within a path's digits.
+impl std::fmt::Display for Ulid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const DIGITS: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        (0..26).rev().try_for_each(|i| {
+            let digit = DIGITS[(self.0 >> (5 * i)) as usize & 31];
+            write!(f, "{}", digit as char)
+        })
+    }
+}
+
 /// A vertex's path below its root in the path-indexed tree: one component per level, never
 /// empty (a root has no path). Built by extending a parent's path, or parsed from storage.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -628,6 +655,13 @@ impl TreePath {
     pub fn under(above: Option<&TreePath>, ordinal: u64) -> Self {
         let above = above.map_or("", TreePath::as_str);
         Self(format!("{above}{}", path_component(ordinal)))
+    }
+
+    /// The path of a child under a parent at `above`, or under a root, by the child's `ulid`:
+    /// its 26 characters led by their count in base 36, `q`.
+    pub fn below(above: Option<&TreePath>, ulid: Ulid) -> Self {
+        let above = above.map_or("", TreePath::as_str);
+        Self(format!("{above}q{ulid}"))
     }
 
     /// A stored path; `None` if the text is empty or no sequence of components.
@@ -1134,6 +1168,34 @@ mod tests {
         // Empty, a count without its digits, a count of none, a digit that is none.
         for broken in ["", "2a", "0", "1A", "1321"] {
             assert_eq!(TreePath::parse(broken), None, "{broken}");
+        }
+    }
+
+    /// Given ULIDs at the ends of their time and random parts
+    /// Then each reads as 26 lower-case Crockford digits, time first, the excess bits dropped.
+    #[test]
+    fn a_ulid_reads_as_26_crockford_digits() {
+        let text = |millis, random| Ulid::new(millis, random).to_string();
+        assert_eq!(text(1_469_918_176_385, 0), "01aryz6s410000000000000000");
+        assert_eq!(text(0, u128::MAX), "0000000000zzzzzzzzzzzzzzzz");
+        assert_eq!(text(u64::MAX, 0), "7zzzzzzzzz0000000000000000");
+        assert_eq!(text(0, 31 * 32 + 1), "000000000000000000000000z1");
+    }
+
+    /// Given a parent at an ordinal path of an earlier layout and a ULID
+    /// Then the child's path extends the parent's by 27 bytes, parses, and its component is no
+    /// prefix of an ordinal one nor one of those of it.
+    #[test]
+    fn a_ulid_component_extends_a_path_beside_ordinal_ones() {
+        let parent = TreePath::parse("1010").unwrap();
+        let ulid = Ulid::new(1_469_918_176_385, 1);
+        let child = TreePath::below(Some(&parent), ulid);
+        assert_eq!(child.as_str(), "1010q01aryz6s410000000000000001");
+        assert_eq!(TreePath::parse(child.as_str()), Some(child.clone()));
+        assert_eq!(TreePath::below(None, ulid).as_str().len(), 27);
+        let new = &child.as_str()[4..];
+        for old in ["10", "1z", "210", "d3w5e11264sgsf"] {
+            assert!(!new.starts_with(old) && !old.starts_with(new), "{old}");
         }
     }
 
