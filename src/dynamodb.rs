@@ -129,31 +129,32 @@ fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
         })
 }
 
-/// The table's partition and sort key. Every attribute grady writes starts with `#`, which no
-/// property key holds, so expressions name them through placeholders.
-const PK: &str = "#pk";
-const SK: &str = "#sk";
+/// The table's partition and sort key. grady's attribute names are reserved (`domain::RESERVED`)
+/// or hold `#`, so no property key is one; expressions name each through the placeholder
+/// `#<name>` (`placeholder`), as several are DynamoDB reserved words.
+const PK: &str = "pk";
+const SK: &str = "sk";
 
 /// The vertex attribute holding its ancestors in a tree, root-most first, as
 /// `keys::ancestor_list` joins them; absent when it has no parent.
-const UP: &str = "#up#";
+const UP: &str = "up#";
 /// The vertex attribute counting its children in a tree; absent until it has had one.
-const KIDS: &str = "#kids#";
+const KIDS: &str = "chldn#";
 
 /// The vertex attributes of the path-indexed tree: the path (sort key of the `subtree` and
 /// `labels` GSIs), their partition keys, the partition and sort key of the `children` GSI,
 /// all absent while the vertex has no parent.
-const PATH: &str = "#path";
-const SUBTREE: &str = "#sub";
-const LABELS: &str = "#lab";
-const CHILDREN: &str = "#kid";
-const SIBLING: &str = "#sib";
+const PATH: &str = "tpth";
+const SUBTREE: &str = "sbtr";
+const LABELS: &str = "lblx";
+const CHILDREN: &str = "prnt";
+const SIBLING: &str = "chld";
 
 /// The vertex's label, its edge item count, its property revision and its creation stamp.
-const LABEL: &str = "#label";
-const DEGREE: &str = "#degree";
-const REVISION: &str = "#revision";
-const BORN: &str = "#born";
+const LABEL: &str = "lbl";
+const DEGREE: &str = "dgr";
+const REVISION: &str = "rev";
+const BORN: &str = "crtd";
 
 /// A creation stamp no other vertex item gets: the time and a random number.
 fn stamp() -> String {
@@ -170,9 +171,14 @@ pub fn ulid() -> Ulid {
     Ulid::new(millis, random(0) << 64 | random(1))
 }
 
-/// The value placeholder of a grady attribute: its name without the `#`.
+/// The name placeholder of a grady attribute; generated ones (`#p0`, `#u0`, ...) hold a digit.
+fn placeholder(name: &str) -> String {
+    format!("#{name}")
+}
+
+/// The value placeholder of a grady attribute; generated ones hold a digit or are no name.
 fn value_of(name: &str) -> String {
-    format!(":{}", &name[1..])
+    format!(":{name}")
 }
 
 /// Adds `n` to the degree of the vertex at `key`, which must exist, and applies the parts of
@@ -187,12 +193,11 @@ fn vertex_update(
     stay: &[Stay],
     indexed: Option<&IndexedEdge>,
 ) -> Result<TransactWriteItem, StoreError> {
-    let (mut set, mut add, mut remove) = (Vec::new(), vec![format!("{DEGREE} :n")], Vec::new());
+    let (mut set, mut add, mut remove) = (Vec::new(), vec![format!("#{DEGREE} :n")], Vec::new());
     let mut conditions = vec!["attribute_exists(#pk)".to_owned()];
-    // A grady attribute is its own placeholder: `#` and letters only.
     let mut names = HashMap::from([
         ("#pk".to_owned(), PK.to_owned()),
-        (DEGREE.to_owned(), DEGREE.to_owned()),
+        (placeholder(DEGREE), DEGREE.to_owned()),
     ]);
     let number = |n: i64| AttributeValue::N(n.to_string());
     let mut values = HashMap::from([(":n".to_owned(), number(n))]);
@@ -206,15 +211,15 @@ fn vertex_update(
             );
             conditions.push(format!(
                 "attribute_not_exists({up}) AND (attribute_not_exists({kids}) OR {kids} = :zero) \
-                 AND #label = :l{i}"
+                 AND #{LABEL} = :l{i}"
             ));
             if let Some(r) = &a.reindex {
-                conditions.push(format!("{DEGREE} = :ad{i}"));
+                conditions.push(format!("#{DEGREE} = :ad{i}"));
                 values.insert(format!(":ad{i}"), number(r.degree as i64));
             }
             values.insert(":zero".into(), number(0));
             values.insert(format!(":l{i}"), AttributeValue::S(a.label.clone()));
-            names.insert(LABEL.into(), LABEL.into());
+            names.insert(placeholder(LABEL), LABEL.into());
         }
         if a.parent == *key {
             add.push(format!("{kids} :one"));
@@ -241,18 +246,18 @@ fn vertex_update(
                 (SIBLING, keys.sibling.as_str()),
             ];
             for (name, value) in attributes {
-                set.push(format!("{name} = {}", value_of(name)));
-                names.insert(name.to_owned(), name.to_owned());
+                set.push(format!("#{name} = {}", value_of(name)));
+                names.insert(placeholder(name), name.to_owned());
                 values.insert(value_of(name), AttributeValue::S(value.to_owned()));
             }
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
             // The child's path extends the parent's as read: a parent moved since has another.
-            names.insert(PATH.to_owned(), PATH.to_owned());
+            names.insert(placeholder(PATH), PATH.to_owned());
             match &index.above {
-                None => conditions.push(format!("attribute_not_exists({PATH})")),
+                None => conditions.push(format!("attribute_not_exists(#{PATH})")),
                 Some(above) => {
-                    conditions.push(format!("{PATH} = :above"));
+                    conditions.push(format!("#{PATH} = :above"));
                     let above = AttributeValue::S(above.as_str().to_owned());
                     values.insert(":above".into(), above);
                 }
@@ -269,15 +274,15 @@ fn vertex_update(
             );
             conditions.push(format!(
                 "{up} = :d{i} AND (attribute_not_exists({kids}) OR {kids} = :zero) \
-                 AND #label = :dl{i}"
+                 AND #{LABEL} = :dl{i}"
             ));
             if let Some(r) = &d.reindex {
-                conditions.push(format!("{DEGREE} = :dd{i}"));
+                conditions.push(format!("#{DEGREE} = :dd{i}"));
                 values.insert(format!(":dd{i}"), number(r.degree as i64));
             }
             values.insert(":zero".into(), number(0));
             values.insert(format!(":dl{i}"), AttributeValue::S(d.label.clone()));
-            names.insert(LABEL.into(), LABEL.into());
+            names.insert(placeholder(LABEL), LABEL.into());
         }
         if d.parent == *key {
             add.push(format!("{kids} :less"));
@@ -289,8 +294,8 @@ fn vertex_update(
         }
         if d.indexed && d.child == *key {
             for name in [PATH, SUBTREE, LABELS, CHILDREN, SIBLING] {
-                remove.push(name.to_owned());
-                names.insert(name.to_owned(), name.to_owned());
+                remove.push(placeholder(name));
+                names.insert(placeholder(name), name.to_owned());
             }
         }
         if d.child == *key || d.parent == *key {
@@ -312,12 +317,12 @@ fn vertex_update(
     }
     // The source of an indexed edge still has the path and partition it was read with.
     if let Some(i) = indexed.filter(|i| i.source == *key) {
-        names.insert(PATH.to_owned(), PATH.to_owned());
+        names.insert(placeholder(PATH), PATH.to_owned());
         match &i.read {
-            None => conditions.push(format!("attribute_not_exists({PATH})")),
+            None => conditions.push(format!("attribute_not_exists(#{PATH})")),
             Some(keys) => {
-                conditions.push(format!("{PATH} = :ep AND {SUBTREE} = :es"));
-                names.insert(SUBTREE.to_owned(), SUBTREE.to_owned());
+                conditions.push(format!("#{PATH} = :ep AND #{SUBTREE} = :es"));
+                names.insert(placeholder(SUBTREE), SUBTREE.to_owned());
                 values.insert(
                     ":ep".into(),
                     AttributeValue::S(keys.path.as_str().to_owned()),
@@ -567,17 +572,17 @@ pub async fn reindex_edges(
     let check = ConditionCheck::builder()
         .table_name(table)
         .set_key(Some(key_item(write.source.clone())))
-        .expression_attribute_names(PATH, PATH);
+        .expression_attribute_names(placeholder(PATH), PATH);
     // A path's equality fails on a missing item by itself; its absence does not.
     let check = match &write.keys {
         None => check
             .condition_expression(format!(
-                "attribute_exists(#pk) AND attribute_not_exists({PATH})"
+                "attribute_exists(#pk) AND attribute_not_exists(#{PATH})"
             ))
             .expression_attribute_names("#pk", PK),
         Some(keys) => check
-            .condition_expression(format!("{PATH} = :p AND {SUBTREE} = :s"))
-            .expression_attribute_names(SUBTREE, SUBTREE)
+            .condition_expression(format!("#{PATH} = :p AND #{SUBTREE} = :s"))
+            .expression_attribute_names(placeholder(SUBTREE), SUBTREE)
             .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned()))
             .expression_attribute_values(":s", AttributeValue::S(keys.subtree.clone())),
     };
@@ -604,12 +609,12 @@ fn edge_reindex(
         .set_key(Some(key_item(key.clone())))
         .condition_expression("attribute_exists(#pk)")
         .expression_attribute_names("#pk", PK)
-        .expression_attribute_names(LABELS, LABELS)
-        .expression_attribute_names(PATH, PATH);
+        .expression_attribute_names(placeholder(LABELS), LABELS)
+        .expression_attribute_names(placeholder(PATH), PATH);
     let update = match keys {
-        None => update.update_expression(format!("REMOVE {LABELS}, {PATH}")),
+        None => update.update_expression(format!("REMOVE #{LABELS}, #{PATH}")),
         Some(keys) => update
-            .update_expression(format!("SET {LABELS} = :l, {PATH} = :p"))
+            .update_expression(format!("SET #{LABELS} = :l, #{PATH} = :p"))
             .expression_attribute_values(":l", AttributeValue::S(keys.labels.clone()))
             .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned())),
     };
@@ -649,8 +654,8 @@ pub async fn query_prefix(
 /// Every vertex a tree index holds in the partition whose sort key starts with the prefix, with
 /// its label, properties and path, or for `TreeIndex::Edges` every out-edge item with its
 /// properties and its source's path, across all pages. A GSI read: eventually consistent only.
-/// The table needs the GSIs `subtree` (`#sub`, `#path`), `labels` (`#lab`, `#path`) and
-/// `children` (`#kid`, `#sib`), each projecting every attribute.
+/// The table needs the GSIs `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and
+/// `children` (`prnt`, `chld`), each projecting every attribute.
 pub async fn query_index(
     client: &Client,
     table: &str,
@@ -929,16 +934,16 @@ pub async fn update_vertex(
 ) -> Result<(), StoreError> {
     let number = |n: u64| AttributeValue::N(n.to_string());
     let mut clauses = Clauses::of(write.changes);
-    clauses.set.push(format!("{REVISION} = :next"));
+    clauses.set.push(format!("#{REVISION} = :next"));
     let update = Update::builder()
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
         .update_expression(clauses.expression())
-        .condition_expression("#revision = :revision AND #born = :born")
+        .condition_expression(format!("#{REVISION} = :revision AND #{BORN} = :born"))
         .set_expression_attribute_names(Some(clauses.names))
         .set_expression_attribute_values(Some(clauses.values))
-        .expression_attribute_names(REVISION, REVISION)
-        .expression_attribute_names(BORN, BORN)
+        .expression_attribute_names(placeholder(REVISION), REVISION)
+        .expression_attribute_names(placeholder(BORN), BORN)
         .expression_attribute_values(":born", AttributeValue::S(write.born))
         .expression_attribute_values(":next", number(write.revision + 1))
         .expression_attribute_values(":revision", number(write.revision))
@@ -973,10 +978,12 @@ pub async fn delete_vertex(
     let delete = Delete::builder()
         .table_name(table)
         .set_key(Some(key_item(write.key.clone())))
-        .condition_expression("#revision = :revision AND #born = :born AND #degree = :zero")
-        .expression_attribute_names(REVISION, REVISION)
-        .expression_attribute_names(BORN, BORN)
-        .expression_attribute_names(DEGREE, DEGREE)
+        .condition_expression(format!(
+            "#{REVISION} = :revision AND #{BORN} = :born AND #{DEGREE} = :zero"
+        ))
+        .expression_attribute_names(placeholder(REVISION), REVISION)
+        .expression_attribute_names(placeholder(BORN), BORN)
+        .expression_attribute_names(placeholder(DEGREE), DEGREE)
         .expression_attribute_values(":revision", revision.clone())
         .expression_attribute_values(":born", born.clone())
         .expression_attribute_values(":zero", AttributeValue::N("0".into()))
@@ -1177,6 +1184,19 @@ mod tests {
                 "{u}"
             );
         }
+    }
+
+    /// Given every attribute name the adapter writes, then each is reserved or holds `#`, so
+    /// no property key can be one.
+    #[test]
+    fn every_grady_attribute_is_reserved_or_holds_the_separator() {
+        let names = [
+            PK, SK, LABEL, DEGREE, REVISION, BORN, PATH, SUBTREE, LABELS, CHILDREN,
+        ];
+        for name in names.into_iter().chain([SIBLING]) {
+            assert!(RESERVED.contains(&name), "{name}");
+        }
+        assert!(UP.contains(SEP) && KIDS.contains(SEP));
     }
 
     /// Given an item with reserved attributes, per-tree ones holding `#` and two others, then

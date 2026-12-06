@@ -1,16 +1,17 @@
 //! Key layout of every item. Pure: no DynamoDB types.
 //!
-//! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `#label`, `#degree`, `#revision`, `#born`,
-//!   per tree `#up#<tree>` and `#kids#<tree>`, and one per property
+//! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `lbl`, `dgr`, `rev`, `crtd`,
+//!   per tree `up#<tree>` and `chldn#<tree>`, and one per property
 //! - Index:    pk = `P#<property key>#<S|I|F|B>#<value>`, sk = `V#<id>`, for declared property keys
 //! - Range:    pk = `R#<property key>#<S|I|F>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
 //! - An out-edge of a label the path index declares, from a source in the path-indexed tree,
-//!   also carries `#lab` = `E#<head>#<edge label>` and `#path` = the source's path
+//!   also carries `lblx` = `E#<head>#<edge label>` and `tpth` = the source's path
 //!
-//! The keys are the attributes `#pk` and `#sk`; every attribute grady owns starts with `#`.
+//! The keys are the attributes `pk` and `sk`; every attribute grady owns is reserved
+//! ([`crate::domain::RESERVED`]) or, per tree, holds `#`, so no property key names one.
 //! Every vertex id in a key, and in the joined ancestor list, is [`escape`]d: it holds no `#`.
 
 use std::collections::BTreeMap;

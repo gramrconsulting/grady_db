@@ -326,9 +326,9 @@ const TREE: &str = "t";
 /// Path layout: one index partition per grandchild of the root.
 const PARTITION_DEPTH: usize = 2;
 const INDEXES: [(&str, &str, &str); 3] = [
-    ("subtree", "#sub", "#path"),
-    ("labels", "#lab", "#path"),
-    ("children", "#kid", "#sib"),
+    ("subtree", "sbtr", "tpth"),
+    ("labels", "lblx", "tpth"),
+    ("children", "prnt", "chld"),
 ];
 
 fn graph(client: &Client, table: &str, layout: &str) -> Graph {
@@ -424,9 +424,9 @@ async fn create_table(client: &Client, table: &str) {
         .create_table()
         .table_name(table)
         .billing_mode(BillingMode::PayPerRequest)
-        .key_schema(key("#pk", KeyType::Hash))
-        .key_schema(key("#sk", KeyType::Range));
-    for name in ["#pk", "#sk", "#sub", "#lab", "#kid", "#sib", "#path"] {
+        .key_schema(key("pk", KeyType::Hash))
+        .key_schema(key("sk", KeyType::Range));
+    for name in ["pk", "sk", "sbtr", "lblx", "prnt", "chld", "tpth"] {
         request = request.attribute_definitions(
             AttributeDefinition::builder()
                 .attribute_name(name)

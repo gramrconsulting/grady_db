@@ -43,14 +43,14 @@ pub async fn emulator_client() -> Client {
     Client::new(&config)
 }
 
-/// The table the library expects: string `#pk` and `#sk`, on-demand. Tests start in parallel, so
+/// The table the library expects: string `pk` and `sk`, on-demand. Tests start in parallel, so
 /// a table that already exists or is being created counts as created.
 pub async fn ensure_table(client: &Client) {
     let mut request = client
         .create_table()
         .table_name(TABLE)
         .billing_mode(BillingMode::PayPerRequest);
-    for (name, key_type) in [("#pk", KeyType::Hash), ("#sk", KeyType::Range)] {
+    for (name, key_type) in [("pk", KeyType::Hash), ("sk", KeyType::Range)] {
         request = request
             .attribute_definitions(
                 AttributeDefinition::builder()
@@ -69,9 +69,9 @@ pub async fn ensure_table(client: &Client) {
     }
     // The three indexes of a path-indexed tree (docs/storage-layout.md).
     for (index, hash, range) in [
-        ("subtree", "#sub", "#path"),
-        ("labels", "#lab", "#path"),
-        ("children", "#kid", "#sib"),
+        ("subtree", "sbtr", "tpth"),
+        ("labels", "lblx", "tpth"),
+        ("children", "prnt", "chld"),
     ] {
         let key = |name: &str, key_type| {
             KeySchemaElement::builder()
@@ -94,7 +94,7 @@ pub async fn ensure_table(client: &Client) {
                 .unwrap(),
         );
     }
-    for name in ["#sub", "#lab", "#kid", "#sib", "#path"] {
+    for name in ["sbtr", "lblx", "prnt", "chld", "tpth"] {
         request = request.attribute_definitions(
             AttributeDefinition::builder()
                 .attribute_name(name)

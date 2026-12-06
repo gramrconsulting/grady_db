@@ -870,8 +870,8 @@ async fn a_vertex_item_of_an_earlier_layout_reads_as_malformed() {
     let (client, table) = plant("old-item").await;
     let key_attr = |k: Key| {
         HashMap::from([
-            ("#pk".to_owned(), AttributeValue::S(k.pk)),
-            ("#sk".to_owned(), AttributeValue::S(k.sk)),
+            ("pk".to_owned(), AttributeValue::S(k.pk)),
+            ("sk".to_owned(), AttributeValue::S(k.sk)),
         ])
     };
     let mut item = key_attr(vertex_key(&v("old")));
@@ -889,10 +889,10 @@ async fn a_vertex_item_of_an_earlier_layout_reads_as_malformed() {
         ),
     ]);
     item.extend([
-        ("#label".to_owned(), AttributeValue::S("sensor".into())),
+        ("lbl".to_owned(), AttributeValue::S("sensor".into())),
         ("props".to_owned(), AttributeValue::M(props)),
-        ("#degree".to_owned(), AttributeValue::N("0".into())),
-        ("#revision".to_owned(), AttributeValue::N("3".into())),
+        ("dgr".to_owned(), AttributeValue::N("0".into())),
+        ("rev".to_owned(), AttributeValue::N("3".into())),
     ]);
     let put = PutRequest::builder().set_item(Some(item)).build().unwrap();
     write_all(
@@ -1010,8 +1010,8 @@ async fn edges_beyond_one_query_page_are_all_read() {
         let writes = chunk.iter().map(|target| {
             let item = edge_key(Direction::Out, &edge("hub", "links", target));
             let put = PutRequest::builder()
-                .item("#pk", AttributeValue::S(item.pk))
-                .item("#sk", AttributeValue::S(item.sk))
+                .item("pk", AttributeValue::S(item.pk))
+                .item("sk", AttributeValue::S(item.sk))
                 .item(
                     key("rank").as_str(),
                     AttributeValue::N(rank(target).to_string()),
@@ -1027,7 +1027,7 @@ async fn edges_beyond_one_query_page_are_all_read() {
         .table_name(&table)
         .consistent_read(true)
         .key_condition_expression("#pk = :pk")
-        .expression_attribute_names("#pk", "#pk")
+        .expression_attribute_names("#pk", "pk")
         .expression_attribute_values(":pk", AttributeValue::S(format!("V#{}", v("hub").as_str())))
         .send()
         .await
@@ -1563,8 +1563,8 @@ async fn a_range_beyond_one_query_page_is_all_read() {
             let value = Value::Str(format!("{}{}", &id[1..], "t".repeat(980)));
             let key = range_key(&bulk, &value, &v(id)).unwrap();
             let put = PutRequest::builder()
-                .item("#pk", AttributeValue::S(key.pk))
-                .item("#sk", AttributeValue::S(key.sk))
+                .item("pk", AttributeValue::S(key.pk))
+                .item("sk", AttributeValue::S(key.sk))
                 .build()
                 .unwrap();
             WriteRequest::builder().put_request(put).build()
@@ -1576,7 +1576,7 @@ async fn a_range_beyond_one_query_page_is_all_read() {
         .table_name(&table)
         .consistent_read(true)
         .key_condition_expression("#pk = :pk")
-        .expression_attribute_names("#pk", "#pk")
+        .expression_attribute_names("#pk", "pk")
         .expression_attribute_values(":pk", AttributeValue::S(format!("R#{}#S", bulk.as_str())))
         .send()
         .await
@@ -2366,8 +2366,8 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
 async fn raw_vertex(client: &Client, table: &str, id: &str) -> HashMap<String, AttributeValue> {
     let key = vertex_key(&v(id));
     let raw = (client.get_item().table_name(table))
-        .key("#pk", AttributeValue::S(key.pk))
-        .key("#sk", AttributeValue::S(key.sk))
+        .key("pk", AttributeValue::S(key.pk))
+        .key("sk", AttributeValue::S(key.sk))
         .consistent_read(true)
         .send();
     raw.await.unwrap().item.unwrap()
@@ -2398,8 +2398,8 @@ async fn attach_at_ordinal(client: &Client, table: &str, e: &Edge, old: &str, ne
     .unwrap();
     let parent = vertex_key(&e.source);
     (client.update_item().table_name(table))
-        .key("#pk", AttributeValue::S(parent.pk))
-        .key("#sk", AttributeValue::S(parent.sk))
+        .key("pk", AttributeValue::S(parent.pk))
+        .key("sk", AttributeValue::S(parent.sk))
         .update_expression("SET #nxt = :next")
         .expression_attribute_names("#nxt", "#nxt")
         .expression_attribute_values(":next", AttributeValue::N(next.to_string()))
@@ -2859,14 +2859,14 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     path_under(&client, &table, "hall", &north).await;
 }
 
-/// The `#lab` and `#path` attributes of the item at `key`, read strongly.
+/// The `lblx` and `tpth` attributes of the item at `key`, read strongly.
 async fn edge_index_of(client: &Client, table: &str, key: Key) -> (Option<String>, Option<String>) {
     let item = client
         .get_item()
         .table_name(table)
         .set_key(Some(HashMap::from([
-            ("#pk".to_owned(), AttributeValue::S(key.pk)),
-            ("#sk".to_owned(), AttributeValue::S(key.sk)),
+            ("pk".to_owned(), AttributeValue::S(key.pk)),
+            ("sk".to_owned(), AttributeValue::S(key.sk)),
         ])))
         .consistent_read(true)
         .send()
@@ -2878,7 +2878,7 @@ async fn edge_index_of(client: &Client, table: &str, key: Key) -> (Option<String
         item.get(name)
             .map(|a: &AttributeValue| a.as_s().unwrap().clone())
     };
-    (text("#lab"), text("#path"))
+    (text("lblx"), text("tpth"))
 }
 
 /// Given north under acme in DynamoDB (heading its partition) with a weight edge to zeta
@@ -2995,7 +2995,7 @@ async fn fanned(test: &str) -> (Client, String, Graph, PathIndex) {
     (client, table, g, weighted)
 }
 
-/// The `#lab` and `#path` of z's weight edge item to each sensor in `targets`.
+/// The `lblx` and `tpth` of z's weight edge item to each sensor in `targets`.
 async fn fan_index(
     client: &Client,
     table: &str,
@@ -3015,7 +3015,7 @@ fn sensors() -> impl Iterator<Item = String> {
 
 /// Given z with weight edges to 250 sensors in DynamoDB, outside the tree
 /// When z is attached under north (heading its partition), then detached
-/// Then attached, every edge item carries #lab E#north#weight and #path z's path, one
+/// Then attached, every edge item carries lblx E#north#weight and tpth z's path, one
 /// component below north's, and all 250 are found from z, the attach holding 96 and re-index writes of 99 and 55
 /// following it; detached, no edge item carries either attribute, after the same writes.
 #[tokio::test]
@@ -3076,7 +3076,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
 /// When z is attached under north while, before its first follow-up, another writer removes the
 /// first edge that follow-up carries; and later detached while, before its first follow-up,
 /// another writer attaches z under north again
-/// Then the attach succeeds and the 249 edges left carry z's #path; the detach succeeds, its
+/// Then the attach succeeds and the 249 edges left carry z's tpth; the detach succeeds, its
 /// follow-up is refused (z moved) and the rest skipped, so the 249 edges carry the re-attach's
 /// new path, not removed keys.
 #[tokio::test]
@@ -3377,7 +3377,7 @@ async fn descendants_beyond_one_query_page_are_all_read() {
         .table_name(&table)
         .consistent_read(true)
         .key_condition_expression("#pk = :pk")
-        .expression_attribute_names("#pk", "#pk")
+        .expression_attribute_names("#pk", "pk")
         .expression_attribute_values(":pk", AttributeValue::S(partition))
         .send()
         .await
@@ -3749,10 +3749,10 @@ async fn properties_named_like_grady_attributes_round_trip() {
         .table_name(&table)
         .set_key(Some(HashMap::from([
             (
-                "#pk".to_owned(),
+                "pk".to_owned(),
                 AttributeValue::S(format!("V#{}", ns("east"))),
             ),
-            ("#sk".to_owned(), AttributeValue::S("V".into())),
+            ("sk".to_owned(), AttributeValue::S("V".into())),
         ])));
     let raw = raw
         .consistent_read(true)
@@ -3765,7 +3765,7 @@ async fn properties_named_like_grady_attributes_round_trip() {
     assert_eq!(raw.get("label"), Some(&n(3)));
     assert_eq!(raw.get("props"), Some(&n(1)));
     assert_eq!(raw.get("path"), None);
-    assert_eq!(raw.get("#label"), Some(&AttributeValue::S("site".into())));
+    assert_eq!(raw.get("lbl"), Some(&AttributeValue::S("site".into())));
 }
 
 /// Given a graph handle over the table declaring "name" for equality, "level" for ranges and
