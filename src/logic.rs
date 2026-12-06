@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, ParseError, PathIndex,
-    PathIndexes, Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex,
-    VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Labels, Parent, ParseError, Predicate,
+    Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
 
 use crate::keys::{
@@ -504,25 +503,23 @@ where
     // Fn: one ULID per path-indexed tree the edge attaches its child in.
     U: Fn() -> Ulid,
 {
-    // shortcut: the trees as PathIndexes, until the internals take the trees alone.
-    let indexes = &PathIndexes::from(trees);
     let source = vertex_key(&edge.source);
     let roles = tree_roles(edge, trees);
     if let Some((tree, ..)) = roles.first().filter(|_| edge.source == edge.target) {
         return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
     }
-    let declared = indexes.of_edge_label(&edge.label);
-    let read = match (roles.is_empty(), declared.is_some()) {
+    let declaring = trees.of_edge_label(&edge.label);
+    let read = match (roles.is_empty(), declaring.is_some()) {
         (true, false) => HashMap::new(),
         // Outside any tree only the source's place is needed.
         (source_only, _) => read_ends(edge, source_only, get_vertices_fn).await?,
     };
     let mut attach = match roles.is_empty() {
         true => Vec::new(),
-        false => attaching(edge, &roles, indexes, &read, &query_edges_fn, &ulid_fn).await?,
+        false => attaching(edge, &roles, &read, &query_edges_fn, &ulid_fn).await?,
     };
-    let indexed = match declared {
-        Some(index) => Some(indexed_edge(index, edge, &read, &attach)?),
+    let indexed = match declaring {
+        Some((tree, declared)) => Some(indexed_edge(tree, declared, edge, &read, &attach)?),
         None => None,
     };
     // The two edge items and two vertex updates, plus the
@@ -558,7 +555,7 @@ where
         StoreError::Missing(_) => GraphError::VertexMissing(edge.target.clone()),
         e => storage(e),
     })?;
-    followed(edge, indexes, later, &query_edges_fn, &reindex_edges_fn).await
+    followed(edge, trees, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
 /// Removes `edge`, uncounting it from its vertices' degrees, with no tree declared
@@ -605,13 +602,11 @@ where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
-    // shortcut: the trees as PathIndexes, until the internals take the trees alone.
-    let indexes = &PathIndexes::from(trees);
     let delete = edge_keys(edge);
     let roles = tree_roles(edge, trees);
     let (mut detach, stay) = match roles.is_empty() {
         true => (Vec::new(), Vec::new()),
-        false => detaching(edge, &roles, indexes, get_vertices_fn, &query_edges_fn).await?,
+        false => detaching(edge, &roles, get_vertices_fn, &query_edges_fn).await?,
     };
     // As in an attach.
     let operations = 4 + detach
@@ -640,7 +635,7 @@ where
         StoreError::Missing(key) if delete.contains(&key) => GraphError::EdgeMissing(edge.clone()),
         e => storage(e),
     })?;
-    followed(edge, indexes, later, &query_edges_fn, &reindex_edges_fn).await
+    followed(edge, trees, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
 /// Sets (`Some`) or removes (`None`) properties of `edge` on both its items. There is no read:
@@ -688,16 +683,16 @@ fn degree_changes(edge: &Edge) -> Vec<(Key, u64)> {
     }
 }
 
-/// The declared trees `edge` belongs to, each with its parent and its child end.
-fn tree_roles<'a>(
-    edge: &'a Edge,
-    trees: &'a Trees,
-) -> Vec<(&'a TreeName, &'a VertexId, &'a VertexId)> {
+/// A declared tree `edge` belongs to, with its parent and its child end.
+type Role<'a> = (&'a TreeName, &'a Tree, &'a VertexId, &'a VertexId);
+
+/// The declared trees `edge` belongs to.
+fn tree_roles<'a>(edge: &'a Edge, trees: &'a Trees) -> Vec<Role<'a>> {
     (trees.iter())
         .filter(|(_, tree)| tree.edges.contains(&edge.label))
         .map(|(name, tree)| match tree.parent {
-            Parent::Source => (name, &edge.source, &edge.target),
-            Parent::Target => (name, &edge.target, &edge.source),
+            Parent::Source => (name, tree, &edge.source, &edge.target),
+            Parent::Target => (name, tree, &edge.target, &edge.source),
         })
         .collect()
 }
@@ -736,50 +731,53 @@ where
         .collect())
 }
 
-/// The index part of a write of `edge`, whose label `index` declares: its source's keys
+/// The index part of a write of `edge`, whose label `tree` declares: its source's keys
 /// as `read`, and the edge's keys from them, or from an `attach` that places the source now.
 fn indexed_edge(
-    index: &PathIndex,
+    tree: &TreeName,
+    declared: &Tree,
     edge: &Edge,
     read: &HashMap<Key, Record>,
     attach: &[Attach],
 ) -> Result<IndexedEdge, GraphError> {
     let source = vertex_key(&edge.source);
     let record = (read.get(&source)).ok_or(GraphError::VertexMissing(edge.source.clone()))?;
-    let placing = |a: &&Attach| a.child == source && a.tree == index.tree.as_str();
+    let placing = |a: &&Attach| a.child == source && a.tree == tree.as_str();
     let placed = attach.iter().filter(placing).find_map(|a| a.index.as_ref());
-    let read = index_keys(index, &edge.source, record)?;
+    let read = index_keys(tree, declared, &edge.source, record)?;
     let keys = placed.map(|i| &i.keys).or(read.as_ref());
     Ok(IndexedEdge {
         keys: keys.map(|k| edge_index_keys(k, edge)).transpose()?,
         source,
-        tree: index.tree.as_str().to_owned(),
+        tree: tree.as_str().to_owned(),
         read,
     })
 }
 
-/// `id`'s keys in the tree indexes, from its place in `index`'s tree as `record`ed; `None`
-/// while it has no parent there.
+/// `id`'s keys in the tree indexes, from its place in `tree` as `record`ed; `None` while
+/// it has no parent there.
 fn index_keys(
-    index: &PathIndex,
+    tree: &TreeName,
+    declared: &Tree,
     id: &VertexId,
     record: &Record,
 ) -> Result<Option<IndexKeys>, GraphError> {
-    let place = record.trees.get(index.tree.as_str());
+    let place = record.trees.get(tree.as_str());
     let Some(path) = place.and_then(|p| p.path.clone()) else {
         return Ok(None);
     };
     let corrupt = || GraphError::CorruptVertex(id.clone());
-    let ancestors = ancestors_in(id, record, &index.tree)?;
+    let ancestors = ancestors_in(id, record, tree)?;
     let label = Label::parse(&record.label).map_err(|_| corrupt())?;
     // A vertex with a path has a parent.
     ancestors.last().ok_or_else(corrupt)?;
-    Ok(Some(keys_at(index, &ancestors, &label, id, path)))
+    Ok(Some(keys_at(tree, declared, &ancestors, &label, id, path)))
 }
 
 /// The keys of `child`, labelled `label`, at `path` under `ancestors` (its parent last).
 fn keys_at(
-    index: &PathIndex,
+    tree: &TreeName,
+    declared: &Tree,
     ancestors: &[VertexId],
     label: &Label,
     child: &VertexId,
@@ -787,12 +785,12 @@ fn keys_at(
 ) -> IndexKeys {
     // The ancestor at the partition depth heads the child's partition; at or above that depth
     // the child heads its own.
-    let head = ancestors.get(index.partition_depth).unwrap_or(child);
+    let head = ancestors.get(declared.partition_depth).unwrap_or(child);
     IndexKeys {
         path,
-        subtree: subtree_partition(&index.tree, head),
-        labels: label_partition(&index.tree, head, label),
-        children: children_partition(&index.tree, &ancestors[ancestors.len() - 1]),
+        subtree: subtree_partition(tree, head),
+        labels: label_partition(tree, head, label),
+        children: children_partition(tree, &ancestors[ancestors.len() - 1]),
         sibling: children_sort(label, child),
     }
 }
@@ -811,8 +809,7 @@ fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, Graph
 /// the `read` of both vertices; refused if a child has a parent or children there.
 async fn attaching<E, EF, U>(
     edge: &Edge,
-    roles: &[(&TreeName, &VertexId, &VertexId)],
-    indexes: &PathIndexes,
+    roles: &[Role<'_>],
     read: &HashMap<Key, Record>,
     query_edges_fn: &E,
     ulid_fn: &U,
@@ -829,7 +826,7 @@ where
     record(&edge.source)?;
     record(&edge.target)?;
     let mut attach = Vec::new();
-    for (tree, parent, child) in roles {
+    for (tree, declared, parent, child) in roles {
         let (child_record, tree) = (record(child)?, *tree);
         if !ancestors_in(child, child_record, tree)?.is_empty() {
             return Err(GraphError::TreeParentExists(tree.clone(), (*child).clone()));
@@ -845,29 +842,32 @@ where
             .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
         let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
         ancestors.push((*parent).clone());
-        let (index, reindex) = match indexes.get(tree) {
-            Some(i) => {
-                let parent_record = record(parent)?;
-                let indexed = indexed(
-                    i,
-                    parent_record,
-                    child_record,
-                    &ancestors,
-                    &label,
-                    child,
-                    ulid_fn(),
-                )?;
-                let keys = Some(&indexed.keys);
-                // The edge added here gets its keys from its put; re-indexing it too would be
-                // a second operation on its item when it already exists.
-                let added = edge_key(Direction::Out, edge);
-                let reindex =
-                    reindexing(i, child, child_record, keys, Some(&added), query_edges_fn);
-                let reindex = reindex.await?;
-                (Some(indexed), reindex)
-            }
-            None => (None, None),
-        };
+        let parent_record = record(parent)?;
+        let indexed = indexed(
+            tree,
+            declared,
+            parent_record,
+            child_record,
+            &ancestors,
+            &label,
+            child,
+            ulid_fn(),
+        )?;
+        let keys = Some(&indexed.keys);
+        // The edge added here gets its keys from its put; re-indexing it too would be a second
+        // operation on its item when it already exists.
+        let added = edge_key(Direction::Out, edge);
+        let labels = &declared.edge_labels;
+        let reindex = reindexing(
+            labels,
+            child,
+            child_record,
+            keys,
+            Some(&added),
+            query_edges_fn,
+        );
+        let reindex = reindex.await?;
+        let index = Some(indexed);
         attach.push(Attach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
@@ -883,8 +883,10 @@ where
 
 /// The index keys of `child`, labelled `label` and read as `child_record`, with the path
 /// component `ulid` under the vertex `parent` as read, the last of `ancestors`.
+#[allow(clippy::too_many_arguments)]
 fn indexed(
-    index: &PathIndex,
+    tree: &TreeName,
+    declared: &Tree,
     parent: &Record,
     child_record: &Record,
     ancestors: &[VertexId],
@@ -892,7 +894,7 @@ fn indexed(
     child: &VertexId,
     ulid: Ulid,
 ) -> Result<Indexed, GraphError> {
-    let parent_place = parent.trees.get(index.tree.as_str());
+    let parent_place = parent.trees.get(tree.as_str());
     let parent_path = parent_place.and_then(|p| p.path.as_ref());
     let path = TreePath::below(parent_path, ulid);
     if path.as_str().len() > MAX_PATH {
@@ -901,21 +903,21 @@ fn indexed(
     Ok(Indexed {
         revision: child_record.revision,
         born: child_record.born.clone(),
-        membership: membership_key(&index.tree, child),
+        membership: membership_key(tree, child),
         properties: child_record.properties.clone(),
         above: parent_path.cloned(),
-        keys: keys_at(index, ancestors, label, child, path),
+        keys: keys_at(tree, declared, ancestors, label, child, path),
     })
 }
 
-/// The out-edges of `child`, as `record`ed, of the labels `index` declares, but `skip`, each
+/// The out-edges of `child`, as `record`ed, of the edge labels `labels`, but `skip`, each
 /// with the keys it gets from the child's `keys` (`None`: it loses them); `None` when the
-/// index declares no edge label. Read strongly, one query per label prefix, none when the child
+/// tree declares no edge label. Read strongly, one query per label prefix, none when the child
 /// has no edge item.
 // shortcut: the child's degree as read guards against edges added or removed since, but not
 // against one added and another removed; give edge writes a revision if that ever matters.
 async fn reindexing<E, EF>(
-    index: &PathIndex,
+    labels: &Labels,
     child: &VertexId,
     record: &Record,
     keys: Option<&IndexKeys>,
@@ -926,12 +928,12 @@ where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
-    if index.edge_labels.is_none() {
+    if labels.is_none() {
         return Ok(None);
     }
     let edges = match record.degree {
         0 => Vec::new(),
-        _ => declared_out_edges(index, child, keys, skip, query_edges_fn).await?,
+        _ => declared_out_edges(labels, child, keys, skip, query_edges_fn).await?,
     };
     Ok(Some(Reindex {
         degree: record.degree,
@@ -939,11 +941,11 @@ where
     }))
 }
 
-/// The out-edges of `child` of the labels `index` declares, but `skip`, each with the keys it
+/// The out-edges of `child` of the edge labels `labels`, but `skip`, each with the keys it
 /// gets from the child's `keys` (`None`: it loses them). Read strongly, one query per label
 /// prefix.
 async fn declared_out_edges<E, EF>(
-    index: &PathIndex,
+    labels: &Labels,
     child: &VertexId,
     keys: Option<&IndexKeys>,
     skip: Option<&Key>,
@@ -953,7 +955,6 @@ where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
-    let labels = &index.edge_labels;
     let prefixes = labels.prefixes(Direction::Out, child);
     let found = futures_util::future::try_join_all(prefixes.into_iter().map(query_edges_fn));
     let mut edges = Vec::new();
@@ -990,20 +991,23 @@ where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
-    // shortcut: the tree as a PathIndex, until the internals take the trees alone.
-    let index = &PathIndex {
-        tree: tree.clone(),
-        partition_depth: declared.partition_depth,
-        edge_labels: declared.edge_labels.clone(),
-    };
     let source = vertex_key(vertex);
     let record = get_vertex_fn(source.clone()).await.map_err(storage)?;
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
-    let keys = index_keys(index, vertex, &record)?;
-    let found = reindexing(index, vertex, &record, keys.as_ref(), None, &query_edges_fn).await?;
+    let keys = index_keys(tree, declared, vertex, &record)?;
+    let labels = &declared.edge_labels;
+    let found = reindexing(
+        labels,
+        vertex,
+        &record,
+        keys.as_ref(),
+        None,
+        &query_edges_fn,
+    )
+    .await?;
     let write = EdgeReindex {
         source,
-        tree: index.tree.as_str().to_owned(),
+        tree: tree.as_str().to_owned(),
         keys,
         edges: found.map(|r| r.edges).unwrap_or_default(),
     };
@@ -1072,7 +1076,7 @@ fn overflow(
 /// source moved again since is left to that move, which re-indexes all its edges.
 async fn followed<E, EF, R, RF>(
     edge: &Edge,
-    indexes: &PathIndexes,
+    trees: &Trees,
     later: Vec<EdgeReindex>,
     query_edges_fn: &E,
     reindex_edges_fn: &R,
@@ -1088,15 +1092,16 @@ where
     // one; report both when a caller repairs from the error alone.
     let mut failed = None;
     for write in later {
-        // Each write re-indexes its source in the tree whose path index made it.
-        let Some(index) = indexes.iter().find(|i| i.tree.as_str() == write.tree) else {
+        // Each write re-indexes its source in the tree that made it.
+        let Some((_, declared)) = trees.iter().find(|(name, _)| name.as_str() == write.tree) else {
             continue;
         };
         let source = vertex_key(&edge.source) == write.source;
         let child = if source { &edge.source } else { &edge.target };
         let again = async || {
             let keys = write.keys.as_ref();
-            let edges = declared_out_edges(index, child, keys, None, query_edges_fn).await?;
+            let labels = &declared.edge_labels;
+            let edges = declared_out_edges(labels, child, keys, None, query_edges_fn).await?;
             let all = EdgeReindex {
                 edges,
                 ..write.clone()
@@ -1127,8 +1132,7 @@ fn settled(result: Result<bool, StoreError>) -> Result<(), GraphError> {
 /// detach has children.
 async fn detaching<G, GF, E, EF>(
     edge: &Edge,
-    roles: &[(&TreeName, &VertexId, &VertexId)],
-    indexes: &PathIndexes,
+    roles: &[Role<'_>],
     get_vertices_fn: G,
     query_edges_fn: &E,
 ) -> Result<(Vec<Detach>, Vec<Stay>), GraphError>
@@ -1138,7 +1142,7 @@ where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
 {
-    let children: BTreeSet<&VertexId> = roles.iter().map(|(_, _, child)| *child).collect();
+    let children: BTreeSet<&VertexId> = roles.iter().map(|(.., child)| *child).collect();
     let keys = children.iter().map(|id| vertex_key(id)).collect();
     let read: HashMap<Key, Record> = get_vertices_fn(keys)
         .await
@@ -1146,7 +1150,7 @@ where
         .into_iter()
         .collect();
     let (mut detach, mut stay) = (Vec::new(), Vec::new());
-    for (tree, parent, child) in roles {
+    for (tree, declared, parent, child) in roles {
         let record = read.get(&vertex_key(child));
         let ancestors = match record {
             Some(record) => ancestors_in(child, record, tree)?,
@@ -1174,14 +1178,12 @@ where
         }
         let label =
             Label::parse(&record.label).map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
-        let path_index = indexes.get(tree);
         // The edge removed here is not given keys: it goes.
         let removed = edge_key(Direction::Out, edge);
-        let reindex = match path_index {
-            Some(i) => reindexing(i, child, record, None, Some(&removed), query_edges_fn).await?,
-            None => None,
-        };
-        let membership = path_index.map(|_| Membership {
+        let labels = &declared.edge_labels;
+        let reindex = reindexing(labels, child, record, None, Some(&removed), query_edges_fn);
+        let reindex = reindex.await?;
+        let membership = Some(Membership {
             key: membership_key(tree, child),
             revision: record.revision,
             born: record.born.clone(),

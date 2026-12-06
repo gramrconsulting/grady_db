@@ -20,8 +20,8 @@ use futures_util::stream::FuturesUnordered;
 
 pub use crate::domain::Labels;
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, PathIndexes, Predicate, Properties,
-    PropertyKey, Select, TreeName, Trees, Value, Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, Properties, PropertyKey,
+    Select, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
@@ -117,19 +117,19 @@ enum Step {
     PathOutE(usize, TreeName, Label, bool),
 }
 
-/// `steps` with the tree steps of each path-indexed tree set to read its indexes.
-fn steps_indexed(steps: Vec<Step>, indexes: &PathIndexes) -> Vec<Step> {
-    let all = |steps: Vec<Step>| steps_indexed(steps, indexes);
+/// `steps` with the tree steps of each declared tree set to read its indexes.
+fn steps_indexed(steps: Vec<Step>, trees: &Trees) -> Vec<Step> {
+    let all = |steps: Vec<Step>| steps_indexed(steps, trees);
     (steps.into_iter())
         .map(|step| match step {
-            Step::Descendants(tree, label) => match indexes.get(&tree) {
+            Step::Descendants(tree, label) => match trees.get(&tree) {
                 Some(index) => Step::PathDescendants(index.partition_depth, tree, label),
                 None => Step::Descendants(tree, label),
             },
-            Step::Children(tree, label) if indexes.get(&tree).is_some() => {
+            Step::Children(tree, label) if trees.get(&tree).is_some() => {
                 Step::PathChildren(tree, label)
             }
-            Step::SubtreeOutE(tree, label) => match indexes.get(&tree) {
+            Step::SubtreeOutE(tree, label) => match trees.get(&tree) {
                 Some(index) => {
                     let declared = index.edge_labels.contains(&label);
                     Step::PathOutE(index.partition_depth, tree, label, declared)
@@ -344,7 +344,7 @@ pub struct Traversal<At = OnVertex> {
     start: Start,
     stages: Vec<Stage>,
     /// Set by [`Traversal::indexed`]: which tree's path an edge's source is given.
-    indexes: PathIndexes,
+    trees: Trees,
     at: PhantomData<At>,
 }
 
@@ -659,7 +659,7 @@ impl<At> Traversal<At> {
         Traversal {
             start: self.start,
             stages,
-            indexes: self.indexes,
+            trees: self.trees,
             at: PhantomData,
         }
     }
@@ -670,20 +670,18 @@ impl<At> Traversal<At> {
     /// indexes. In any other tree `descendants` yields nothing, as no vertex is attached there,
     /// and `children` and `subtree_out_e` are refused.
     pub fn indexed(mut self, trees: &Trees) -> Self {
-        // shortcut: the trees as PathIndexes, until the internals take the trees alone.
-        let indexes = &PathIndexes::from(trees);
         let stage = |stage| match stage {
             Stage::Step(step) => {
-                let mut steps = steps_indexed(vec![step], indexes);
+                let mut steps = steps_indexed(vec![step], trees);
                 Stage::Step(steps.remove(0))
             }
             Stage::Repeat { body, repeat } => Stage::Repeat {
-                body: steps_indexed(body, indexes),
+                body: steps_indexed(body, trees),
                 repeat,
             },
         };
         self.stages = self.stages.into_iter().map(stage).collect();
-        self.indexes = indexes.clone();
+        self.trees = trees.clone();
         self
     }
 
@@ -710,7 +708,7 @@ impl Traversal {
         Self {
             start,
             stages: Vec::new(),
-            indexes: PathIndexes::default(),
+            trees: Trees::default(),
             at: PhantomData,
         }
     }
@@ -2260,9 +2258,9 @@ where
     let (found, cache) = stores.run(traversal, query_range_fn, false).await?;
     Ok((found.edges().into_iter())
         .map(|((edge, _), _)| {
-            let tree = traversal.indexes.of_edge_label(&edge.edge.label);
+            let tree = traversal.trees.of_edge_label(&edge.edge.label);
             let paths = cache.paths.get(&edge.edge.source);
-            let path = tree.and_then(|t| paths?.get(&t.tree)).cloned();
+            let path = tree.and_then(|(name, _)| paths?.get(name)).cloned();
             (edge, path)
         })
         .collect())

@@ -13,7 +13,7 @@ use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
 use grady_db::domain::{
     Direction, Edge, EdgeWithProperties, Float, IndexKind, Indexes, Label, Order, Parent,
-    PathIndex, Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
+    Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
@@ -2258,23 +2258,17 @@ async fn a_tree_write_whose_child_was_added_again_with_another_label_is_refused(
     );
 }
 
-/// The org tree indexed by path, one index partition per child of a root.
-fn org_index() -> PathIndex {
-    PathIndex {
-        tree: org(),
+/// The org tree with one index partition per child of a root.
+fn org_index() -> Tree {
+    Tree {
         partition_depth: 1,
-        edge_labels: Labels::none(),
+        ..org_tree().get(&org()).unwrap().clone()
     }
 }
 
-/// The org tree with the settings of `index`.
-fn org_indexed(index: &PathIndex) -> Trees {
-    let tree = Tree {
-        partition_depth: index.partition_depth,
-        edge_labels: index.edge_labels.clone(),
-        ..org_tree().get(&org()).unwrap().clone()
-    };
-    Trees::parse([(org(), tree)]).unwrap()
+/// `tree` declared as org.
+fn org_indexed(tree: &Tree) -> Trees {
+    Trees::parse([(org(), tree.clone())]).unwrap()
 }
 
 async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
@@ -3121,7 +3115,7 @@ async fn a_tree_with_ordinal_paths_grows_with_ulid_components_in_dynamodb() {
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     let (client, table) = plant("edge-index").await;
-    let weighted = PathIndex {
+    let weighted = Tree {
         edge_labels: Labels::from(Label::parse("weight").unwrap()),
         ..org_index()
     };
@@ -3250,7 +3244,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn declared_edges_follow_their_source_in_dynamodb() {
     let (client, table) = plant("edge-reindex").await;
-    let weighted = PathIndex {
+    let weighted = Tree {
         edge_labels: Labels::from(Label::parse("weight").unwrap()),
         ..org_index()
     };
@@ -3422,7 +3416,7 @@ async fn re_adding_a_declared_edge_added_before_its_tree_is_refused_in_dynamodb(
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     let (client, table) = plant("edge-swap").await;
-    let weighted = PathIndex {
+    let weighted = Tree {
         edge_labels: Labels::from(Label::parse("weight").unwrap()),
         ..org_index()
     };
@@ -3520,7 +3514,7 @@ async fn edge_index_of(client: &Client, table: &str, key: Key) -> (Option<String
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     let (client, table) = plant("edge-port").await;
-    let weighted = PathIndex {
+    let weighted = Tree {
         edge_labels: Labels::from(Label::parse("weight").unwrap()),
         ..org_index()
     };
@@ -3585,9 +3579,9 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
 
 /// North under acme in DynamoDB, the org tree indexed by path with "weight" declared, and z, a
 /// node outside the tree, with weight edges to the sensors s0..s249; and its handle.
-async fn fanned(test: &str) -> (Client, String, Graph, PathIndex) {
+async fn fanned(test: &str) -> (Client, String, Graph, Tree) {
     let (client, table) = plant(test).await;
-    let weighted = PathIndex {
+    let weighted = Tree {
         edge_labels: Labels::from(Label::parse("weight").unwrap()),
         ..org_index()
     };
