@@ -162,6 +162,9 @@ where
 /// and failing with `StoreError::Missing` if the vertex is gone or `StoreError::Conflict` if its
 /// revision or creation stamp differ from the read. Only properties whose value changes get new index items.
 ///
+/// An update that would leave the vertex with more than 99 index items is refused
+/// ([`GraphError::TransactionTooLarge`]), so it can still be deleted in one transaction.
+///
 /// Index items follow `indexes` as passed now: one that differs from the declaration the vertex
 /// was written with leaves items orphaned or missing.
 pub async fn update_vertex<G, GF, W, WF>(
@@ -207,6 +210,14 @@ where
             put.extend(new.iter().flat_map(|v| index_items(indexes, id, k, v)));
             changed.insert(k.as_str().to_owned(), new.clone());
         }
+    }
+    // The vertex must stay deletable in one transaction: itself plus its index items.
+    let held: usize = (properties.iter())
+        .map(|(k, v)| index_items(indexes, id, k, v).len())
+        .sum();
+    let operations = 1 + held - delete.len() + put.len();
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
     }
     let write = VertexUpdate {
         key,
@@ -2576,6 +2587,44 @@ mod tests {
         assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
         assert_eq!(calls.get(), 0);
         store.add_declared(&alice, &indexes).await.unwrap();
+        assert!(store.has_item("P#k49#I#1", "V#alice"));
+    }
+
+    /// Given alice with 49 both-indexed keys (98 index items), when a 50th both-indexed key is
+    /// set, then she would need 1 + 100 = 101 operations to delete and the update is refused with
+    /// no write; set as equality-indexed (99 items) it is written.
+    #[tokio::test]
+    async fn an_update_that_leaves_a_vertex_undeletable_is_refused() {
+        let store = Store::default();
+        let keys: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
+        let both: Indexes = keys.iter().map(|k| (key(k), IndexKind::Both)).collect();
+        let props: Vec<(&str, Value)> = (keys[..49].iter())
+            .map(|k| (k.as_str(), Value::Int(1)))
+            .collect();
+        store
+            .add_declared(&vertex("alice", "person", &props), &both)
+            .await
+            .unwrap();
+        let set = changes_of(&[("k49", Some(Value::Int(1)))]);
+        let writes = std::cell::Cell::new(0);
+
+        let get = |k| store.get_vertex(k);
+        let got = update_vertex(&v("alice"), &set, &both, get, |_| {
+            writes.set(writes.get() + 1);
+            async { Ok(()) }
+        })
+        .await;
+
+        assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(writes.get(), 0);
+        let mut equality: Indexes = (keys[..49].iter())
+            .map(|k| (key(k), IndexKind::Both))
+            .collect();
+        equality.extend([(key("k49"), IndexKind::Equality)]);
+        store
+            .update("alice", &[("k49", Some(Value::Int(1)))], &equality)
+            .await
+            .unwrap();
         assert!(store.has_item("P#k49#I#1", "V#alice"));
     }
 
