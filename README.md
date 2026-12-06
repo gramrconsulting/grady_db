@@ -293,22 +293,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### A tree indexed by path
 
-Name the tree in the handle's `path_index`. Each vertex then carries its path below its root (one 27-byte component per level: a ULID given when it is attached), and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` work as in any tree.
+Every declared tree is indexed by path, with the partition depth and edge labels its `Tree` declares. Each vertex then carries its path below its root (one 27-byte component per level: a ULID given when it is attached), and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` work as in any tree.
 
 ```rust
-use grady_db::domain::{Label, Labels, Parent, PathIndex, Properties, Tree, TreeName, Trees};
+use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
 use grady_db::graph::Graph;
 use grady_db::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nodes = TreeName::parse("nodes")?;
-    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
+    // One index partition per child of a root; 0 is one per root.
+    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 1, edge_labels: Labels::none() };
     let g = Graph::builder()
         .storage(Memory::new().storage())
-        .trees(Trees::parse([(nodes.clone(), tree)])?)
-        // One index partition per child of a root; 0 is one per root.
-        .path_index(PathIndex { tree: nodes, partition_depth: 1, edge_labels: Labels::none() })
+        .trees(Trees::parse([(nodes, tree)])?)
         .build();
     for (id, label) in [("site", "site"), ("meter", "meter"), ("sensor", "sensor")] {
         g.add_vertex(id, label, Properties::new()).await?;
@@ -336,26 +335,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Edges indexed by their source's path
 
-Declare edge labels in `PathIndex::edge_labels`, and each out-edge of those labels whose source is attached in the path-indexed tree carries its source's place in the `labels` GSI. `subtree_out_e` then reads the edges of one label from a vertex and its whole subtree in one query, with their properties, instead of one query per source; `edges_with_paths` returns each source's path beside its edge.
+Declare edge labels in `Tree::edge_labels`, and each out-edge of those labels whose source is attached in the path-indexed tree carries its source's place in the `labels` GSI. `subtree_out_e` then reads the edges of one label from a vertex and its whole subtree in one query, with their properties, instead of one query per source; `edges_with_paths` returns each source's path beside its edge.
 
 ```rust
 use std::collections::BTreeMap;
-use grady_db::domain::{Float, Label, Labels, Parent, PathIndex, Properties, Tree, TreeName, Trees, Value};
+use grady_db::domain::{Float, Label, Labels, Parent, Properties, Tree, TreeName, Trees, Value};
 use grady_db::graph::Graph;
 use grady_db::memory::Memory;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nodes = TreeName::parse("nodes")?;
-    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
+    let weight = Labels::from(Label::parse("weight")?);
+    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: weight };
     let g = Graph::builder()
         .storage(Memory::new().storage())
-        .trees(Trees::parse([(nodes.clone(), tree)])?)
-        .path_index(PathIndex {
-            tree: nodes,
-            partition_depth: 0,
-            edge_labels: Labels::from(Label::parse("weight")?),
-        })
+        .trees(Trees::parse([(nodes, tree)])?)
         .build();
     for (id, label) in [("acme", "company"), ("north", "site"), ("hall", "building"), ("m1", "sensor")] {
         g.add_vertex(id, label, Properties::new()).await?;

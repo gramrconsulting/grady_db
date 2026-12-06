@@ -18,13 +18,15 @@ use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
 use grady_db::domain::Order;
 use grady_db::domain::{
-    Edge, Float, IndexKind, Indexes, Label, Parent, Properties, PropertyKey, Tree, TreeName, Trees,
-    Value, Vertex, VertexId,
+    Edge, Float, IndexKind, Indexes, Label, Parent, PathIndexes, Properties, PropertyKey, Tree,
+    TreeName, Trees, Value, Vertex, VertexId,
 };
-use grady_db::dynamodb::{self, get_vertices, put_edge, put_vertex};
+use grady_db::dynamodb::{
+    self, get_vertices, put_edge, put_vertex, query_edges, reindex_edges, ulid,
+};
 use grady_db::graph::{Branches, Graph as Handle, Port, Storage, Sub, between, gte};
 use grady_db::keys;
-use grady_db::logic::{GraphError, add_edge, add_vertex};
+use grady_db::logic::{GraphError, add_edge_indexed, add_vertex};
 use grady_db::traversal::{Element, Labels, OnVertex};
 
 mod common;
@@ -460,7 +462,7 @@ struct Writes {
     reads: Cell<usize>,
     operations: Cell<usize>,
     items: Cell<usize>,
-    closure: Cell<usize>,
+    members: Cell<usize>,
 }
 
 fn add(count: &Cell<usize>, n: usize) {
@@ -474,6 +476,8 @@ async fn import() -> Imported {
     ensure_table(client).await;
     let graph = mapped(items(), &COMPANY);
     let (writes, conflicts, indexes) = (&Writes::default(), &Cell::new(0), &indexes());
+    let trees = &trees();
+    let paths = &PathIndexes::from(trees);
     let added: Vec<_> = stream::iter(&graph.vertices)
         .map(|vertex| async move {
             bump(&writes.calls);
@@ -505,18 +509,23 @@ async fn import() -> Imported {
                     };
                     let size = Cell::new((0, 0, 0));
                     let write = |w: keys::EdgeWrite| {
-                        let closure: usize = w.attach.iter().map(|a| a.closure.len()).sum();
-                        size.set((2 + w.degree.len() + closure, 2 + closure, closure));
+                        let members = w.attach.iter().filter(|a| a.index.is_some()).count();
+                        size.set((2 + w.degree.len() + members, 2 + members, members));
                         put_edge(client, TABLE, w)
                     };
-                    match add_edge(edge, props, &trees(), read, write).await {
+                    let edges = |k| query_edges(client, TABLE, k, keys::Read::Strong);
+                    let reindex = |w| reindex_edges(client, TABLE, w);
+                    let added = add_edge_indexed(
+                        edge, props, trees, paths, read, edges, write, reindex, ulid,
+                    );
+                    match added.await {
                         Err(GraphError::Conflict) => bump(conflicts),
                         Err(e) => return Err(e),
                         Ok(()) => {
-                            let (operations, items, closure) = size.get();
+                            let (operations, items, members) = size.get();
                             add(&writes.operations, operations);
                             add(&writes.items, items);
-                            add(&writes.closure, closure);
+                            add(&writes.members, members);
                             return Ok(());
                         }
                     }
@@ -527,17 +536,17 @@ async fn import() -> Imported {
             .await;
         added.into_iter().collect::<Result<(), _>>().unwrap();
     }
-    let (operations, items, closure) = (
+    let (operations, items, members) = (
         writes.operations.get(),
         writes.items.get(),
-        writes.closure.get(),
+        writes.members.get(),
     );
     let per = |n: usize| n as f64 / graph.sources as f64;
     println!(
         "import of {}: {} source items as {} vertices and {} edges; {} storage calls ({} of them \
          tree reads; {} edge writes cancelled by a conflict and retried); {operations} \
          transaction operations ({:.2} per source item), {items} items written ({:.2} per \
-         source item), {closure} of them closure items; without trees {} operations ({:.2}) \
+         source item), {members} of them membership items; without trees {} operations ({:.2}) \
          and {} items ({:.2}); skipped items by kind: {:?}",
         *COMPANY,
         graph.sources,
@@ -548,10 +557,10 @@ async fn import() -> Imported {
         conflicts.get(),
         per(operations),
         per(items),
-        operations - closure,
-        per(operations - closure),
-        items - closure,
-        per(items - closure),
+        operations - members,
+        per(operations - members),
+        items - members,
+        per(items - members),
         graph.skipped
     );
     Imported {
@@ -610,6 +619,7 @@ fn graph(client: &Client, calls: &Arc<Calls>) -> Handle {
         get_edges: counted(s.get_edges, calls.clone(), |c| &c.edge_gets),
         query_prefix: counted(s.query_prefix, calls.clone(), |c| &c.starts),
         query_range: counted(s.query_range, calls.clone(), |c| &c.starts),
+        query_index: counted(s.query_index, calls.clone(), |c| &c.starts),
         ..s
     };
     let g = Handle::builder().storage(storage);
@@ -624,7 +634,7 @@ fn cost(query: &str, calls: &Calls, items: usize, current: &str) {
     let total = e + g + b + s;
     println!(
         "cost | {query} | {total} ({e} edge queries, {g} vertex batches, {b} edge batches, \
-         {s} index or closure queries) | {items} | {current}"
+         {s} index queries) | {items} | {current}"
     );
 }
 

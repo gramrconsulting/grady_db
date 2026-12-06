@@ -475,6 +475,23 @@ impl PathIndexes {
     }
 }
 
+/// Every declared tree, indexed by path with its own settings.
+impl From<&Trees> for PathIndexes {
+    fn from(trees: &Trees) -> Self {
+        let index = |(tree, t): (&TreeName, &Tree)| PathIndex {
+            tree: tree.clone(),
+            partition_depth: t.partition_depth,
+            edge_labels: t.edge_labels.clone(),
+        };
+        Self(
+            trees
+                .iter()
+                .map(|(name, t)| (name.clone(), index((name, t))))
+                .collect(),
+        )
+    }
+}
+
 impl From<PathIndex> for PathIndexes {
     fn from(index: PathIndex) -> Self {
         Self(BTreeMap::from([(index.tree.clone(), index)]))

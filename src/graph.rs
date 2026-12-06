@@ -226,9 +226,8 @@ pub struct Graph {
     indexes: Indexes,
     #[builder(default)]
     trees: Trees,
-    /// The declared trees indexed by path: one [`PathIndex`], or several as [`PathIndexes`];
-    /// none by default.
-    #[builder(default, setter(into))]
+    // shortcut: every declared tree as a PathIndex, until logic takes the trees alone.
+    #[builder(setter(skip), default = PathIndexes::from(&trees))]
     path_index: PathIndexes,
 }
 
@@ -1095,7 +1094,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-    use crate::domain::{IndexKind, Parent, PathIndex, Tree};
+    use crate::domain::{IndexKind, Parent, Tree};
     use crate::memory::Memory;
     use crate::traversal::{self, Traversal};
 
@@ -1193,7 +1192,7 @@ mod tests {
     async fn core_ids(g: &Graph, traversal: &Traversal) -> Vec<VertexId> {
         let s = &g.storage;
         let mut found = traversal::ids(
-            traversal,
+            &traversal.clone().indexed(&g.path_index),
             |k| (s.query_edges)((k, Read::Eventual)),
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
@@ -1286,17 +1285,12 @@ mod tests {
         let org = Tree {
             edges: has,
             parent: Parent::Source,
-            partition_depth: 0,
+            partition_depth,
             edge_labels: Labels::none(),
         };
         Graph::builder()
             .storage(memory.storage())
             .trees(Trees::parse([(TreeName::parse("org").unwrap(), org)]).unwrap())
-            .path_index(PathIndex {
-                tree: TreeName::parse("org").unwrap(),
-                partition_depth,
-                edge_labels: Labels::none(),
-            })
             .build()
     }
 
@@ -1840,8 +1834,7 @@ mod tests {
     }
 
     /// Given a chain in a path tree, each level adding a 27-byte component to the path
-    /// Then level 37 (999 bytes) is attached and level 38 (1,026) is refused: a path tree is
-    /// shallower than the 96 levels a closure tree allows.
+    /// Then level 37 (999 bytes) is attached and level 38 (1,026) is refused.
     #[tokio::test]
     async fn a_path_longer_than_a_sort_key_is_refused() {
         let g = pathed(0);
@@ -1949,13 +1942,29 @@ mod tests {
         below.ids().await.unwrap()
     }
 
-    /// Given the same forest as a closure tree and as a path tree at every partition depth
-    /// Then descendants of every vertex, of any label and of each, are the same in both, a
-    /// root's never holding the other root's; and children are what the edges say.
+    /// Given the forest in a path tree at every partition depth
+    /// Then descendants of every vertex, of any label and of each, are what the edges say, a
+    /// root's never holding the other root's; and so are children.
     #[tokio::test]
-    async fn a_path_tree_answers_tree_steps_as_a_closure_tree_does() {
-        let closure = org_over(Memory::new().storage());
-        forest(&closure).await;
+    async fn a_path_tree_answers_tree_steps_at_every_partition_depth() {
+        let below = |id: &str| match id {
+            "r" => "abcdef",
+            "a" => "cde",
+            "b" => "f",
+            "c" => "e",
+            "s" => "t",
+            _ => "",
+        };
+        let wanted = |id: &str, label: Option<&Label>| {
+            let of = |d: char| match label.map(Label::as_str) {
+                None => true,
+                Some("unit") => "def".contains(d),
+                Some("node") => !"def".contains(d),
+                Some(_) => false,
+            };
+            let found = below(id).chars().filter(|d| of(*d));
+            found.map(|d| v(&d.to_string())).collect::<Vec<_>>()
+        };
         for depth in 0..=4 {
             let g = pathed(depth);
             forest(&g).await;
@@ -1963,10 +1972,9 @@ mod tests {
                 for label in [None, Some("unit"), Some("node"), Some("uni")] {
                     let label = label.map(self::label);
                     let path = descendants_of(&g, id, label.clone()).await;
-                    let wanted = descendants_of(&closure, id, label.clone()).await;
                     assert_eq!(
                         sorted(path),
-                        sorted(wanted),
+                        wanted(id, label.as_ref()),
                         "below {id} of {label:?} at {depth}"
                     );
                 }
@@ -1985,14 +1993,9 @@ mod tests {
             assert_eq!(children("e", None).await, [""; 0]);
             assert_eq!(children("s", None).await, ["t"]);
         }
-        let below_r = names(
-            closure
-                .v(["r"])
-                .descendants("org", None)
-                .ids()
-                .await
-                .unwrap(),
-        );
+        let g = pathed(0);
+        forest(&g).await;
+        let below_r = names(g.v(["r"]).descendants("org", None).ids().await.unwrap());
         assert_eq!(below_r, ["a", "b", "c", "d", "e", "f"]);
     }
 
@@ -2008,17 +2011,12 @@ mod tests {
         let org = Tree {
             edges: has,
             parent: Parent::Source,
-            partition_depth: 0,
+            partition_depth: 1,
             edge_labels: Labels::none(),
         };
         let g = Graph::builder()
             .storage(counted(&Memory::new(), &calls))
             .trees(Trees::parse([(tree("org"), org)]).unwrap())
-            .path_index(PathIndex {
-                tree: tree("org"),
-                partition_depth: 1,
-                edge_labels: Labels::none(),
-            })
             .build();
         forest(&g).await;
         let spent = || {
@@ -2060,28 +2058,21 @@ mod tests {
     /// r has b, a has m; declaring weight edges) and site (m in h, b in h; declaring feeds
     /// edges). m and b are in both; r and a in org only, h in site only.
     async fn two_trees(memory: &Memory) -> Graph {
-        let tree_of = |label, parent| Tree {
+        let tree_of = |label, parent, declared| Tree {
             edges: Labels::from(Label::parse(label).unwrap()),
             parent,
             partition_depth: 0,
-            edge_labels: Labels::none(),
+            edge_labels: Labels::from(Label::parse(declared).unwrap()),
         };
-        let index = |name, label| PathIndex {
-            tree: tree(name),
-            partition_depth: 0,
-            edge_labels: Labels::from(Label::parse(label).unwrap()),
-        };
-        let indexes = PathIndexes::parse([index("org", "weight"), index("site", "feeds")]);
         let g = Graph::builder()
             .storage(memory.storage())
             .trees(
                 Trees::parse([
-                    (tree("org"), tree_of("has", Parent::Source)),
-                    (tree("site"), tree_of("in", Parent::Target)),
+                    (tree("org"), tree_of("has", Parent::Source, "weight")),
+                    (tree("site"), tree_of("in", Parent::Target, "feeds")),
                 ])
                 .unwrap(),
             )
-            .path_index(indexes.unwrap())
             .build();
         for (id, label) in [("r", "node"), ("a", "node"), ("b", "node"), ("m", "meter")] {
             g.add_vertex(id, label, [("name", Value::from(id))])
@@ -2183,27 +2174,21 @@ mod tests {
     /// by the place the edge gives m in site.
     #[tokio::test]
     async fn an_attaching_edge_is_indexed_in_the_tree_declaring_its_label() {
-        let index = |name, label| PathIndex {
-            tree: tree(name),
-            partition_depth: 0,
-            edge_labels: Labels::from(Label::parse(label).unwrap()),
-        };
-        let tree_of = |label, parent| Tree {
+        let tree_of = |label, parent, declared| Tree {
             edges: Labels::from(Label::parse(label).unwrap()),
             parent,
             partition_depth: 0,
-            edge_labels: Labels::none(),
+            edge_labels: Labels::from(Label::parse(declared).unwrap()),
         };
         let g = Graph::builder()
             .storage(Memory::new().storage())
             .trees(
                 Trees::parse([
-                    (tree("org"), tree_of("has", Parent::Source)),
-                    (tree("site"), tree_of("in", Parent::Target)),
+                    (tree("org"), tree_of("has", Parent::Source, "in")),
+                    (tree("site"), tree_of("in", Parent::Target, "feeds")),
                 ])
                 .unwrap(),
             )
-            .path_index(PathIndexes::parse([index("org", "in"), index("site", "feeds")]).unwrap())
             .build();
         let none = [] as [(&str, Value); 0];
         for id in ["r", "m", "h"] {
@@ -2331,23 +2316,19 @@ mod tests {
     /// site feeds edges, over `memory`: h, and m with `weights` weight and `feeds` feeds
     /// out-edges to t0, t1, ...
     async fn in_two_trees(memory: &Memory, weights: usize, feeds: usize) -> Graph {
-        let index = |name, label| PathIndex {
-            tree: tree(name),
-            partition_depth: 0,
-            edge_labels: Labels::from(Label::parse(label).unwrap()),
-        };
-        let in_edges = || Tree {
+        let in_edges = |declared| Tree {
             edges: Labels::from(Label::parse("in").unwrap()),
             parent: Parent::Target,
             partition_depth: 0,
-            edge_labels: Labels::none(),
+            edge_labels: Labels::from(Label::parse(declared).unwrap()),
         };
+        let trees = [
+            (tree("org"), in_edges("weight")),
+            (tree("site"), in_edges("feeds")),
+        ];
         let g = Graph::builder()
             .storage(memory.storage())
-            .trees(Trees::parse([(tree("org"), in_edges()), (tree("site"), in_edges())]).unwrap())
-            .path_index(
-                PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap(),
-            )
+            .trees(Trees::parse(trees).unwrap())
             .build();
         let none = [] as [(&str, Value); 0];
         g.add_vertex("h", "hall", none.clone()).await.unwrap();
@@ -2450,10 +2431,8 @@ mod tests {
         let grandchildren = g.v(["r"]).repeat(|b| b.children("org", None)).times(2);
         assert_eq!(names(grandchildren.ids().await.unwrap()), ["c", "d", "f"]);
 
-        let closure = org_over(Memory::new().storage());
-        forest(&closure).await;
-        let refused = closure.v(["r"]).children("org", None).ids().await;
-        assert_eq!(refused, Err(GraphError::NotPathIndexed(tree("org"))));
+        let refused = g.v(["r"]).children("other", None).ids().await;
+        assert_eq!(refused, Err(GraphError::NotPathIndexed(tree("other"))));
     }
 
     /// The forest in a path tree with one partition per child of a root, whose index declares
@@ -2470,17 +2449,12 @@ mod tests {
         let org = Tree {
             edges: Labels::from(Label::parse("has").unwrap()),
             parent: Parent::Source,
-            partition_depth: 0,
-            edge_labels: Labels::none(),
+            partition_depth: 1,
+            edge_labels: Labels::from(Label::parse("weight").unwrap()),
         };
         let g = Graph::builder()
             .storage(counted(memory, calls))
             .trees(Trees::parse([(tree("org"), org)]).unwrap())
-            .path_index(PathIndex {
-                tree: tree("org"),
-                partition_depth: 1,
-                edge_labels: Labels::from(Label::parse("weight").unwrap()),
-            })
             .build();
         forest(&g).await;
         for id in ["m1", "m2", "m3", "m4", "m5", "x"] {
@@ -3143,16 +3117,11 @@ mod tests {
             edges: Labels::from(Label::parse("in").unwrap()),
             parent: Parent::Target,
             partition_depth: 0,
-            edge_labels: Labels::none(),
+            edge_labels: Labels::from(Label::parse("in").unwrap()),
         };
         let g = Graph::builder()
             .storage(Memory::new().storage())
             .trees(Trees::parse([(tree("part"), part)]).unwrap())
-            .path_index(PathIndex {
-                tree: tree("part"),
-                partition_depth: 0,
-                edge_labels: Labels::from(Label::parse("in").unwrap()),
-            })
             .build();
         let none = [] as [(&str, Value); 0];
         for id in ["p", "x"] {
@@ -3184,18 +3153,13 @@ mod tests {
             edges: Labels::from(Label::parse("in").unwrap()),
             parent: Parent::Target,
             partition_depth: 0,
-            edge_labels: Labels::none(),
+            edge_labels: Labels::from(Label::parse("in").unwrap()),
         };
         let memory = Memory::new();
         let before = Graph::builder().storage(memory.storage()).build();
         let g = Graph::builder()
             .storage(memory.storage())
             .trees(Trees::parse([(tree("part"), part)]).unwrap())
-            .path_index(PathIndex {
-                tree: tree("part"),
-                partition_depth: 0,
-                edge_labels: Labels::from(Label::parse("in").unwrap()),
-            })
             .build();
         let none = [] as [(&str, Value); 0];
         for id in ["p", "x"] {
@@ -3699,7 +3663,7 @@ mod tests {
     macro_rules! core {
         ($terminal:path, $g:expr, $traversal:expr $(, $key:expr)?) => {
             async {
-                let (traversal, s) = ($traversal, &$g.storage);
+                let (traversal, s) = ($traversal.indexed(&$g.path_index), &$g.storage);
                 $terminal(
                     &traversal,
                     $($key,)?

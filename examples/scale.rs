@@ -35,7 +35,7 @@ use aws_sdk_dynamodb::types::{
     AttributeDefinition, BillingMode, ConsumedCapacity, GlobalSecondaryIndex, KeySchemaElement,
     KeyType, Projection, ProjectionType, ReturnConsumedCapacity, ScalarAttributeType, Select,
 };
-use grady_db::domain::{Label, Labels, Parent, PathIndex, Tree, TreeName, Trees, Value};
+use grady_db::domain::{Label, Labels, Parent, Tree, TreeName, Trees, Value};
 use grady_db::graph::Graph;
 use grady_db::logic::GraphError;
 
@@ -335,7 +335,7 @@ fn graph(client: &Client, table: &str, layout: &str) -> Graph {
     let tree = Tree {
         edges: Labels::any_of([Label::parse(EDGE).unwrap()]),
         parent: Parent::Source,
-        partition_depth: 0,
+        partition_depth: PARTITION_DEPTH,
         edge_labels: Labels::none(),
     };
     let name = || TreeName::parse(TREE).unwrap();
@@ -343,13 +343,7 @@ fn graph(client: &Client, table: &str, layout: &str) -> Graph {
         .storage(grady_db::dynamodb::storage(client.clone(), table))
         .trees(Trees::parse([(name(), tree)]).unwrap());
     match layout {
-        "path" => graph
-            .path_index(PathIndex {
-                tree: name(),
-                partition_depth: PARTITION_DEPTH,
-                edge_labels: Labels::none(),
-            })
-            .build(),
+        "path" => graph.build(),
         _ => graph.build(),
     }
 }

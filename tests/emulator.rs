@@ -2303,6 +2303,16 @@ fn org_index() -> PathIndex {
     }
 }
 
+/// The org tree with the settings of `index`.
+fn org_indexed(index: &PathIndex) -> Trees {
+    let tree = Tree {
+        partition_depth: index.partition_depth,
+        edge_labels: index.edge_labels.clone(),
+        ..org_tree().get(&org()).unwrap().clone()
+    };
+    Trees::parse([(org(), tree)]).unwrap()
+}
+
 async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
     unthrottled(async || {
         let read = |keys| get_vertices(client, table, keys, Read::Strong);
@@ -2447,16 +2457,11 @@ async fn member_item(
 /// org (`org_edge` edges, parent at the source) declaring weight, site (in edges, parent at
 /// the target) declaring feeds.
 fn two_trees(client: &Client, table: &str, org_edge: &str) -> Graph {
-    let index = |name, label| PathIndex {
-        tree: TreeName::parse(name).unwrap(),
-        partition_depth: 0,
-        edge_labels: Labels::from(Label::parse(label).unwrap()),
-    };
-    let tree_of = |label, parent| Tree {
+    let tree_of = |label, parent, declared| Tree {
         edges: Labels::from(Label::parse(label).unwrap()),
         parent,
         partition_depth: 0,
-        edge_labels: Labels::none(),
+        edge_labels: Labels::from(Label::parse(declared).unwrap()),
     };
     let org_parent = if org_edge == "in" {
         Parent::Target
@@ -2469,16 +2474,15 @@ fn two_trees(client: &Client, table: &str, org_edge: &str) -> Graph {
             Trees::parse([
                 (
                     TreeName::parse("org").unwrap(),
-                    tree_of(org_edge, org_parent),
+                    tree_of(org_edge, org_parent, "weight"),
                 ),
                 (
                     TreeName::parse("site").unwrap(),
-                    tree_of("in", Parent::Target),
+                    tree_of("in", Parent::Target, "feeds"),
                 ),
             ])
             .unwrap(),
         )
-        .path_index(PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap())
         .build()
 }
 
@@ -3123,8 +3127,7 @@ async fn a_tree_with_ordinal_paths_grows_with_ulid_components_in_dynamodb() {
     path_under(&client, &table, "zeta", "1010").await;
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(org_index())
+        .trees(org_indexed(&org_index()))
         .build();
     let ids = |ids: &[&str]| ids.iter().map(|id| v(id)).collect::<Vec<_>>();
     let sorted = |found: Result<Vec<VertexId>, GraphError>| {
@@ -3168,8 +3171,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(weighted.clone())
+        .trees(org_indexed(&weighted))
         .build();
     let float = |f: f64| Value::Float(Float::parse(f).unwrap());
     let split = Value::Map(BTreeMap::from([(
@@ -3299,8 +3301,7 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(weighted.clone())
+        .trees(org_indexed(&weighted))
         .build();
     let none = [] as [(&str, Value); 0];
     let add = async |source: &str, label: &str, target: &str| {
@@ -3373,16 +3374,11 @@ async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
         edges: Labels::from(part_of.clone()),
         parent: Parent::Target,
         partition_depth: 0,
-        edge_labels: Labels::none(),
+        edge_labels: Labels::from(part_of),
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
         .trees(Trees::parse([(part.clone(), tree)]).unwrap())
-        .path_index(PathIndex {
-            tree: part,
-            partition_depth: 0,
-            edge_labels: Labels::from(part_of),
-        })
         .build();
     let none = [] as [(&str, Value); 0];
 
@@ -3433,18 +3429,13 @@ async fn re_adding_a_declared_edge_added_before_its_tree_is_refused_in_dynamodb(
         edges: Labels::from(part_of.clone()),
         parent: Parent::Target,
         partition_depth: 0,
-        edge_labels: Labels::none(),
+        edge_labels: Labels::from(part_of),
     };
     let storage = || dynamodb::storage(client.clone(), &table);
     let before = Graph::builder().storage(storage()).build();
     let g = Graph::builder()
         .storage(storage())
         .trees(Trees::parse([(part.clone(), tree)]).unwrap())
-        .path_index(PathIndex {
-            tree: part,
-            partition_depth: 0,
-            edge_labels: Labels::from(part_of),
-        })
         .build();
     let none = [] as [(&str, Value); 0];
     unthrottled(async || {
@@ -3483,8 +3474,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(weighted.clone())
+        .trees(org_indexed(&weighted))
         .build();
     let none = [] as [(&str, Value); 0];
     let add = async |source: &str, label: &str, target: &str| {
@@ -3584,8 +3574,7 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(weighted)
+        .trees(org_indexed(&weighted))
         .build();
     let none = [] as [(&str, Value); 0];
     for (source, label, target) in [("acme", "has_site", "north"), ("north", "weight", "zeta")] {
@@ -3652,8 +3641,7 @@ async fn fanned(test: &str) -> (Client, String, Graph, PathIndex) {
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(weighted.clone())
+        .trees(org_indexed(&weighted))
         .build();
     let none = [] as [(&str, Value); 0];
     unthrottled(async || {
@@ -3850,8 +3838,7 @@ async fn path_tree_steps_read_the_indexes_in_dynamodb() {
     let (client, table) = plant("path-read").await;
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(org_index())
+        .trees(org_indexed(&org_index()))
         .build();
     let south = ns("south");
     g.add_vertex(
@@ -4375,8 +4362,7 @@ async fn properties_named_like_grady_attributes_round_trip() {
     let (client, table) = plant("named-alike").await;
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(org_tree())
-        .path_index(org_index())
+        .trees(org_indexed(&org_index()))
         .build();
     let alike = |i: i64| {
         let names = [
