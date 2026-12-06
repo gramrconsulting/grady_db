@@ -8,7 +8,7 @@
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
 //! - An out-edge of a label the path index declares, from a source in the path-indexed tree,
-//!   also carries `lblx` = `E#<head>#<edge label>` and `tpth` = the source's path
+//!   also carries `lblx` = `E#<tree>#<head>#<edge label>` and `tpth` = the source's path
 //!
 //! The keys are the attributes `pk` and `sk`; every attribute grady owns is reserved
 //! ([`crate::domain::RESERVED`]) or, per tree, holds `#`, so no property key names one.
