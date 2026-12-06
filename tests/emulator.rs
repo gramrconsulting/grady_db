@@ -760,6 +760,50 @@ async fn a_stale_update_is_refused_by_the_adapter() {
     );
 }
 
+/// Given alice at revision 1, when an update with no index items (sent without a transaction)
+/// is based on revision 0, then it is refused as a conflict and writes nothing; one to a vertex
+/// that does not exist is refused as missing; one based on revision 1 is written.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_plain_update_is_refused_like_a_transaction() {
+    let (client, table) = people("plain-update").await;
+    let none = Indexes::new();
+    update(
+        &client,
+        &table,
+        "alice",
+        &[("age", Some(Value::Int(43)))],
+        &none,
+    )
+    .await
+    .unwrap();
+    let read = db_get_vertex(&client, &table, vertex_key(&v("alice")), Read::Strong).await;
+    let born = read.unwrap().unwrap().born;
+    let at = |id: &str, revision| VertexUpdate {
+        key: vertex_key(&v(id)),
+        revision,
+        born: born.clone(),
+        changes: [(key("age").as_str().to_owned(), Some(Value::Int(50)))].into(),
+        delete: vec![],
+        put: vec![],
+    };
+
+    assert_eq!(
+        db_update_vertex(&client, &table, at("alice", 0)).await,
+        Err(StoreError::Conflict)
+    );
+    let aged = |age| Some(vertex("alice", "person", &[("age", Value::Int(age))]));
+    assert_eq!(read_v(&client, &table, "alice").await, aged(43));
+    assert_eq!(
+        db_update_vertex(&client, &table, at("zed", 0)).await,
+        Err(StoreError::Missing(vertex_key(&v("zed"))))
+    );
+    db_update_vertex(&client, &table, at("alice", 1))
+        .await
+        .unwrap();
+    assert_eq!(read_v(&client, &table, "alice").await, aged(50));
+}
+
 /// Given alice aged 42 (indexed) in DynamoDB, read for an update to 50 and for a delete, when
 /// she is deleted and added again before each write reaches the adapter (revision 0 again,
 /// aged 30 and then 31), then each is refused as a conflict and writes nothing: she is found

@@ -8,8 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::config::AsyncSleep;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
+use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{
     AttributeValue, CancellationReason, ConditionCheck, Delete, KeysAndAttributes, Put,
@@ -112,6 +114,48 @@ async fn transact(client: &Client, items: Vec<TransactWriteItem>) -> Result<(), 
         return Err(refusal);
     }
     Err(Refusal::Store(other(e)))
+}
+
+/// One update sent alone: a transaction costs twice the write units. Refused as a transaction
+/// of it would be.
+// shortcut: unlike a transaction, a write the SDK retries after a lost reply fails its own
+// condition (Conflict or Missing); fine while callers retry by reading again.
+async fn update_alone(client: &Client, u: Update) -> Result<(), Refusal> {
+    let sent = client
+        .update_item()
+        .table_name(u.table_name())
+        .set_key(Some(u.key().clone()))
+        .update_expression(u.update_expression())
+        .set_condition_expression(u.condition_expression().map(Into::into))
+        .set_expression_attribute_names(u.expression_attribute_names().cloned())
+        .set_expression_attribute_values(u.expression_attribute_values().cloned())
+        .set_return_values_on_condition_check_failure(
+            u.return_values_on_condition_check_failure().cloned(),
+        )
+        .send()
+        .await;
+    sent.map(|_| ()).map_err(|e| match e.into_service_error() {
+        UpdateItemError::ConditionalCheckFailedException(c) => {
+            Refusal::Condition(0, found(c.item()))
+        }
+        e => Refusal::Store(alone(e)),
+    })
+}
+
+/// The item a failed condition found; none when the item is absent.
+fn found(
+    item: Option<&HashMap<String, AttributeValue>>,
+) -> Option<HashMap<String, AttributeValue>> {
+    item.filter(|i| !i.is_empty()).cloned()
+}
+
+/// A plain write that meets another writer's transaction conflicts, as in a transaction.
+fn alone<E: ProvideErrorMetadata + std::error::Error>(e: E) -> StoreError {
+    if e.code() == Some("TransactionConflictException") {
+        StoreError::Conflict
+    } else {
+        other(e)
+    }
 }
 
 /// The first failed condition, else a conflict with another transaction, which is retryable.
@@ -915,7 +959,7 @@ fn delete_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
     Ok(TransactWriteItem::builder().delete(delete).build())
 }
 
-/// Applies a vertex update in one transaction: each changed property set or removed and the
+/// Applies a vertex update in one transaction (a plain update when no index item changes): each changed property set or removed and the
 /// revision moved on, on the vertex item (its degree untouched), index items deleted and put. Nothing is written when it is refused:
 /// `Missing` if the vertex is gone, `Conflict` if its revision or creation stamp differ from the
 /// write's.
@@ -943,15 +987,21 @@ pub async fn update_vertex(
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
         .build()
         .map_err(other)?;
-    let mut items = vec![TransactWriteItem::builder().update(update).build()];
+    let mut items = Vec::new();
     for key in write.delete {
         items.push(delete_key(table, key)?);
     }
     for key in write.put {
         items.push(put_key(table, key)?);
     }
+    let sent = if items.is_empty() {
+        update_alone(client, update).await
+    } else {
+        items.insert(0, TransactWriteItem::builder().update(update).build());
+        transact(client, items).await
+    };
     // Only the vertex update has a condition; the item it found tells why it failed.
-    transact(client, items).await.map_err(|r| match r {
+    sent.map_err(|r| match r {
         Refusal::Condition(_, None) => StoreError::Missing(write.key),
         Refusal::Condition(_, Some(_)) => StoreError::Conflict,
         Refusal::Store(e) => e,
