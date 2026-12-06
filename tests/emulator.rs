@@ -22,7 +22,7 @@ use grady_db::dynamodb::{
 };
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
-    EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexQuery, Key, Place, Position, Read,
+    EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexKeys, IndexQuery, Key, Place, Read,
     TreeIndex, TreePath, VertexDelete, VertexUpdate, children_partition, closure_prefix, edge_key,
     edge_partition, edge_prefix, escape, label_partition, membership_key, range_key,
     subtree_partition, vertex_key,
@@ -2305,8 +2305,10 @@ async fn detach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
 
 /// The path stored on `id`'s vertex item, attached in the path-indexed tree.
 async fn path_of(client: &Client, table: &str, id: &str) -> String {
-    let keys = position(client, table, id).await.keys.expect("attached");
-    keys.path.as_str().to_owned()
+    let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong);
+    let trees = record.await.unwrap().unwrap().trees;
+    let path = trees.into_values().find_map(|p| p.path).expect("attached");
+    path.as_str().to_owned()
 }
 
 /// `id`'s stored path, asserted to be `above`'s (empty under a root) plus one ULID component:
@@ -2391,28 +2393,48 @@ async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
         ulid,
     );
     assert_eq!(late.await, Err(GraphError::Conflict));
-    assert_eq!(
-        position(&client, &table, "north").await,
-        Position::default()
-    );
+    assert_eq!(position(&client, &table, "north").await, None);
     assert_eq!(revision().await, 4);
 }
 
-/// The position in the path-indexed tree stored on `id`'s vertex item.
-async fn position(client: &Client, table: &str, id: &str) -> Position {
-    let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong);
-    record.await.unwrap().unwrap().position
+/// `id`'s keys in the path-indexed tree, held by its membership item, its path also on its
+/// vertex item (`pth#org`); `None` with neither.
+async fn position(client: &Client, table: &str, id: &str) -> Option<IndexKeys> {
+    let member = membership_key(&org(), &v(id));
+    let get = (client.get_item().table_name(table))
+        .key("pk", AttributeValue::S(member.pk))
+        .key("sk", AttributeValue::S(member.sk))
+        .consistent_read(true)
+        .send();
+    let keys = get.await.unwrap().item.map(|item| {
+        let text = |name: &str| item[name].as_s().unwrap().clone();
+        IndexKeys {
+            path: TreePath::parse(&text("tpth")).unwrap(),
+            subtree: text("sbtr"),
+            labels: text("lblx"),
+            children: text("prnt"),
+            sibling: text("chld"),
+        }
+    });
+    let path = place(client, table, id).await.path;
+    assert_eq!(
+        path,
+        keys.as_ref().map(|k| k.path.clone()),
+        "{id}'s pth#org"
+    );
+    keys
 }
 
 /// Given acme, north, hall, m1 and zeta in DynamoDB and the org tree indexed by path
 /// When acme has_site north, north has_building hall and acme has_sensor m1 are added
-/// Then each child's item holds its path, one ULID component a level, and index keys, acme no
+/// Then each child's membership item holds its index keys, its path (one ULID component a
+/// level) also on its vertex item, acme no
 /// #nxt, and no closure item is written; detached, m1 holds no index key; an attach under acme
 /// computed before m1 was detached and attached again succeeds, as siblings do not conflict; an
 /// attach under m1 computed before m1 moved conflicts and writes nothing.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
-async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
+async fn a_path_tree_keeps_its_index_keys_on_the_membership_items() {
     let (client, table) = plant("path-attach").await;
     for (source, label, target) in [
         ("acme", "has_site", "north"),
@@ -2425,8 +2447,8 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     }
 
     let id = |id: &str| escape(&ns(id));
-    let keys = |p: Position| {
-        let k = p.keys.expect("attached");
+    let keys = |p: Option<IndexKeys>| {
+        let k = p.expect("attached");
         [
             k.path.as_str().to_owned(),
             k.subtree,
@@ -2460,7 +2482,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     );
     let m1 = path_under(&client, &table, "m1", "").await;
     assert_ne!(m1, north);
-    assert_eq!(position(&client, &table, "acme").await.keys, None);
+    assert_eq!(position(&client, &table, "acme").await, None);
     assert!(
         !raw_vertex(&client, &table, "acme")
             .await
@@ -2478,7 +2500,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         .unwrap();
     let sensor = edge("acme", "has_sensor", "m1");
     detach_path(&client, &table, &sensor).await.unwrap();
-    assert_eq!(position(&client, &table, "m1").await, Position::default());
+    assert_eq!(position(&client, &table, "m1").await, None);
     attach_path(&client, &table, &sensor).await.unwrap();
     assert_ne!(path_under(&client, &table, "m1", "").await, m1);
     let late = add_edge_indexed(
@@ -2583,8 +2605,8 @@ async fn a_path_tree_attach_puts_the_membership_item_in_dynamodb() {
 
 /// Given acme and west in DynamoDB and the org tree indexed by path
 /// When west is attached under acme, then detached
-/// Then attached, west's vertex item holds its path under pth#org and reads it back in its
-/// place in org; detached, it holds none.
+/// Then attached, west's vertex item holds its path under pth#org, none of the GSI keys, and
+/// reads it back in its place in org; detached, it holds none.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_path_tree_vertex_keeps_its_path_in_dynamodb() {
@@ -2598,6 +2620,9 @@ async fn a_path_tree_vertex_keeps_its_path_in_dynamodb() {
     let path = path_under(&client, &table, "west", "").await;
     let raw = raw_vertex(&client, &table, "west").await;
     assert_eq!(raw.get("pth#org"), Some(&AttributeValue::S(path.clone())));
+    for name in ["tpth", "sbtr", "lblx", "prnt", "chld"] {
+        assert!(!raw.contains_key(name), "{name} on the vertex item");
+    }
     let attached = place(&client, &table, "west").await.path;
     assert_eq!(attached.map(|p| p.as_str().to_owned()), Some(path));
     detach_path(&client, &table, &site).await.unwrap();
@@ -2798,8 +2823,7 @@ async fn a_tree_with_ordinal_paths_grows_with_ulid_components_in_dynamodb() {
         1,
     )
     .await;
-    let read = |id| db_get_vertex(&client, &table, vertex_key(&v(id)), Read::Strong);
-    assert_eq!(read("acme").await.unwrap().unwrap().position.keys, None);
+    assert_eq!(position(&client, &table, "acme").await, None);
     assert_eq!(path_of(&client, &table, "north").await, "10");
 
     attach_path(&client, &table, &edge("north", "has_sensor", "m1"))
@@ -3044,7 +3068,7 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
-    assert_eq!(position(&client, &table, "hall").await, Position::default());
+    assert_eq!(position(&client, &table, "hall").await, None);
 }
 
 /// Given a tree "part" whose edges "part_of" point from child to parent in DynamoDB, indexed by
@@ -3150,7 +3174,7 @@ async fn re_adding_a_declared_edge_added_before_its_tree_is_refused_in_dynamodb(
         again,
         Err(GraphError::EdgeExists(edge("hall", "part_of", "north")))
     );
-    assert_eq!(position(&client, &table, "hall").await, Position::default());
+    assert_eq!(position(&client, &table, "hall").await, None);
 }
 
 /// Given hall outside the tree with a weight edge to zeta in DynamoDB, the index declaring
@@ -3209,7 +3233,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
-    assert_eq!(position(&client, &table, "hall").await, Position::default());
+    assert_eq!(position(&client, &table, "hall").await, None);
 
     add("north", "has_building", "hall").await.unwrap();
     let (read, edges) = stale(&["hall"]).await;
@@ -3282,7 +3306,7 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
         .unwrap();
     }
     let out = |target| edge_key(Direction::Out, &edge("north", "weight", target));
-    let keys = position(&client, &table, "north").await.keys;
+    let keys = position(&client, &table, "north").await;
     let write = |keys, edges| EdgeReindex {
         source: vertex_key(&v("north")),
         tree: "org".into(),

@@ -2659,7 +2659,6 @@ mod tests {
                     revision: 0,
                     born: String::new(),
                     trees: BTreeMap::new(),
-                    position: crate::keys::Position::default(),
                 };
                 items.insert(vertex_key(&v(id)), Item::Vertex(record));
             }
@@ -4758,7 +4757,6 @@ mod tests {
                 revision: 0,
                 born: String::new(),
                 trees: BTreeMap::new(),
-                position: crate::keys::Position::default(),
             };
             store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
         }
@@ -4908,7 +4906,6 @@ mod tests {
                     revision: 0,
                     born: String::new(),
                     trees: BTreeMap::new(),
-                    position: crate::keys::Position::default(),
                 };
                 let key = vertex_key(&v(&format!("p{i:03}")));
                 store.items.insert(key, Item::Vertex(record));
@@ -5572,7 +5569,6 @@ mod tests {
                     revision: 0,
                     born: String::new(),
                     trees: BTreeMap::new(),
-                    position: crate::keys::Position::default(),
                 })
             };
             // The nodes tree holds what attaching the contains edges writes on the vertices.
@@ -5729,7 +5725,6 @@ mod tests {
                     revision: 0,
                     born: String::new(),
                     trees: BTreeMap::from([("org".to_owned(), place)]),
-                    position: crate::keys::Position::default(),
                 };
                 store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
                 if let Some(up) = up {
@@ -5792,7 +5787,6 @@ mod tests {
                     revision: 0,
                     born: String::new(),
                     trees: BTreeMap::from([("org".to_owned(), place)]),
-                    position: crate::keys::Position::default(),
                 };
                 store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
                 edges.extend(up.map(|up| (up, format!("has_{kind}"), id)));
@@ -5921,7 +5915,6 @@ mod tests {
                     revision: 0,
                     born: String::new(),
                     trees: BTreeMap::new(),
-                    position: crate::keys::Position::default(),
                 };
                 store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
             }
@@ -6022,7 +6015,6 @@ mod tests {
                     revision: 0,
                     born: String::new(),
                     trees: BTreeMap::new(),
-                    position: crate::keys::Position::default(),
                 };
                 store.items.insert(vertex_key(&v(id)), Item::Vertex(record));
             }

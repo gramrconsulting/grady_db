@@ -1270,13 +1270,18 @@ mod tests {
     /// A graph over memory whose tree "org" (edges "has", parent at the source) is indexed by
     /// path, one index partition per vertex `partition_depth` levels below a root.
     fn pathed(partition_depth: usize) -> Graph {
+        pathed_over(&Memory::new(), partition_depth)
+    }
+
+    /// [`pathed`] over `memory`, so a test can read its items.
+    fn pathed_over(memory: &Memory, partition_depth: usize) -> Graph {
         let has = Labels::from(Label::parse("has").unwrap());
         let org = Tree {
             edges: has,
             parent: Parent::Source,
         };
         Graph::builder()
-            .storage(Memory::new().storage())
+            .storage(memory.storage())
             .trees(Trees::from([(TreeName::parse("org").unwrap(), org)]))
             .path_index(PathIndex {
                 tree: TreeName::parse("org").unwrap(),
@@ -1297,14 +1302,31 @@ mod tests {
 
     /// The path stored on a vertex attached in the path tree.
     async fn path_of(g: &Graph, id: &str) -> String {
-        let keys = position(g, id).await.keys.expect("attached");
-        keys.path.as_str().to_owned()
-    }
-
-    async fn position(g: &Graph, id: &str) -> crate::keys::Position {
         let key = crate::keys::vertex_key(&v(id));
         let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
-        record.unwrap().position
+        let place = record.unwrap().trees.remove("org").unwrap_or_default();
+        place.path.expect("attached").as_str().to_owned()
+    }
+
+    /// A vertex's keys in the path tree, held by its membership item, its path also on its
+    /// vertex item; `None` with neither.
+    async fn position(memory: &Memory, id: &str) -> Option<crate::keys::IndexKeys> {
+        use crate::memory::Item;
+        let items = memory.items();
+        let keys = match items.get(&crate::keys::membership_key(&tree("org"), &v(id))) {
+            Some(Item::Membership { keys, .. }) => Some(keys.clone()),
+            _ => None,
+        };
+        let path = match items.get(&crate::keys::vertex_key(&v(id))) {
+            Some(Item::Vertex(record)) => record.trees.get("org").and_then(|p| p.path.clone()),
+            _ => None,
+        };
+        assert_eq!(
+            path,
+            keys.as_ref().map(|k| k.path.clone()),
+            "{id}'s pth#org"
+        );
+        keys
     }
 
     async fn grown(g: &Graph, edges: &[(&str, &str)]) {
@@ -1329,17 +1351,18 @@ mod tests {
     /// a child of the root and all below it share its partition, and no closure item is written.
     #[tokio::test]
     async fn an_attach_in_a_path_tree_writes_index_keys_and_no_closure_item() {
-        let g = pathed(1);
+        let memory = Memory::new();
+        let g = pathed_over(&memory, 1);
         grown(&g, &[("a", "b"), ("a", "c"), ("b", "d")]).await;
 
         let (a, b, c, d) = (
-            position(&g, "a").await,
-            position(&g, "b").await,
-            position(&g, "c").await,
-            position(&g, "d").await,
+            position(&memory, "a").await,
+            position(&memory, "b").await,
+            position(&memory, "c").await,
+            position(&memory, "d").await,
         );
-        let keys = |p: &crate::keys::Position| {
-            let k = p.keys.as_ref().expect("attached");
+        let keys = |p: &Option<crate::keys::IndexKeys>| {
+            let k = p.as_ref().expect("attached");
             [
                 k.path.as_str(),
                 &k.subtree,
@@ -1349,7 +1372,7 @@ mod tests {
             ]
             .map(str::to_owned)
         };
-        assert_eq!(a.keys, None);
+        assert_eq!(a, None);
         assert_eq!(
             keys(&b),
             [&path(&[0]), "S#org#b", "L#org#b#node", "K#org#a", "node#b"]
@@ -1378,11 +1401,12 @@ mod tests {
     /// Then each child's path is one component and each has its own root's partition.
     #[tokio::test]
     async fn two_roots_of_a_path_tree_share_no_partition() {
-        let g = pathed(0);
+        let memory = Memory::new();
+        let g = pathed_over(&memory, 0);
         grown(&g, &[("r1", "x"), ("r2", "y")]).await;
 
-        let (x, y) = (position(&g, "x").await, position(&g, "y").await);
-        let (x, y) = (x.keys.unwrap(), y.keys.unwrap());
+        let (x, y) = (position(&memory, "x").await, position(&memory, "y").await);
+        let (x, y) = (x.unwrap(), y.unwrap());
         assert_eq!(
             (x.path.as_str(), y.path.as_str()),
             (&path(&[0])[..], &path(&[1])[..])
@@ -1402,11 +1426,12 @@ mod tests {
     /// Then detached it has no index key, and attached again it has a new path.
     #[tokio::test]
     async fn a_detach_in_a_path_tree_removes_the_index_keys() {
-        let g = pathed(0);
+        let memory = Memory::new();
+        let g = pathed_over(&memory, 0);
         grown(&g, &[("a", "b"), ("a", "c")]).await;
         g.remove_edge("a", "has", "c").await.unwrap();
 
-        assert_eq!(position(&g, "c").await, crate::keys::Position::default());
+        assert_eq!(position(&memory, "c").await, None);
         g.add_edge("a", "has", "c", [] as [(&str, Value); 0])
             .await
             .unwrap();
@@ -1752,7 +1777,8 @@ mod tests {
     /// properties c no longer has.
     #[tokio::test]
     async fn an_attach_or_detach_planned_before_an_update_conflicts() {
-        let g = pathed(0);
+        let memory = Memory::new();
+        let g = pathed_over(&memory, 0);
         for id in ["r", "c"] {
             g.add_vertex(id, "node", [] as [(&str, Value); 0])
                 .await
@@ -1787,7 +1813,7 @@ mod tests {
             &g.storage.ulid,
         );
         assert_eq!(late.await, Err(GraphError::Conflict));
-        assert_eq!(position(&g, "c").await.keys, None);
+        assert_eq!(position(&memory, "c").await, None);
 
         g.add_edge("r", "has", "c", [] as [(&str, Value); 0])
             .await
@@ -2055,12 +2081,17 @@ mod tests {
     /// a -> m1, c -> m2, e -> m3, f -> m4, r -> m5 (r is a root), x -> m1; and d feeds m1, a label
     /// not declared. Each weight edge carries a share and a split map keyed "electricity#cooling".
     async fn weighted(calls: &Arc<Calls>) -> Graph {
+        weighted_over(&Memory::new(), calls).await
+    }
+
+    /// [`weighted`] over `memory`, so a test can read its items.
+    async fn weighted_over(memory: &Memory, calls: &Arc<Calls>) -> Graph {
         let org = Tree {
             edges: Labels::from(Label::parse("has").unwrap()),
             parent: Parent::Source,
         };
         let g = Graph::builder()
-            .storage(counted(&Memory::new(), calls))
+            .storage(counted(memory, calls))
             .trees(Trees::from([(tree("org"), org)]))
             .path_index(PathIndex {
                 tree: tree("org"),
@@ -2383,7 +2414,8 @@ mod tests {
     #[tokio::test]
     async fn an_attach_whose_child_gained_an_edge_since_the_read_conflicts() {
         let calls = Arc::new(Calls::default());
-        let g = weighted(&calls).await;
+        let memory = Memory::new();
+        let g = weighted_over(&memory, &calls).await;
         let keys = vec![
             crate::keys::vertex_key(&v("a")),
             crate::keys::vertex_key(&v("x")),
@@ -2408,7 +2440,7 @@ mod tests {
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
-        assert_eq!(position(&g, "x").await, crate::keys::Position::default());
+        assert_eq!(position(&memory, "x").await, None);
     }
 
     /// Adds z, a node outside the tree, with weight edges to the sensors n0..n<count>.
@@ -2509,7 +2541,8 @@ mod tests {
     #[tokio::test]
     async fn a_follow_up_does_not_overwrite_a_source_moved_again() {
         let calls = Arc::new(Calls::default());
-        let g = weighted(&calls).await;
+        let memory = Memory::new();
+        let g = weighted_over(&memory, &calls).await;
         fanned(&g, 250).await;
         calls.reindexed();
         let first = std::sync::atomic::AtomicBool::new(true);
@@ -2534,7 +2567,7 @@ mod tests {
         .await;
         assert_eq!(attached, Ok(()));
         assert_eq!(calls.reindexed(), [99, 56, 99]);
-        assert_eq!(position(&g, "z").await.keys, None);
+        assert_eq!(position(&memory, "z").await, None);
         let own = [
             at("a", "m1", &path(&[0])),
             at("c", "m2", &path(&[0, 2])),
@@ -2802,7 +2835,8 @@ mod tests {
     #[tokio::test]
     async fn an_attach_or_detach_whose_child_swapped_an_edge_since_the_read_conflicts() {
         let calls = Arc::new(Calls::default());
-        let g = weighted(&calls).await;
+        let memory = Memory::new();
+        let g = weighted_over(&memory, &calls).await;
         let none = [] as [(&str, Value); 0];
         let stale = async |ids: &[&str]| {
             let keys = ids
@@ -2836,7 +2870,7 @@ mod tests {
         )
         .await;
         assert_eq!(late, Err(GraphError::Conflict));
-        assert_eq!(position(&g, "x").await, crate::keys::Position::default());
+        assert_eq!(position(&memory, "x").await, None);
 
         g.add_edge("a", "has", "x", none.clone()).await.unwrap();
         let (read, edges) = stale(&["x"]).await;
@@ -2866,7 +2900,8 @@ mod tests {
     async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_and_existing_edges() {
         use crate::keys::{EdgeIndexKeys, EdgeReindex, edge_key};
         let calls = Arc::new(Calls::default());
-        let g = weighted(&calls).await;
+        let memory = Memory::new();
+        let g = weighted_over(&memory, &calls).await;
         let from_a = async || {
             let found = g.v_unchecked(["a"]).subtree_out_e("org", "weight");
             sourced(found.edges_with_paths().await.unwrap())
@@ -2876,7 +2911,7 @@ mod tests {
             at("c", "m2", &path(&[0, 2])),
             at("e", "m3", &path(&[0, 2, 4])),
         ];
-        let keys = position(&g, "a").await.keys;
+        let keys = position(&memory, "a").await;
         let out = |target: &str| {
             edge_key(
                 crate::domain::Direction::Out,
@@ -2919,7 +2954,8 @@ mod tests {
     async fn reindexing_out_edges_repairs_stale_index_keys() {
         use crate::keys::{EdgeReindex, edge_key};
         let calls = Arc::new(Calls::default());
-        let g = weighted(&calls).await;
+        let memory = Memory::new();
+        let g = weighted_over(&memory, &calls).await;
         let spent = || (calls.take(), calls.reindexed());
         let from = async |id: &str| {
             let found = g.v_unchecked([id]).subtree_out_e("org", "weight");
@@ -2932,7 +2968,7 @@ mod tests {
         let strip = EdgeReindex {
             source: crate::keys::vertex_key(&v("a")),
             tree: "org".into(),
-            keys: position(&g, "a").await.keys,
+            keys: position(&memory, "a").await,
             edges: vec![(out, None)],
         };
         (g.storage.reindex_edges)(strip).await.unwrap();

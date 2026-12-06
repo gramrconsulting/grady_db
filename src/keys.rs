@@ -57,15 +57,6 @@ pub struct Record {
     /// Its place in each tree it was ever attached in or under, by tree name: storage
     /// bookkeeping, not a property.
     pub trees: BTreeMap<String, Place>,
-    /// Its place in the path-indexed tree: storage bookkeeping, not a property.
-    pub position: Position,
-}
-
-/// Where a vertex stands in the path-indexed tree, as stored.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Position {
-    /// Its keys in the three indexes; `None` while it has no parent there.
-    pub keys: Option<IndexKeys>,
 }
 
 /// A vertex's keys in the three tree indexes: it has all of them or none.
@@ -289,7 +280,6 @@ impl VertexWrite {
             revision: 0,
             born,
             trees: BTreeMap::new(),
-            position: Position::default(),
         };
         (self.key, record, self.index)
     }

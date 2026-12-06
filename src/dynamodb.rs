@@ -23,9 +23,9 @@ use crate::domain::{Float, RESERVED, SEP, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, IndexQuery, Indexed, IndexedEdge, Key, KeyRange, Place, Position, Read,
-    Record, Stay, TreeIndex, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite,
-    ancestor_list, ancestors_from_list,
+    IndexItem, IndexQuery, Indexed, IndexedEdge, Key, KeyRange, Place, Read, Record, Stay,
+    TreeIndex, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
+    ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -238,11 +238,6 @@ fn placeholder(name: &str) -> String {
     format!("#{name}")
 }
 
-/// The value placeholder of a grady attribute; generated ones hold a digit or are no name.
-fn value_of(name: &str) -> String {
-    format!(":{name}")
-}
-
 /// Adds `n` to the degree of the vertex at `key`, which must exist, and applies the parts of
 /// `attach`, `detach` and `stay` that concern it, under their conditions. Returns the old item
 /// when a condition fails.
@@ -311,18 +306,6 @@ fn vertex_update(
             add.push(format!("#{REVISION} :one"));
             values.insert(":one".into(), number(1));
             let keys = &index.keys;
-            let attributes = [
-                (PATH, keys.path.as_str()),
-                (SUBTREE, keys.subtree.as_str()),
-                (LABELS, keys.labels.as_str()),
-                (CHILDREN, keys.children.as_str()),
-                (SIBLING, keys.sibling.as_str()),
-            ];
-            for (name, value) in attributes {
-                set.push(format!("#{name} = {}", value_of(name)));
-                names.insert(placeholder(name), name.to_owned());
-                values.insert(value_of(name), AttributeValue::S(value.to_owned()));
-            }
             set.push(format!("#ap{i} = :ap{i}"));
             names.insert(format!("#ap{i}"), format!("{PTH}{}", a.tree));
             values.insert(
@@ -383,10 +366,6 @@ fn vertex_update(
             );
             add.push(format!("#{REVISION} :one"));
             values.insert(":one".into(), number(1));
-            for name in [PATH, SUBTREE, LABELS, CHILDREN, SIBLING] {
-                remove.push(placeholder(name));
-                names.insert(placeholder(name), name.to_owned());
-            }
             remove.push(format!("#dp{i}"));
             names.insert(format!("#dp{i}"), format!("{PTH}{}", d.tree));
         }
@@ -1242,19 +1221,6 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
                 trees.entry(tree.to_owned()).or_default().path = Some(path);
             }
         }
-        // The five index keys are written and removed together: some but not all is malformed.
-        let text = |name| item.get(name)?.as_s().ok().cloned();
-        let keys = match [PATH, SUBTREE, LABELS, CHILDREN, SIBLING].map(|n| item.contains_key(n)) {
-            [false, false, false, false, false] => None,
-            _ => Some(IndexKeys {
-                path: TreePath::parse(&text(PATH)?)?,
-                subtree: text(SUBTREE)?,
-                labels: text(LABELS)?,
-                children: text(CHILDREN)?,
-                sibling: text(SIBLING)?,
-            }),
-        };
-        let position = Position { keys };
         Some(Record {
             label,
             properties,
@@ -1262,7 +1228,6 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
             revision,
             born,
             trees,
-            position,
         })
     };
     record().ok_or_else(|| StoreError::Other(format!("malformed vertex item: {item:?}")))

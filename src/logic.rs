@@ -9,11 +9,11 @@ use crate::domain::{
 
 use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Position, Record,
-    Reindex, Stay, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition,
-    children_sort, closure_key, edge_from_key, edge_key, edge_partition, edge_prefix,
-    head_of_subtree, index_key, label_partition, membership_key, range_key, subtree_partition,
-    vertex_from_membership_key, vertex_key,
+    IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Record, Reindex, Stay,
+    TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
+    closure_key, edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
+    label_partition, membership_key, range_key, subtree_partition, vertex_from_membership_key,
+    vertex_key,
 };
 
 /// What a storage closure can report.
@@ -334,7 +334,6 @@ pub(crate) fn indexed_vertex(item: IndexItem) -> Result<(Vertex, TreePath), Grap
         revision: 0,
         born: String::new(),
         trees: BTreeMap::new(),
-        position: Position::default(),
     };
     Ok((parse_vertex(&id, record)?, item.path))
 }
@@ -1768,7 +1767,6 @@ mod tests {
                 revision: 0,
                 born: String::new(),
                 trees: BTreeMap::new(),
-                position: crate::keys::Position::default(),
             };
             let got = get_vertex(&v("alice"), |_| async { Ok(Some(record)) }).await;
             assert_eq!(got, Err(GraphError::CorruptVertex(v("alice"))));
@@ -1786,7 +1784,6 @@ mod tests {
                 revision: 0,
                 born: String::new(),
                 trees: BTreeMap::new(),
-                position: crate::keys::Position::default(),
             };
             store
                 .0
@@ -3098,7 +3095,6 @@ mod tests {
                 revision: 0,
                 born: String::new(),
                 trees: BTreeMap::new(),
-                position: crate::keys::Position::default(),
             };
             store
                 .0
