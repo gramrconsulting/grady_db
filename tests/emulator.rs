@@ -3537,6 +3537,7 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
         source: vertex_key(&v("north")),
         tree: "org".into(),
         keys,
+        ancestors: vec![ns("acme")],
         edges,
     };
     let north = path_under(&client, &table, "north", "").await;
@@ -3575,6 +3576,74 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     let back = reindex(write(keys, vec![(out("zeta"), Some(set))])).await;
     assert_eq!(back, Ok(()));
     assert_eq!(edge_index_of(&client, &table, out("zeta")).await, indexed);
+}
+
+/// Given acme over north over hall in DynamoDB, "weight" declared, and a read of hall as if
+/// under zeta and m1 at the same path, as a path repeats across roots
+/// When a weight edge hall -> m1 is added from that read, and hall's out-edges re-indexed with
+/// its keys but those ancestors
+/// Then the add conflicts and the re-index is Moved, writing nothing.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_write_from_a_read_at_the_same_path_under_other_ancestors_conflicts_in_dynamodb() {
+    let (client, table) = plant("same-path").await;
+    let weighted = Tree {
+        edge_labels: Labels::from(Label::parse("weight").unwrap()),
+        ..org_index()
+    };
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_indexed(&weighted))
+        .build();
+    let none = [] as [(&str, Value); 0];
+    for (source, label, target) in [
+        ("acme", "has_site", "north"),
+        ("north", "has_building", "hall"),
+    ] {
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let key = vertex_key(&v("hall"));
+    let mut stale = db_get_vertex(&client, &table, key.clone(), Read::Strong)
+        .await
+        .unwrap()
+        .unwrap();
+    let elsewhere = vec![ns("zeta"), ns("m1")];
+    stale.trees.get_mut("org").unwrap().ancestors = elsewhere.clone();
+
+    let read = vec![(key.clone(), stale)];
+    let added = add_edge_indexed(
+        &edge("hall", "weight", "m1"),
+        &Properties::new(),
+        &org_indexed(&weighted),
+        |_| std::future::ready(Ok(read)),
+        |k| query_edges(&client, &table, k, Read::Strong),
+        |w| put_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
+        ulid,
+    )
+    .await;
+    assert_eq!(added, Err(GraphError::Conflict));
+    let out = edge_key(Direction::Out, &edge("hall", "weight", "m1"));
+    assert_eq!(
+        get_edges(&client, &table, vec![out], Read::Strong).await,
+        Ok(vec![])
+    );
+    let reindex = EdgeReindex {
+        source: key,
+        tree: "org".into(),
+        keys: position(&client, &table, "hall").await,
+        ancestors: elsewhere,
+        edges: vec![],
+    };
+    assert_eq!(
+        reindex_edges(&client, &table, reindex).await,
+        Err(StoreError::Moved)
+    );
 }
 
 /// North under acme in DynamoDB, the org tree indexed by path with "weight" declared, and z, a

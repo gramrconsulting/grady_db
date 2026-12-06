@@ -390,11 +390,15 @@ fn vertex_update(
         match &i.read {
             None => conditions.push("attribute_not_exists(#ep)".into()),
             Some(keys) => {
-                conditions.push("#ep = :ep".into());
+                // A path repeats across roots; the ancestors pin the partition.
+                conditions.push("#ep = :ep AND #eu = :eu".into());
+                names.insert("#eu".into(), format!("{UP}{}", i.tree));
                 values.insert(
                     ":ep".into(),
                     AttributeValue::S(keys.path.as_str().to_owned()),
                 );
+                let up = AttributeValue::S(ancestor_list(&i.ancestors));
+                values.insert(":eu".into(), up);
             }
         }
     }
@@ -697,9 +701,12 @@ pub async fn reindex_edges(
         None => check
             .condition_expression("attribute_exists(#pk) AND attribute_not_exists(#path)")
             .expression_attribute_names("#pk", PK),
+        // A path repeats across roots; the ancestors pin the partition.
         Some(keys) => check
-            .condition_expression("#path = :p")
-            .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned())),
+            .condition_expression("#path = :p AND #up = :u")
+            .expression_attribute_names("#up", format!("{UP}{}", write.tree))
+            .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned()))
+            .expression_attribute_values(":u", AttributeValue::S(ancestor_list(&write.ancestors))),
     };
     let check = check.build().map_err(other)?;
     let mut items = vec![TransactWriteItem::builder().condition_check(check).build()];

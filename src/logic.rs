@@ -533,7 +533,13 @@ where
     let later: Vec<EdgeReindex> = (attach.iter_mut())
         .filter_map(|a| {
             let r = a.reindex.as_mut()?;
-            let rest = overflow(r, &a.child, &a.tree, Some(&a.index.keys), room);
+            let rest = overflow(
+                r,
+                &a.child,
+                &a.tree,
+                Some((&a.index.keys, &a.ancestors)),
+                room,
+            );
             room -= r.edges.len();
             Some(rest)
         })
@@ -739,11 +745,13 @@ fn indexed_edge(
     let placed = attach.iter().find(placing).map(|a| &a.index);
     let read = index_keys(tree, declared, &edge.source, record)?;
     let keys = placed.map(|i| &i.keys).or(read.as_ref());
+    let ancestors = ancestors_in(&edge.source, record, tree)?;
     Ok(IndexedEdge {
         keys: keys.map(|k| edge_index_keys(k, edge)).transpose()?,
         source,
         tree: tree.as_str().to_owned(),
         read,
+        ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
     })
 }
 
@@ -997,10 +1005,12 @@ where
         &query_edges_fn,
     )
     .await?;
+    let ancestors = ancestors_in(vertex, &record, tree)?;
     let write = EdgeReindex {
         source,
         tree: tree.as_str().to_owned(),
         keys,
+        ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
         edges: found.map(|r| r.edges).unwrap_or_default(),
     };
     in_chunks(&write, &reindex_edges_fn)
@@ -1045,19 +1055,21 @@ where
 }
 
 /// Leaves in `reindex` the edges that fit in `room` operations and returns the rest, out-edges
-/// of `source` getting the keys of its place `keys`, as a write of their own.
+/// of `source` getting the keys of its place `at` (its keys and ancestors), as a write of
+/// their own.
 fn overflow(
     reindex: &mut Reindex,
     source: &Key,
     tree: &str,
-    keys: Option<&IndexKeys>,
+    at: Option<(&IndexKeys, &Vec<String>)>,
     room: usize,
 ) -> EdgeReindex {
     let rest = reindex.edges.split_off(room.min(reindex.edges.len()));
     EdgeReindex {
         source: source.clone(),
         tree: tree.to_owned(),
-        keys: keys.cloned(),
+        keys: at.map(|(keys, _)| keys.clone()),
+        ancestors: at.map(|(_, a)| a.clone()).unwrap_or_default(),
         edges: rest,
     }
 }

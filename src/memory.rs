@@ -284,10 +284,11 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
         }
-        if let Some(i) = &write.indexed
-            && place(&items, &i.source, &i.tree).path != i.read.as_ref().map(|k| k.path.clone())
-        {
-            return Err(StoreError::Conflict);
+        if let Some(i) = &write.indexed {
+            let at = place(&items, &i.source, &i.tree);
+            if at.path != i.read.as_ref().map(|k| k.path.clone()) || at.ancestors != i.ancestors {
+                return Err(StoreError::Conflict);
+            }
         }
         if write.put.iter().any(|k| items.contains_key(k)) {
             return Err(StoreError::AlreadyExists);
@@ -414,7 +415,8 @@ impl Memory {
             Some(Item::Vertex(_)) => place(&items, &write.source, &write.tree).path,
             _ => return Err(StoreError::Moved),
         };
-        if path.as_ref() != write.keys.as_ref().map(|k| &k.path) {
+        let ancestors = place(&items, &write.source, &write.tree).ancestors;
+        if path.as_ref() != write.keys.as_ref().map(|k| &k.path) || ancestors != write.ancestors {
             return Err(StoreError::Moved);
         }
         let edge = |k| matches!(items.get(k), Some(Item::Edge(..)));

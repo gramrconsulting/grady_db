@@ -88,6 +88,8 @@ pub struct IndexedEdge {
     /// The path-indexed tree, which names the source's path attribute.
     pub tree: String,
     pub read: Option<IndexKeys>,
+    /// The source's ancestors as read, which must still hold: a path repeats across roots.
+    pub ancestors: Vec<String>,
     pub keys: Option<EdgeIndexKeys>,
 }
 
@@ -112,6 +114,8 @@ pub struct EdgeReindex {
     /// The path-indexed tree, which names the source's path attribute.
     pub tree: String,
     pub keys: Option<IndexKeys>,
+    /// The source's ancestors with `keys`, which must still hold: a path repeats across roots.
+    pub ancestors: Vec<String>,
     pub edges: Vec<(Key, Option<EdgeIndexKeys>)>,
 }
 

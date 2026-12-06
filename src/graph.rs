@@ -3242,6 +3242,7 @@ mod tests {
             source: crate::keys::vertex_key(&v("a")),
             tree: "org".into(),
             keys,
+            ancestors: vec!["r".into()],
             edges,
         };
 
@@ -3289,6 +3290,7 @@ mod tests {
             source: crate::keys::vertex_key(&v("a")),
             tree: "org".into(),
             keys: position(&memory, "a").await,
+            ancestors: vec!["r".into()],
             edges: vec![(out, None)],
         };
         (g.storage.reindex_edges)(strip).await.unwrap();
@@ -3343,6 +3345,55 @@ mod tests {
         let found = g.v_unchecked(["x"]).subtree_out_e("org", "weight");
         let found = sourced(found.edges_with_paths().await.unwrap());
         assert_eq!(found, [at("x", "m1", &path(&[0, 7]))]);
+    }
+
+    /// Given the weighted forest and c (under r and a, at 0 2) read as if under s and t at
+    /// the same path, as a path repeats across roots
+    /// When a weight edge c -> m3 is added, and c's out-edges re-indexed, from that read
+    /// Then both conflict, writing nothing: the ancestors as read no longer hold.
+    #[tokio::test]
+    async fn a_write_from_a_read_at_the_same_path_under_other_ancestors_conflicts() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let key = crate::keys::vertex_key(&v("c"));
+        let mut stale = (g.storage.get_vertex)((key.clone(), Read::Strong))
+            .await
+            .unwrap()
+            .unwrap();
+        let place = stale.trees.get_mut("org").unwrap();
+        place.ancestors = vec!["s".into(), "t".into()];
+
+        let read = vec![(key, stale.clone())];
+        let added = logic::add_edge_indexed(
+            &edge("c", "weight", "m3").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            |_| std::future::ready(Ok(read)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
+            &g.storage.ulid,
+        )
+        .await;
+        assert_eq!(added, Err(GraphError::Conflict));
+        let reindexed = logic::reindex_out_edges(
+            &v("c"),
+            &tree("org"),
+            g.trees.get(&tree("org")).unwrap(),
+            |_| std::future::ready(Ok(Some(stale))),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.reindex_edges)(w),
+        )
+        .await;
+        assert_eq!(reindexed, Err(GraphError::Conflict));
+        let found = g.v_unchecked(["a"]).subtree_out_e("org", "weight");
+        let found = sourced(found.edges_with_paths().await.unwrap());
+        let wanted = [
+            at("a", "m1", &path(&[0])),
+            at("c", "m2", &path(&[0, 2])),
+            at("e", "m3", &path(&[0, 2, 4])),
+        ];
+        assert_eq!(found, wanted);
     }
 
     /// Storage over `live` whose eventually consistent vertex reads see `behind` instead: a
