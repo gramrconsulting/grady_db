@@ -138,7 +138,7 @@ Only the path layout was loaded at this size: the closure layout would be about 
 
 - Tree reads through a GSI cannot be strongly consistent. Writes keep reading the table strongly, so their guards are unchanged.
 - A vertex needs one pair of key attributes per declared tree, so one GSI pair per tree (20 GSIs a table by default).
-- The caller's table must have the GSIs; without a path tree the library needs only `#pk` and `#sk`.
+- The caller's table must have the GSIs; without a path tree the library needs only `pk` and `sk`.
 - Moving a subtree stays out: every descendant's path changes. It is one write per descendant, where the closure needs one per (ancestor, descendant) pair.
 - By-label reads go through a third index, which costs one more index write per attach and per property write.
 - Concurrent attaches under one parent: the `nxt = <read>` condition fails every concurrent sibling attach, where the closure layout has no such condition on the parent. The harness attaches siblings one after another, so neither layout shows a conflict. The fix is to take the ordinal first with an atomic counter update (one more request and write unit; gaps in the ordinals are harmless).

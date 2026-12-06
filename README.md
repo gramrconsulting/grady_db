@@ -18,12 +18,12 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ### The table
 
-The library does not create tables. Create one with a string partition key `#pk` and a string sort key `#sk`. It needs no secondary index unless a tree is indexed by path (see [A tree indexed by path](#a-tree-indexed-by-path)):
+The library does not create tables. Create one with a string partition key `pk` and a string sort key `sk`. It needs no secondary index unless a tree is indexed by path (see [A tree indexed by path](#a-tree-indexed-by-path)):
 
 ```sh
 aws dynamodb create-table --table-name graph \
-  --attribute-definitions AttributeName=#pk,AttributeType=S AttributeName=#sk,AttributeType=S \
-  --key-schema AttributeName=#pk,KeyType=HASH AttributeName=#sk,KeyType=RANGE \
+  --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+  --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
   --billing-mode PAY_PER_REQUEST
 ```
 
@@ -31,17 +31,17 @@ With a tree indexed by path, add its three GSIs (all keys strings, every attribu
 
 ```sh
 aws dynamodb create-table --table-name graph \
-  --attribute-definitions AttributeName=#pk,AttributeType=S AttributeName=#sk,AttributeType=S \
-    AttributeName=#sub,AttributeType=S AttributeName=#lab,AttributeType=S \
-    AttributeName=#kid,AttributeType=S AttributeName=#sib,AttributeType=S AttributeName=#path,AttributeType=S \
-  --key-schema AttributeName=#pk,KeyType=HASH AttributeName=#sk,KeyType=RANGE \
+  --attribute-definitions AttributeName=pk,AttributeType=S AttributeName=sk,AttributeType=S \
+    AttributeName=sbtr,AttributeType=S AttributeName=lblx,AttributeType=S \
+    AttributeName=prnt,AttributeType=S AttributeName=chld,AttributeType=S AttributeName=tpth,AttributeType=S \
+  --key-schema AttributeName=pk,KeyType=HASH AttributeName=sk,KeyType=RANGE \
   --billing-mode PAY_PER_REQUEST \
   --global-secondary-indexes '[
-    {"IndexName":"subtree","KeySchema":[{"AttributeName":"#sub","KeyType":"HASH"},{"AttributeName":"#path","KeyType":"RANGE"}],
+    {"IndexName":"subtree","KeySchema":[{"AttributeName":"sbtr","KeyType":"HASH"},{"AttributeName":"tpth","KeyType":"RANGE"}],
      "Projection":{"ProjectionType":"ALL"}},
-    {"IndexName":"labels","KeySchema":[{"AttributeName":"#lab","KeyType":"HASH"},{"AttributeName":"#path","KeyType":"RANGE"}],
+    {"IndexName":"labels","KeySchema":[{"AttributeName":"lblx","KeyType":"HASH"},{"AttributeName":"tpth","KeyType":"RANGE"}],
      "Projection":{"ProjectionType":"ALL"}},
-    {"IndexName":"children","KeySchema":[{"AttributeName":"#kid","KeyType":"HASH"},{"AttributeName":"#sib","KeyType":"RANGE"}],
+    {"IndexName":"children","KeySchema":[{"AttributeName":"prnt","KeyType":"HASH"},{"AttributeName":"chld","KeyType":"RANGE"}],
      "Projection":{"ProjectionType":"ALL"}}]'
 ```
 
@@ -124,7 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Vertices, properties and values
 
-A vertex has an id, a label and properties. Ids, labels, property keys and tree names are built through `parse`, so holding one proves it is valid. An id is any non-empty text; labels, property keys and tree names are non-empty and may not contain `#`. A `Value` is a bool, a 64-bit integer, a finite float, a string, a list or a map; lists and maps nest.
+A vertex has an id, a label and properties. Ids, labels, property keys and tree names are built through `parse`, so holding one proves it is valid. An id is any non-empty text; labels, property keys and tree names are non-empty and may not contain `#`, and a property key may not be one of the attribute names grady keeps (`domain::RESERVED`: `pk`, `lbl`, `rev`, ...). A `Value` is a bool, a 64-bit integer, a finite float, a string, a list or a map; lists and maps nest.
 
 ```rust
 use std::collections::BTreeMap;
@@ -324,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`#sub`, `#path`), `labels` (`#lab`, `#path`) and `children` (`#kid`, `#sib`). See [docs/storage-layout.md](docs/storage-layout.md).
+- The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and `children` (`prnt`, `chld`). See [docs/storage-layout.md](docs/storage-layout.md).
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
 - An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 27 bytes a level, so about 37 levels.
 - `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
@@ -638,12 +638,12 @@ Write amplification:
 - **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one ancestor (closure tree) or of one partition head (path index), and all children of one parent are each one partition. A popular value or a big hub can throttle: attaching 1,200 leaves under one hub throttled a new table.
-- **Not suited to write-heavy systems.** By design the three path-index GSIs copy every attribute of an attached vertex, so each write to it, grady's counters included (`#degree`, `#kids#`), is written four times and stored four times. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the tree: they are in no GSI.
+- **Not suited to write-heavy systems.** By design the three path-index GSIs copy every attribute of an attached vertex, so each write to it, grady's counters included (`dgr`, `chldn#`), is written four times and stored four times. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the tree: they are in no GSI.
 - **Declare before writing.** Indexes and trees cover only what was written while they were declared, and there is no backfill, except `Graph::reindex_out_edges` for the edge index. Pass the same declarations everywhere.
 - **Numbers.** Integers and floats are separate types: predicates and indexes never match one against the other. A `Float` is stored as its 8 bytes (`B`) so every f64 round-trips exactly, so DynamoDB features that need a number cannot use it: a vector index, a numeric GSI sort key, a numeric condition or filter. Store such values as `Int` (a scaled integer where the scale does not matter, as for cosine distance).
 - **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. Tree reads through the path index cannot be made strongly consistent at all. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
 - **Edge index past 96 edges.** An attach or detach re-indexes up to 96 declared out-edges in its own transaction; the rest follow in transactions of 99 afterwards, and until then keep their old index keys. A follow-up that cannot finish (throttling, a crash between the transactions) returns `ReindexIncomplete` or nothing at all; `Graph::reindex_out_edges(vertex)` repairs it.
-- **Edge index race.** The attach or detach is guarded by the child's `#degree` as read: a declared edge added and another removed between that read and the write can leave one edge unindexed until the vertex is next re-indexed (`// shortcut:` in `logic.rs`).
+- **Edge index race.** The attach or detach is guarded by the child's `dgr` as read: a declared edge added and another removed between that read and the write can leave one edge unindexed until the vertex is next re-indexed (`// shortcut:` in `logic.rs`).
 - **Value limits.** Maps nested over 32 levels and empty map keys are refused by DynamoDB as a storage error, not checked earlier. A traversal `path` of about 100k elements may overflow the stack when dropped.
 - **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
 

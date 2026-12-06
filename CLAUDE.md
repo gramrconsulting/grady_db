@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Purpose
 
-`grady_db` is an experimental Rust library: a property graph stored in one DynamoDB table (string keys `#pk`, `#sk`; properties as top-level attributes, grady's own attributes prefixed `#`; three GSIs only if a tree is indexed by path), queried with a Gremlin-like traversal builder through a graph handle `g`. Indexes are plain items (Datomic on DynamoDB, but graph-shaped instead of Datalog). Writers are independent and use conditional writes and transactions; nothing depends on a warm cache.
+`grady_db` is an experimental Rust library: a property graph stored in one DynamoDB table (string keys `pk`, `sk`; properties as top-level attributes, grady's own attributes under short reserved names; three GSIs only if a tree is indexed by path), queried with a Gremlin-like traversal builder through a graph handle `g`. Indexes are plain items (Datomic on DynamoDB, but graph-shaped instead of Datalog). Writers are independent and use conditional writes and transactions; nothing depends on a warm cache.
 
 ## Commands
 
