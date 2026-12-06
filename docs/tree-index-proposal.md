@@ -126,6 +126,20 @@ Only the path layout was loaded at this size: the closure layout would be about 
 - All answers equal the sets computed from the tree. No conflicts in the load.
 - A subtree of 50,000 vertices is 9 pages of 1 MB, read one after another; the root's 1,198 requests are its partitions read in parallel.
 
+### Membership items, 10,000 vertices (2026-12-06, AWS Emulator)
+
+The same seeded tree with its chain cut to 30 levels, as a ULID path holds about 37 levels (the 90-deep chain no longer loads: `PathTooLong`). All three layouts run through the library at their commits.
+
+| | Closure | Path on the vertex items | Membership items (built) |
+|---|---|---|---|
+| Load: write units a vertex | 23.1 | 15.0 | 14.0 |
+| Descendants of the root (9,999) | 5,045 units, 101 requests | 561 units, 40 requests | 421 units, 40 requests |
+| Descendants of the largest tenant (5,488) | 2,769 units, 56 requests | 320.5 units, 19 requests | 240 units, 19 requests |
+| Children of the parent with 500 children | 252 units, 6 requests | 18 units, 1 request | 14 units, 1 request |
+| Rename a vertex at depth 9 | 1 write unit | 4 write units | 7 write units |
+
+- Reads cost less than with the path on the vertex items, as a membership item holds no counters or bookkeeping; a property write costs more, as it is a transaction of the vertex and its membership item plus three index entries.
+
 ## What the local runs cannot show
 
 - Latency: a local store answers in microseconds whatever the layout. Fewer requests and fewer bytes should mean lower latency, but that is reasoned, not measured.
@@ -162,4 +176,4 @@ Decided on 2026-12-05: every read through the indexes is eventually consistent; 
 
 1. What to do when a tree's shape outgrows its partition depth: changing it rewrites every vertex's keys.
 2. One measured run on real DynamoDB for latency, the transaction index cost, index lag and a hot parent, sized from a small sample first.
-3. Whether closure trees stay once the path index has run on real DynamoDB.
+3. Resolved 2026-12-06: closure trees were removed (every tree is indexed by path, see design.md); the real-DynamoDB run is still open.

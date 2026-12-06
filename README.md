@@ -245,11 +245,12 @@ When some edges form a hierarchy (site, building, meter, sensor), declare them a
 | Children | `children`: one query with labels and properties |
 | Consistency of those reads | eventually consistent only (GSIs) |
 | Attach | 5 operations at any depth, at most about 37 levels (the 1,024-byte path) |
-| Subtree of 30,000 vertices* | 431 read units, 17 requests |
-| A property write | one transaction: the vertex item and each of its membership items |
+| Load, 10,000 vertices* | 14.0 write units a vertex |
+| Subtree of 5,488 vertices* | 240 read units, 19 requests |
+| A property write | one transaction: the vertex item and each of its membership items; 7 write units for a vertex in one tree* |
 | Several hierarchies over the same vertices | yes, one declaration and one membership item each |
 
-\* Measured locally on a synthetic tree with small properties, on 2026-12-05, before membership items (vertex items in the GSIs; [docs/tree-index-proposal.md](docs/tree-index-proposal.md)).
+\* Measured on the AWS Emulator on 2026-12-06 with `examples/scale.rs` (small properties, the chain cut to 30 levels); see [docs/tree-index-proposal.md](docs/tree-index-proposal.md).
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
@@ -626,6 +627,7 @@ Write amplification:
 ## Limits and known gaps
 
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
+- **Item size per tree.** A membership item copies the vertex's properties, so a vertex near DynamoDB's 400 KB item limit cannot be attached (the membership put fails as `GraphError::Storage`).
 - **Tree depth.** A tree is limited by its 1,024-byte path (`PathTooLong`): 27 bytes a level (a ULID led by its length), so about 37 levels; levels attached before ULIDs took 2 to 14 bytes and leave more room below them.
 - **Transaction size.** A vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. An update is also refused before its read when its changed keys could need more than 100 operations (2 per declared index kind each), even if the values turn out unchanged. There are no cascading deletes: a vertex with edges cannot be deleted until they are removed.
 - **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
