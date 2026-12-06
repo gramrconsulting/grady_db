@@ -1,6 +1,6 @@
 # grady_db
 
-`grady_db` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, children, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. One hierarchy per table can be indexed by path on three GSIs, so a subtree comes back with its vertices' properties in one query, at any size. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
+`grady_db` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, children, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. Every declared hierarchy is indexed by path on three shared GSIs, so a subtree comes back with its vertices' properties in one query, at any size. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
 
 ## Getting started
 
@@ -18,7 +18,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ### The table
 
-The library does not create tables. Create one with a string partition key `pk` and a string sort key `sk`. It needs no secondary index unless a tree is indexed by path (see [A tree indexed by path](#a-tree-indexed-by-path)):
+The library does not create tables. Create one with a string partition key `pk` and a string sort key `sk`. It needs no secondary index unless trees are declared (see [The path index](#the-path-index)):
 
 ```sh
 aws dynamodb create-table --table-name graph \
@@ -27,7 +27,7 @@ aws dynamodb create-table --table-name graph \
   --billing-mode PAY_PER_REQUEST
 ```
 
-With a tree indexed by path, add its three GSIs (all keys strings, every attribute projected):
+With trees declared, add the three GSIs they all share (all keys strings, every attribute projected):
 
 ```sh
 aws dynamodb create-table --table-name graph \
@@ -236,23 +236,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Declared trees
 
-When some edges form a hierarchy (site, building, meter, sensor), declare them as a tree in the handle's `Trees`. The library keeps each vertex's ancestor list on the vertex, so "all ancestors" costs one vertex read, and indexes the tree one of two ways:
+When some edges form a hierarchy (site, building, meter, sensor), declare them as a tree in the handle's `Trees`. The library keeps each vertex's ancestor list on the vertex, so "all ancestors" costs one vertex read, and indexes every tree by path ([The path index](#the-path-index)):
 
-| | Closure items (the default) | Indexed by path (one tree a table) |
-|---|---|---|
-| What is stored | one key-only item per (ancestor, descendant) pair | a path on each vertex and one entry in each of three GSIs |
-| Descendants | one query for the ids, then the vertices in batches of 100 | one query with the vertices' labels and properties |
-| Children | a hop over the tree edges, then the vertices | `children`: one query with labels and properties |
-| Consistency of those reads | can be strongly consistent | eventually consistent only (GSIs) |
-| Attach | 4 + depth operations, at most 96 levels | 4 operations at any depth, at most about 37 levels (the 1,024-byte path) |
-| Load cost, 100,000 vertices* | 23.9 write units a vertex | 12.0 write units a vertex |
-| Subtree of 30,000 vertices* | 15,155 read units, 303 requests | 431 read units, 17 requests |
-| A property write | 2 write units | 5 (the three index entries) |
-| Several hierarchies over the same vertices | yes, one declaration each | one tree only; the others as closure trees |
+| | Every declared tree |
+|---|---|
+| What is stored | per vertex and tree, a membership item with its path, label and properties, and its entry in each of three GSIs |
+| Descendants | one query with the vertices' labels and properties |
+| Children | `children`: one query with labels and properties |
+| Consistency of those reads | eventually consistent only (GSIs) |
+| Attach | 5 operations at any depth, at most about 37 levels (the 1,024-byte path) |
+| Subtree of 30,000 vertices* | 431 read units, 17 requests |
+| A property write | one transaction: the vertex item and each of its membership items |
+| Several hierarchies over the same vertices | yes, one declaration and one membership item each |
 
-\* Measured locally on synthetic trees with small properties ([docs/tree-index-proposal.md](docs/tree-index-proposal.md)); with 1 KB of properties the read gain is 4 times rather than 35.
-
-Use the path index for the containment hierarchy that is read by subtree; keep closure items where a strongly consistent subtree read is needed or for a second hierarchy over the same vertices.
+\* Measured locally on a synthetic tree with small properties, on 2026-12-05, before membership items (vertex items in the GSIs; [docs/tree-index-proposal.md](docs/tree-index-proposal.md)).
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
@@ -289,11 +286,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The handle passes its `Trees` to every `add_edge` and `remove_edge` (with the core, pass the same ones yourself). An edge added without the declaration is not in the tree (no backfill).
 - A vertex has at most one parent per tree (`TreeParentExists`), and there are no cycles.
 - Only leaves attach and detach (`TreeHasChildren`): build a tree top-down and take it apart bottom-up. Moving a subtree is not supported.
-- A vertex may be at most 96 levels below its root (`TransactionTooLarge`).
 
-### A tree indexed by path
+### The path index
 
-Every declared tree is indexed by path, with the partition depth and edge labels its `Tree` declares. Each vertex then carries its path below its root (one 27-byte component per level: a ULID given when it is attached), and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` work as in any tree.
+Every declared tree is indexed by path, with the partition depth and edge labels its `Tree` declares. A vertex attached in a tree gets a membership item there with its path below its root (one 27-byte component per level: a ULID given when it is attached), its label and a copy of its properties, and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` read the vertex item.
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
@@ -324,18 +320,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and `children` (`prnt`, `chld`). See [docs/storage-layout.md](docs/storage-layout.md). [docs/one-graph.html](docs/one-graph.html) draws an example table and its GSIs.
-- Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
-- An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 27 bytes a level, so about 37 levels.
+- Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item.
+- An attach is 5 operations at any depth (two edge items, two vertex updates, the membership item), so the depth limit is the path: 1,024 bytes (`PathTooLong`), 27 bytes a level, so about 37 levels.
+- The vertex item is in no GSI: its counters (`dgr`, `chldn#`) and a vertex outside every tree are written once. A property write updates the vertex and each of its membership items in one transaction.
 - `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
   - From a vertex at that depth, `descendants` is one round trip: the vertex's read and the query of its partition run together.
   - From a vertex below it, one query more; from above it, one query per level down to it and one per partition, in parallel.
   - With one root per tenant, 0 gives each tenant its own partition. With one shared root above the tenants, set the depth of the tenant (2 for root, partner, company).
-  - A partition is one DynamoDB partition key: a very large subtree under one head can throttle. Changing the depth means rewriting every vertex's keys.
-- A table written with the tree as a closure tree is not converted: there is no backfill. Write the tree again, top-down.
+  - A partition is one DynamoDB partition key: a very large subtree under one head can throttle. Changing the depth means rewriting every membership item's keys.
+- A table written before membership items (closure items, or paths on the vertex items) is not converted: there is no backfill. Write the tree again, top-down.
 
 ### Edges indexed by their source's path
 
-Declare edge labels in `Tree::edge_labels`, and each out-edge of those labels whose source is attached in the path-indexed tree carries its source's place in the `labels` GSI. `subtree_out_e` then reads the edges of one label from a vertex and its whole subtree in one query, with their properties, instead of one query per source; `edges_with_paths` returns each source's path beside its edge.
+Declare edge labels in `Tree::edge_labels`, and each out-edge of those labels whose source is attached in that tree carries its source's place in the `labels` GSI. `subtree_out_e` then reads the edges of one label from a vertex and its whole subtree in one query, with their properties, instead of one query per source; `edges_with_paths` returns each source's path beside its edge.
 
 ```rust
 use std::collections::BTreeMap;
@@ -377,8 +374,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - Only out-edges of a declared label whose source has a path are indexed: not those of a root, nor of a vertex outside the tree. The in-edge item carries nothing.
 - Adding such an edge reads its source first (strongly consistent) and is a `Conflict` if the source moved since.
-- Attaching or detaching a vertex rewrites its declared out-edges: one strong query per declared label prefix, one update per edge. Up to 96 go in the attach's own transaction; the rest follow in transactions of 99 once it is done, and keep their old keys until then. A follow-up never writes keys for a place the vertex has left since. If one fails, the attach or detach is done and returns `ReindexIncomplete`: run `g.reindex_out_edges(vertex)`, not the write again.
-- `subtree_out_e` costs what `descendants` costs and is eventually consistent like it. A label not declared is refused (`NotEdgeIndexed`), as is a tree not indexed by path (`NotPathIndexed`).
+- Attaching or detaching a vertex rewrites its declared out-edges: one strong query per declared label prefix, one update per edge. Up to 95 go in the attach's own transaction (fewer when the edge attaches its child in a second tree); the rest follow in transactions of 99 once it is done, and keep their old keys until then. A follow-up never writes keys for a place the vertex has left since. If one fails, the attach or detach is done and returns `ReindexIncomplete`: run `g.reindex_out_edges(vertex)`, not the write again.
+- `subtree_out_e` costs what `descendants` costs and is eventually consistent like it. A label not declared is refused (`NotEdgeIndexed`), as is a tree the handle does not declare (`NotPathIndexed`).
 - There is no automatic backfill: edges added before their label was declared are not indexed until their source is attached again, or `g.reindex_out_edges(source)` gives them the keys its current place gives them (a strong read of the source, one strong query per declared label prefix, one transaction per 99 edges).
 
 
@@ -602,7 +599,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | `add_vertex` | 1 write (a transaction if the vertex has index items) |
 | `update_vertex` | 1 strongly consistent read + 1 write (a transaction if index items change; none if no value changes) |
 | `delete_vertex` | 1 strongly consistent read + 1 write (a transaction if the vertex has index items) |
-| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label the path index declares; an attach or detach in the path-indexed tree adds one strongly consistent edge query per declared edge label prefix when the child has edges |
+| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges |
 | `update_edge` | 1 transaction, no read |
 | `logic::edges` | 1 query (all pages) |
 
@@ -615,30 +612,30 @@ Traversals:
 - Edges arrive with their properties: edge filters and `*_v` steps cost nothing.
 - Index starts are one query and read no vertex. `v` reads its ids; `v_unchecked` reads nothing.
 - `ancestors` costs the vertex read only.
-- `descendants` of a closure tree: one query per distinct start, at any depth; the vertices are read afterwards if a step needs them. Of the path-indexed tree: see [A tree indexed by path](#a-tree-indexed-by-path); the vertices come with the query.
-- `children` (path-indexed tree only): one query per distinct start, with the vertices.
-- `subtree_out_e` (path-indexed tree only): as `descendants` there, with the edges' properties: from a vertex at the partition depth the start's read and one query.
+- `descendants`: see [The path index](#the-path-index); the vertices come with the query.
+- `children`: one query per distinct start, with the vertices.
+- `subtree_out_e`: as `descendants`, with the edges' properties: from a vertex at the partition depth the start's read and one query.
 - At most 16 requests are in flight at once.
 
 Write amplification:
 
 - An edge is two items (one per end) plus an update of each vertex's degree: a transaction of 4 operations.
 - Each declared index kind adds one item per vertex and indexed key, written in the vertex's transaction. An update rewrites the index items of changed properties (a delete and a put each).
-- A tree edge adds one closure item per ancestor of the child; in a tree indexed by path it adds none, and each vertex write there also writes to the three GSIs; an out-edge of a declared edge label adds one GSI write, and an attach or detach one update per such out-edge of the child (measurements in [docs/tree-index-proposal.md](docs/tree-index-proposal.md)). With closure items, on the real hierarchy measured in the hierarchy import test, declaring the trees took about 1.5 times the transaction operations.
+- A tree edge adds the child's membership item, put or deleted in the edge's transaction, and its entry in each of the three GSIs; a property write of an attached vertex rewrites each of its membership items and their GSI entries; an out-edge of a declared edge label adds one GSI write, and an attach or detach one update per such out-edge of the child.
 
 ## Limits and known gaps
 
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
-- **Tree depth.** A closure tree holds a vertex at most 96 levels below its root (one transaction of at most 100 operations). A path-indexed tree is limited by its 1,024-byte path instead (`PathTooLong`): 27 bytes a level (a ULID led by its length), so about 37 levels; levels attached before ULIDs took 2 to 14 bytes and leave more room below them.
+- **Tree depth.** A tree is limited by its 1,024-byte path (`PathTooLong`): 27 bytes a level (a ULID led by its length), so about 37 levels; levels attached before ULIDs took 2 to 14 bytes and leave more room below them.
 - **Transaction size.** A vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. An update is also refused before its read when its changed keys could need more than 100 operations (2 per declared index kind each), even if the values turn out unchanged. There are no cascading deletes: a vertex with edges cannot be deleted until they are removed.
 - **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
-- **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one ancestor (closure tree) or of one partition head (path index), and all children of one parent are each one partition. A popular value or a big hub can throttle: attaching 1,200 leaves under one hub throttled a new table.
-- **Not suited to write-heavy systems.** By design the three path-index GSIs copy every attribute of an attached vertex, so each write to it, grady's counters included (`dgr`, `chldn#`), is written four times and stored four times. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the tree: they are in no GSI.
+- **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one partition head, and all children of one parent are each one partition. A popular value or a big hub can throttle.
+- **Not suited to write-heavy systems.** By design the three GSIs copy every attribute of a membership item, so a property write to a vertex in one tree is written five times (the vertex, its membership item, three index entries) and stored as often; each further tree adds four. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the trees: they are in no GSI.
 - **Declare before writing.** Indexes and trees cover only what was written while they were declared, and there is no backfill, except `Graph::reindex_out_edges` for the edge index. Pass the same declarations everywhere.
 - **Numbers.** Integers and floats are separate types: predicates and indexes never match one against the other. A `Float` is stored as its 8 bytes (`B`) so every f64 round-trips exactly, so DynamoDB features that need a number cannot use it: a vector index, a numeric GSI sort key, a numeric condition or filter. Store such values as `Int` (a scaled integer where the scale does not matter, as for cosine distance).
 - **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. Tree reads through the path index cannot be made strongly consistent at all. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
-- **Edge index past 96 edges.** An attach or detach re-indexes up to 96 declared out-edges in its own transaction; the rest follow in transactions of 99 afterwards, and until then keep their old index keys. A follow-up that cannot finish (throttling, a crash between the transactions) returns `ReindexIncomplete` or nothing at all; `Graph::reindex_out_edges(vertex)` repairs it.
+- **Edge index past 95 edges.** An attach or detach re-indexes up to 95 declared out-edges in its own transaction (fewer in a second tree); the rest follow in transactions of 99 afterwards, and until then keep their old index keys. A follow-up that cannot finish (throttling, a crash between the transactions) returns `ReindexIncomplete` or nothing at all; `Graph::reindex_out_edges(vertex)` repairs it.
 - **Edge index race.** The attach or detach is guarded by the child's `dgr` as read: a declared edge added and another removed between that read and the write can leave one edge unindexed until the vertex is next re-indexed (`// shortcut:` in `logic.rs`).
 - **Value limits.** Maps nested over 32 levels and empty map keys are refused by DynamoDB as a storage error, not checked earlier. A traversal `path` of about 100k elements may overflow the stack when dropped.
 - **The traversal language cannot express** a full scan (`V()`), edge starts (`E()`), nested repeats, `until` with a sub-traversal, ordering by several keys or by id or label, aggregation over values (sum, mean, max), a server-side top n, `choose`, `coalesce`, `select`/`as` or side effects. There is no index on edge properties.
@@ -651,11 +648,11 @@ emulator/start.sh                            # AWS Emulator in Docker on 127.0.0
 emulator/test.sh                             # every test, including the adapter tests against the emulator
 emulator/test-aws.sh <profile> <region>      # the adapter tests against real DynamoDB
 emulator/test.sh --test hierarchy            # the hierarchy import test (needs a local snapshot)
-cargo run --release --example scale -- path load 10000   # a local scale run (see docs/testing.md)
+cargo run --release --example scale -- load 10000   # a local scale run (see docs/testing.md)
 ```
 
 - [docs/testing.md](docs/testing.md): emulator setup, the shared test table, real DynamoDB runs and the hierarchy import test.
 - [docs/design.md](docs/design.md): the design decisions and their reasons.
 - [docs/storage-layout.md](docs/storage-layout.md): item kinds, key formats and what each write contains.
 - [docs/traversal.md](docs/traversal.md): the traversal language reference.
-- [docs/tree-index-proposal.md](docs/tree-index-proposal.md): why a tree can be indexed by path, and what the two index kinds cost, measured with `examples/scale.rs` on a local store (up to 1,000,000 vertices).
+- [docs/tree-index-proposal.md](docs/tree-index-proposal.md): why trees are indexed by path, and what it and the former closure index cost, measured with `examples/scale.rs` on a local store (up to 1,000,000 vertices).
