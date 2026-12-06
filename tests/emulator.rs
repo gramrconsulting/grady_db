@@ -2298,13 +2298,11 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     let m1 = path_under(&client, &table, "m1", "").await;
     assert_ne!(m1, north);
     assert_eq!(position(&client, &table, "acme").await.keys, None);
-    let acme_item = vertex_key(&v("acme"));
-    let raw = (client.get_item().table_name(&table))
-        .key("#pk", AttributeValue::S(acme_item.pk))
-        .key("#sk", AttributeValue::S(acme_item.sk))
-        .consistent_read(true)
-        .send();
-    assert!(!raw.await.unwrap().item.unwrap().contains_key("#nxt"));
+    assert!(
+        !raw_vertex(&client, &table, "acme")
+            .await
+            .contains_key("#nxt")
+    );
     assert_eq!(closure(&client, &table, "acme", None).await, [""; 0]);
     assert_eq!(
         place(&client, &table, "hall").await.ancestors,
@@ -2362,6 +2360,113 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         .unwrap();
     let m1 = path_of(&client, &table, "m1").await;
     path_under(&client, &table, "zeta", &m1).await;
+}
+
+/// `id`'s vertex item as stored, read strongly.
+async fn raw_vertex(client: &Client, table: &str, id: &str) -> HashMap<String, AttributeValue> {
+    let key = vertex_key(&v(id));
+    let raw = (client.get_item().table_name(table))
+        .key("#pk", AttributeValue::S(key.pk))
+        .key("#sk", AttributeValue::S(key.sk))
+        .consistent_read(true)
+        .send();
+    raw.await.unwrap().item.unwrap()
+}
+
+/// Attaches as the code before ULID components did: the child at the ordinal path `old`,
+/// written in place of the path the attach would give, and the parent's `#nxt` set to
+/// `next`, as that code counted its children.
+async fn attach_at_ordinal(client: &Client, table: &str, e: &Edge, old: &str, next: u64) {
+    let put = |mut w: EdgeWrite| {
+        for i in w.attach.iter_mut().filter_map(|a| a.index.as_mut()) {
+            i.keys.path = TreePath::parse(old).unwrap();
+        }
+        put_edge(client, table, w)
+    };
+    add_edge_indexed(
+        e,
+        &Properties::new(),
+        &org_tree(),
+        Some(&org_index()),
+        |keys| get_vertices(client, table, keys, Read::Strong),
+        |k| query_edges(client, table, k, Read::Strong),
+        put,
+        |w| reindex_edges(client, table, w),
+        ulid,
+    )
+    .await
+    .unwrap();
+    let parent = vertex_key(&e.source);
+    (client.update_item().table_name(table))
+        .key("#pk", AttributeValue::S(parent.pk))
+        .key("#sk", AttributeValue::S(parent.sk))
+        .update_expression("SET #nxt = :next")
+        .expression_attribute_names("#nxt", "#nxt")
+        .expression_attribute_values(":next", AttributeValue::N(next.to_string()))
+        .send()
+        .await
+        .unwrap();
+}
+
+/// Given acme over north at the ordinal path 10 and north over hall at 1010, written as the
+/// code before ULID components did, acme and north each with the #nxt counter it left
+/// When m1 is attached under north and zeta under hall now
+/// Then acme and north read as before; m1 and zeta get ULID components below the old paths;
+/// descendants and children from the GSIs hold old and new paths alike; north's #nxt is left
+/// as it was.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_tree_with_ordinal_paths_grows_with_ulid_components_in_dynamodb() {
+    let (client, table) = plant("path-ordinal").await;
+    attach_at_ordinal(&client, &table, &edge("acme", "has_site", "north"), "10", 1).await;
+    attach_at_ordinal(
+        &client,
+        &table,
+        &edge("north", "has_building", "hall"),
+        "1010",
+        1,
+    )
+    .await;
+    let read = |id| db_get_vertex(&client, &table, vertex_key(&v(id)), Read::Strong);
+    assert_eq!(read("acme").await.unwrap().unwrap().position.keys, None);
+    assert_eq!(path_of(&client, &table, "north").await, "10");
+
+    attach_path(&client, &table, &edge("north", "has_sensor", "m1"))
+        .await
+        .unwrap();
+    attach_path(&client, &table, &edge("hall", "has_company", "zeta"))
+        .await
+        .unwrap();
+    path_under(&client, &table, "m1", "10").await;
+    path_under(&client, &table, "zeta", "1010").await;
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_tree())
+        .path_index(org_index())
+        .build();
+    let ids = |ids: &[&str]| ids.iter().map(|id| v(id)).collect::<Vec<_>>();
+    let sorted = |found: Result<Vec<VertexId>, GraphError>| {
+        let mut found = found.unwrap();
+        found.sort();
+        found
+    };
+    let below =
+        async |id: &str| sorted(g.v_unchecked([ns(id)]).descendants("org", None).ids().await);
+    // A GSI lags its table on real DynamoDB.
+    let all = ids(&["hall", "m1", "north", "zeta"]);
+    assert_eventually(async || below("acme").await, all).await;
+    assert_eq!(below("north").await, ids(&["hall", "m1", "zeta"]));
+    let children = g
+        .v_unchecked([ns("north")])
+        .children("org", None)
+        .ids()
+        .await;
+    assert_eq!(sorted(children), ids(&["hall", "m1"]));
+    let next = raw_vertex(&client, &table, "north")
+        .await
+        .get("#nxt")
+        .cloned();
+    assert_eq!(next, Some(AttributeValue::N("1".into())));
 }
 
 /// Given acme over north (over hall), one index partition per child of a root, in DynamoDB,

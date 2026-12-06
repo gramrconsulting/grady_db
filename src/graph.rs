@@ -1508,6 +1508,61 @@ mod tests {
         assert_eq!(path_of(&g, "n37").await.len(), 999);
     }
 
+    /// Attaches `child` under `parent` as the code before ULID components did: at the ordinal
+    /// path `old`, written in place of the path the attach would give.
+    async fn attach_at_ordinal(g: &Graph, parent: &str, child: &str, old: &str) {
+        let put = |mut w: EdgeWrite| {
+            for i in w.attach.iter_mut().filter_map(|a| a.index.as_mut()) {
+                i.keys.path = TreePath::parse(old).unwrap();
+            }
+            (g.storage.put_edge)(w)
+        };
+        logic::add_edge_indexed(
+            &edge(parent, "has", child).unwrap(),
+            &Properties::new(),
+            &g.trees,
+            g.path_index.as_ref(),
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            put,
+            |w| (g.storage.reindex_edges)(w),
+            &g.storage.ulid,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Given a tree whose b and c were attached at the ordinal paths 10 and 1010 of the earlier
+    /// layout (taking the memory's ULIDs 0 and 1 all the same)
+    /// When d is attached under b and e under c now
+    /// Then d and e get ULID components below the old paths, and descendants and children read
+    /// old and new paths alike.
+    #[tokio::test]
+    async fn a_tree_with_ordinal_paths_grows_with_ulid_components() {
+        let g = pathed(0);
+        for id in ["a", "b", "c", "d", "e"] {
+            g.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        attach_at_ordinal(&g, "a", "b", "10").await;
+        attach_at_ordinal(&g, "b", "c", "1010").await;
+
+        for (parent, child) in [("b", "d"), ("c", "e")] {
+            g.add_edge(parent, "has", child, [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        assert_eq!(path_of(&g, "d").await, format!("10{}", path(&[2])));
+        assert_eq!(path_of(&g, "e").await, format!("1010{}", path(&[3])));
+        let below = |id| descendants_of(&g, id, None);
+        assert_eq!(below("a").await, [v("b"), v("c"), v("d"), v("e")]);
+        assert_eq!(below("b").await, [v("c"), v("d"), v("e")]);
+        assert_eq!(below("c").await, [v("e")]);
+        let children = g.v(["b"]).children("org", None).ids().await;
+        assert_eq!(names(children.unwrap()), ["c", "d"]);
+    }
+
     /// Two roots in "org": r over a (over c over e, and d) and b (over f); s over t. The
     /// vertices d, e and f are units, the others nodes.
     async fn forest(g: &Graph) {
