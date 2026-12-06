@@ -216,12 +216,12 @@ where
     if changed.is_empty() {
         return Ok(());
     }
-    // The vertex must stay deletable in one transaction: itself plus its index items.
+    // The vertex must stay deletable in one transaction; an update that shrinks it may pass.
     let held: usize = (properties.iter())
         .map(|(k, v)| index_items(indexes, id, k, v).len())
         .sum();
     let operations = 1 + held - delete.len() + put.len();
-    if operations > MAX_TRANSACTION {
+    if operations > MAX_TRANSACTION && put.len() > delete.len() {
         return Err(GraphError::TransactionTooLarge(operations));
     }
     let write = VertexUpdate {
@@ -2685,6 +2685,30 @@ mod tests {
 
         assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
         assert_eq!(writes.get(), 0);
+    }
+
+    /// Given alice with 51 both-indexed keys (102 index items, declared after she was added),
+    /// when one of them is removed, then the update is written, though 100 items remain.
+    #[tokio::test]
+    async fn an_update_that_shrinks_an_oversized_vertex_is_written() {
+        let store = Store::default();
+        let keys: Vec<String> = (0..51).map(|i| format!("k{i}")).collect();
+        let declared = |kind| -> Indexes { keys.iter().map(|k| (key(k), kind)).collect() };
+        let props: Vec<(&str, Value)> = keys.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+        store
+            .add_declared(
+                &vertex("alice", "person", &props),
+                &declared(IndexKind::Equality),
+            )
+            .await
+            .unwrap();
+
+        store
+            .update("alice", &[("k0", None)], &declared(IndexKind::Both))
+            .await
+            .unwrap();
+
+        assert!(!store.has_item("P#k0#I#1", "V#alice"));
     }
 
     /// Given 25 both-indexed keys, when all are changed, then the update may need
