@@ -3116,6 +3116,8 @@ mod tests {
                 Tree {
                     edges: Labels::prefix(Label::parse("has_").unwrap()),
                     parent: Parent::Source,
+                    partition_depth: 0,
+                    edge_labels: Labels::none(),
                 },
             ),
             (
@@ -3123,6 +3125,8 @@ mod tests {
                 Tree {
                     edges: Labels::from(Label::parse("sub_meter_of").unwrap()),
                     parent: Parent::Target,
+                    partition_depth: 0,
+                    edge_labels: Labels::none(),
                 },
             ),
         ])

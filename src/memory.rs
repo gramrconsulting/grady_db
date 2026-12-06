@@ -618,6 +618,8 @@ mod tests {
             Tree {
                 edges: down,
                 parent: Parent::Source,
+                partition_depth: 0,
+                edge_labels: Labels::none(),
             },
         )]);
         for id in ["root", "mid", "leaf"] {

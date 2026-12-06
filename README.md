@@ -263,7 +263,7 @@ use grady_db::memory::Memory;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let has = Labels::prefix(Label::parse("has_")?); // has_meter, has_sensor, ...
-    let tree = Tree { edges: has, parent: Parent::Source };
+    let tree = Tree { edges: has, parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
     let trees = Trees::from([(TreeName::parse("nodes")?, tree)]);
     let g = Graph::builder().storage(Memory::new().storage()).trees(trees).build();
     for (id, label) in [("site", "site"), ("meter", "meter"), ("sensor", "sensor")] {
@@ -303,7 +303,7 @@ use grady_db::memory::Memory;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nodes = TreeName::parse("nodes")?;
-    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source };
+    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
     let g = Graph::builder()
         .storage(Memory::new().storage())
         .trees(Trees::from([(nodes.clone(), tree)]))
@@ -347,7 +347,7 @@ use grady_db::memory::Memory;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let nodes = TreeName::parse("nodes")?;
-    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source };
+    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
     let g = Graph::builder()
         .storage(Memory::new().storage())
         .trees(Trees::from([(nodes.clone(), tree)]))

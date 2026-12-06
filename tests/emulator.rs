@@ -2037,6 +2037,8 @@ fn org_tree() -> Trees {
         Tree {
             edges,
             parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         },
     )])
 }
@@ -2452,6 +2454,8 @@ fn two_trees(client: &Client, table: &str, org_edge: &str) -> Graph {
     let tree_of = |label, parent| Tree {
         edges: Labels::from(Label::parse(label).unwrap()),
         parent,
+        partition_depth: 0,
+        edge_labels: Labels::none(),
     };
     let org_parent = if org_edge == "in" {
         Parent::Target
@@ -3364,6 +3368,8 @@ async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
     let tree = Tree {
         edges: Labels::from(part_of.clone()),
         parent: Parent::Target,
+        partition_depth: 0,
+        edge_labels: Labels::none(),
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
@@ -3422,6 +3428,8 @@ async fn re_adding_a_declared_edge_added_before_its_tree_is_refused_in_dynamodb(
     let tree = Tree {
         edges: Labels::from(part_of.clone()),
         parent: Parent::Target,
+        partition_depth: 0,
+        edge_labels: Labels::none(),
     };
     let storage = || dynamodb::storage(client.clone(), &table);
     let before = Graph::builder().storage(storage()).build();
@@ -4468,6 +4476,8 @@ async fn the_graph_handle_runs_over_the_table() {
             Tree {
                 edges: has,
                 parent: Parent::Source,
+                partition_depth: 0,
+                edge_labels: Labels::none(),
             },
         )]))
         .build();
@@ -4549,6 +4559,8 @@ async fn queries_run_in_spawned_tasks_over_the_table() {
     let tree = Tree {
         edges: Labels::from(Label::parse("has").unwrap()),
         parent: Parent::Source,
+        partition_depth: 0,
+        edge_labels: Labels::none(),
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client, table))

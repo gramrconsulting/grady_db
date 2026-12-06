@@ -141,6 +141,8 @@ fn trees() -> Trees {
             Tree {
                 edges: has,
                 parent: Parent::Source,
+                partition_depth: 0,
+                edge_labels: Labels::none(),
             },
         ),
         (
@@ -148,6 +150,8 @@ fn trees() -> Trees {
             Tree {
                 edges: Labels::from(label("sub_meter_of")),
                 parent: Parent::Target,
+                partition_depth: 0,
+                edge_labels: Labels::none(),
             },
         ),
     ])

@@ -1223,6 +1223,8 @@ mod tests {
                 Tree {
                     edges: has,
                     parent: Parent::Source,
+                    partition_depth: 0,
+                    edge_labels: Labels::none(),
                 },
             )]))
             .build();
@@ -1281,6 +1283,8 @@ mod tests {
         let org = Tree {
             edges: has,
             parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         Graph::builder()
             .storage(memory.storage())
@@ -2001,6 +2005,8 @@ mod tests {
         let org = Tree {
             edges: has,
             parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let g = Graph::builder()
             .storage(counted(&Memory::new(), &calls))
@@ -2054,6 +2060,8 @@ mod tests {
         let tree_of = |label, parent| Tree {
             edges: Labels::from(Label::parse(label).unwrap()),
             parent,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let index = |name, label| PathIndex {
             tree: tree(name),
@@ -2177,6 +2185,8 @@ mod tests {
         let tree_of = |label, parent| Tree {
             edges: Labels::from(Label::parse(label).unwrap()),
             parent,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let g = Graph::builder()
             .storage(Memory::new().storage())
@@ -2320,6 +2330,8 @@ mod tests {
         let in_edges = || Tree {
             edges: Labels::from(Label::parse("in").unwrap()),
             parent: Parent::Target,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let g = Graph::builder()
             .storage(memory.storage())
@@ -2452,6 +2464,8 @@ mod tests {
         let org = Tree {
             edges: Labels::from(Label::parse("has").unwrap()),
             parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let g = Graph::builder()
             .storage(counted(memory, calls))
@@ -3122,6 +3136,8 @@ mod tests {
         let part = Tree {
             edges: Labels::from(Label::parse("in").unwrap()),
             parent: Parent::Target,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let g = Graph::builder()
             .storage(Memory::new().storage())
@@ -3161,6 +3177,8 @@ mod tests {
         let part = Tree {
             edges: Labels::from(Label::parse("in").unwrap()),
             parent: Parent::Target,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let memory = Memory::new();
         let before = Graph::builder().storage(memory.storage()).build();
@@ -3411,6 +3429,8 @@ mod tests {
         let tree = Tree {
             edges: Labels::from(Label::parse("has").unwrap()),
             parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
         };
         let org = TreeName::parse("org").unwrap();
         Graph::builder()
@@ -3726,6 +3746,8 @@ mod tests {
                 Tree {
                     edges: has,
                     parent: Parent::Source,
+                    partition_depth: 0,
+                    edge_labels: Labels::none(),
                 },
             )]))
             .build();

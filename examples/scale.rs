@@ -335,6 +335,8 @@ fn graph(client: &Client, table: &str, layout: &str) -> Graph {
     let tree = Tree {
         edges: Labels::any_of([Label::parse(EDGE).unwrap()]),
         parent: Parent::Source,
+        partition_depth: 0,
+        edge_labels: Labels::none(),
     };
     let name = || TreeName::parse(TREE).unwrap();
     let graph = Graph::builder()

@@ -369,11 +369,17 @@ pub enum Parent {
 }
 
 /// A declared tree: the edges of these labels, the parent at the `parent` end. A vertex has at
-/// most one parent in a tree and there are no cycles: the tree is a forest.
+/// most one parent in a tree and there are no cycles: the tree is a forest. Each vertex
+/// `partition_depth` levels below a root shares an index partition with everything under it; 0
+/// is one partition per root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tree {
     pub edges: Labels,
     pub parent: Parent,
+    pub partition_depth: usize,
+    /// The edge labels whose out-edges are indexed by their source's path, so the edges of one
+    /// label from a whole subtree are one query; [`Labels::none`] for none.
+    pub edge_labels: Labels,
 }
 
 /// The caller's tree declaration: a plain value passed to each call, never stored.
