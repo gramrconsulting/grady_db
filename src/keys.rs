@@ -240,7 +240,8 @@ pub struct Stay {
 /// One atomic write: the vertex item at `key` is still at `revision` and was `born` as read
 /// (a re-added vertex restarts its revision, so the revision alone does not tell it apart); its
 /// properties in `changes` are set (`Some`) or removed (`None`), others stay, and its revision
-/// moves on; the `delete` index items go and the `put` ones come.
+/// moves on; the `delete` index items go and the `put` ones come. Each `membership` item still
+/// exists and gets the same changes to its copy of the properties.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VertexUpdate {
     pub key: Key,
@@ -249,6 +250,7 @@ pub struct VertexUpdate {
     pub changes: BTreeMap<String, Option<Value>>,
     pub delete: Vec<Key>,
     pub put: Vec<Key>,
+    pub membership: Vec<Key>,
 }
 
 /// One atomic write: the vertex item at `key` is still at `revision` and `born` as read, as

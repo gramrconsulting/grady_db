@@ -101,6 +101,9 @@ pub enum GraphError {
 
 /// The most operations DynamoDB allows in one transaction.
 const MAX_TRANSACTION: usize = 100;
+// shortcut: one tree a table is path-indexed, so a vertex has at most one membership item;
+// count the declared trees once every tree is.
+const MAX_MEMBERSHIPS: usize = 1;
 
 /// The most out-edges re-indexed in one transaction after an attach or detach, beside the
 /// check of their source.
@@ -163,6 +166,9 @@ where
 /// and failing with `StoreError::Missing` if the vertex is gone or `StoreError::Conflict` if its
 /// revision or creation stamp differ from the read. Only properties whose value changes get new index items.
 ///
+/// The write also carries the vertex's membership items, told by the read: its copies of the
+/// properties change with it.
+///
 /// An update that changes no value writes nothing. One that would leave the vertex with more
 /// than 99 index items is refused
 /// ([`GraphError::TransactionTooLarge`]), so it can still be deleted in one transaction.
@@ -183,13 +189,13 @@ where
     WF: Future<Output = Result<(), StoreError>>,
 {
     // An upper bound, known before the read: each changed key may delete and write one item
-    // per index kind declared, plus the vertex update.
+    // per index kind declared, plus the vertex update and its membership items.
     let kinds = |key| {
         indexes
             .get(key)
             .map_or(0, |k| k.equality() as usize + k.range() as usize)
     };
-    let operations = 1 + changes.keys().map(|key| 2 * kinds(key)).sum::<usize>();
+    let operations = 1 + MAX_MEMBERSHIPS + changes.keys().map(|key| 2 * kinds(key)).sum::<usize>();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
@@ -203,6 +209,14 @@ where
         return Err(GraphError::VertexMissing(id.clone()));
     };
     let (revision, born) = (record.revision, record.born.clone());
+    let membership = match &record.position.keys {
+        None => Vec::new(),
+        Some(keys) => {
+            let (tree, _) = head_of_subtree(&keys.subtree)
+                .ok_or_else(|| GraphError::CorruptVertex(id.clone()))?;
+            vec![membership_key(&tree, id)]
+        }
+    };
     let properties = parse_vertex(id, record)?.properties;
     let (mut delete, mut put, mut changed) = (Vec::new(), Vec::new(), BTreeMap::new());
     for (k, new) in changes {
@@ -232,6 +246,7 @@ where
         changes: changed,
         delete,
         put,
+        membership,
     };
     update_vertex_fn(write).await.map_err(|e| match e {
         StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
@@ -2572,8 +2587,8 @@ mod tests {
     }
 
     /// Given 25 both-indexed keys, when all are changed, then the update may need
-    /// 1 + 25 * 4 = 101 operations and is refused with no storage call; 49 equality-indexed
-    /// keys (1 + 49 * 2 = 99 operations) are allowed.
+    /// 1 + 1 + 25 * 4 = 102 operations (the vertex, a membership item, the index items) and is
+    /// refused with no storage call; 49 equality-indexed keys (1 + 1 + 49 * 2 = 100) are allowed.
     #[tokio::test]
     async fn an_update_that_may_exceed_one_transaction_is_refused() {
         let store = people();
@@ -2605,7 +2620,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(got, Err(GraphError::TransactionTooLarge(102)));
         assert_eq!(calls.get(), 0);
         store
             .update("alice", &set(49), &all(IndexKind::Equality, 49))

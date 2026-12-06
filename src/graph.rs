@@ -1539,6 +1539,36 @@ mod tests {
         assert_eq!(memory.items().get(&member), None);
     }
 
+    /// Given r and c in a path tree, c attached under r
+    /// When c and r are updated
+    /// Then c's write carries its membership item (V#c, T#org), r's none: r is a root.
+    #[tokio::test]
+    async fn an_update_carries_the_membership_items_of_the_vertex() {
+        let g = pathed(0);
+        grown(&g, &[("r", "c")]).await;
+        let named = BTreeMap::from([(key("name"), Some(Value::Str("N".into())))]);
+        for (id, expected) in [
+            (
+                "c",
+                vec![crate::keys::membership_key(&tree("org"), &v("c"))],
+            ),
+            ("r", vec![]),
+        ] {
+            logic::update_vertex(
+                &v(id),
+                &named,
+                &g.indexes,
+                |k| (g.storage.get_vertex)((k, Read::Strong)),
+                |w| {
+                    assert_eq!(w.membership, expected);
+                    (g.storage.update_vertex)(w)
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
     async fn revision_of(g: &Graph, id: &str) -> u64 {
         let key = crate::keys::vertex_key(&v(id));
         let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();

@@ -734,6 +734,7 @@ async fn a_stale_update_is_refused_by_the_adapter() {
             pk: format!("P#{}#I#50", key("age").as_str()),
             sk: format!("V#{}", v(id).as_str()),
         }],
+        membership: vec![],
     };
 
     assert_eq!(
@@ -786,6 +787,7 @@ async fn a_plain_update_is_refused_like_a_transaction() {
         changes: [(key("age").as_str().to_owned(), Some(Value::Int(50)))].into(),
         delete: vec![],
         put: vec![],
+        membership: vec![],
     };
 
     assert_eq!(
