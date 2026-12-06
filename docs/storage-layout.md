@@ -2,6 +2,8 @@
 
 Everything lives in one DynamoDB table with a string partition key `pk` and a string sort key `sk`. It has no secondary index, unless one tree is indexed by path: then three GSIs over the vertex items (see [The path-indexed tree](#the-path-indexed-tree)). A vertex is one item; an edge is two items, one in each end's partition; declared value indexes and declared trees add key-only items of their own. Every attribute the library owns has a reserved name (`domain::RESERVED`) or, per tree, holds `#`; every other attribute of a vertex or edge item is a property (property keys may be no reserved name and may not contain `#`). Every write that touches more than one item is a single DynamoDB transaction, so the items never disagree; the one exception is an attach or detach of a vertex with more declared out-edges than its transaction holds (below). The key formats are pure functions in `src/keys.rs`; only `src/dynamodb.rs` turns them into SDK calls.
 
+[one-graph.html](one-graph.html) draws one graph with the path index: an org chart in the table and its three GSIs, and which items each read and write touches. Open it in a browser.
+
 ## Items
 
 | Item | `pk` | `sk` | Attributes |

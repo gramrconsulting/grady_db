@@ -324,7 +324,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and `children` (`prnt`, `chld`). See [docs/storage-layout.md](docs/storage-layout.md).
+- The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and `children` (`prnt`, `chld`). See [docs/storage-layout.md](docs/storage-layout.md). [docs/one-graph.html](docs/one-graph.html) draws an example table and its GSIs.
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
 - An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 27 bytes a level, so about 37 levels.
 - `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
