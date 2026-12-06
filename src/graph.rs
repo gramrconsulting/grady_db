@@ -2159,6 +2159,56 @@ mod tests {
         assert_eq!(refused, Err(GraphError::NotEdgeIndexed(label("weight"))));
     }
 
+    /// The name m's membership item in `tree` holds, if it has one.
+    fn member_name(memory: &Memory, tree: &str, id: &str) -> Option<Value> {
+        use crate::memory::Item;
+        match memory
+            .items()
+            .get(&crate::keys::membership_key(&self::tree(tree), &v(id)))
+        {
+            Some(Item::Membership { properties, .. }) => properties.get("name").cloned(),
+            _ => None,
+        }
+    }
+
+    /// Given two path-indexed trees over shared vertices, m in both
+    /// When m's name is updated, then m is detached from site
+    /// Then the update rewrites both membership copies; the detach drops site's alone, so org
+    /// still finds m with its new name and site no longer does.
+    #[tokio::test]
+    async fn a_vertex_in_two_path_indexed_trees_keeps_both_memberships_in_step() {
+        let memory = Memory::new();
+        let g = two_trees(&memory).await;
+
+        g.update_vertex("m", [("name", Some(Value::from("meter m")))])
+            .await
+            .unwrap();
+        assert_eq!(
+            member_name(&memory, "org", "m"),
+            Some(Value::from("meter m"))
+        );
+        assert_eq!(
+            member_name(&memory, "site", "m"),
+            Some(Value::from("meter m"))
+        );
+
+        g.remove_edge("m", "in", "h").await.unwrap();
+        assert_eq!(member_name(&memory, "site", "m"), None);
+        assert_eq!(
+            member_name(&memory, "org", "m"),
+            Some(Value::from("meter m"))
+        );
+        assert_eq!(path_in(&g, "site", "m").await, None);
+        assert!(path_in(&g, "org", "m").await.is_some());
+        let named = g
+            .v_unchecked(["r"])
+            .descendants("org", "meter")
+            .values("name");
+        assert_eq!(named.await, Ok(vec![Value::from("meter m")]));
+        let site = g.v_unchecked(["h"]).descendants("site", None).ids().await;
+        assert_eq!(names(site.unwrap()), ["b"]);
+    }
+
     /// Given the forest in a path tree
     /// Then a step after an index read still finds each vertex's ancestors (the index holds
     /// none: the vertices are read for them), tree steps inside where and repeat bodies read
