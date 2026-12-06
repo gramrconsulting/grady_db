@@ -514,7 +514,10 @@ async fn import() -> Imported {
                     };
                     let edges = |k| query_edges(client, TABLE, k, keys::Read::Strong);
                     let reindex = |w| reindex_edges(client, TABLE, w);
-                    let next = |k| next_ordinal(client, TABLE, k);
+                    let next = |k| {
+                        bump(&writes.calls);
+                        next_ordinal(client, TABLE, k)
+                    };
                     let added =
                         add_edge_indexed(edge, props, trees, read, edges, write, reindex, next);
                     match added.await {
