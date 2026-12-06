@@ -7,6 +7,7 @@
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
+//! - Membership: pk = `V#<id>`, sk = `T#<tree>`, for a vertex attached in the path-indexed tree
 //! - An out-edge of a label the path index declares, from a source in the path-indexed tree,
 //!   also carries `lblx` = `E#<tree>#<head>#<edge label>` and `tpth` = the source's path
 //!
@@ -482,6 +483,14 @@ pub fn edge_key(direction: Direction, edge: &Edge) -> Key {
     }
 }
 
+/// The key of `vertex`'s membership item in `tree`: in its own partition, beside its edges.
+pub fn membership_key(tree: &TreeName, vertex: &VertexId) -> Key {
+    Key {
+        pk: partition(vertex),
+        sk: format!("T{SEP}{}", tree.as_str()),
+    }
+}
+
 /// Partition and sort-key prefix matching `vertex`'s edges in `direction`, of one label or all.
 pub fn edge_prefix(direction: Direction, vertex: &VertexId, label: Option<&Label>) -> Key {
     let t = tag(direction);
@@ -812,6 +821,22 @@ mod tests {
             let prefix = edge_prefix(direction, &alice, None);
             assert_eq!(vertex.pk, prefix.pk);
             assert!(!vertex.sk.starts_with(&prefix.sk));
+        }
+    }
+
+    /// Given alice in tree org, then her membership item is in her partition, apart from her
+    /// vertex item, and matches no edge prefix.
+    #[test]
+    fn the_membership_item_shares_the_vertex_partition_but_matches_no_edge_prefix() {
+        let alice = VertexId::parse("alice").unwrap();
+        let member = membership_key(&TreeName::parse("org").unwrap(), &alice);
+        assert_eq!(member, key("V#alice", "T#org"));
+        for direction in [Direction::Out, Direction::In] {
+            assert!(
+                !member
+                    .sk
+                    .starts_with(&edge_prefix(direction, &alice, None).sk)
+            );
         }
     }
 
