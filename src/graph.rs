@@ -1520,6 +1520,138 @@ mod tests {
         assert!(!memory.items().contains_key(&p));
     }
 
+    /// Adds `e` with `g`'s trees through logic, taking counts from `next`.
+    async fn attach_counted<O, OF>(g: &Graph, e: &Edge, next: O) -> Result<(), GraphError>
+    where
+        O: Fn((Key, String)) -> OF,
+        OF: std::future::Future<Output = Result<u64, StoreError>>,
+    {
+        logic::add_edge_indexed(
+            e,
+            &Properties::new(),
+            &g.trees,
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
+            next,
+        )
+        .await
+    }
+
+    /// A count that must not be taken.
+    fn no_count(_: (Key, String)) -> std::future::Ready<Result<u64, StoreError>> {
+        panic!("a refused attach takes no count")
+    }
+
+    /// Given c under a, d with a child e, and m in site under h0 (added with only site declared)
+    /// When c, d and a missing e2 are attached under b, and m in h in org and site (org first)
+    /// Then each is refused (TreeParentExists, TreeHasChildren, VertexMissing, TreeParentExists
+    /// in site) before
+    /// any count is taken; and a count refused as Conflict or Throttled is that error.
+    #[tokio::test]
+    async fn a_refused_attach_takes_no_count() {
+        let memory = Memory::new();
+        let g = pathed_over(&memory, 0);
+        grown(&g, &[("a", "c"), ("d", "e")]).await;
+        g.add_vertex("b", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let has = |child| edge("b", "has", child).unwrap();
+        let refused = attach_counted(&g, &has("c"), no_count).await;
+        assert_eq!(
+            refused,
+            Err(GraphError::TreeParentExists(tree("org"), v("c")))
+        );
+        let refused = attach_counted(&g, &has("d"), no_count).await;
+        assert_eq!(
+            refused,
+            Err(GraphError::TreeHasChildren(tree("org"), v("d")))
+        );
+        let failing = |e: StoreError| move |_| std::future::ready(Err(e.clone()));
+        let missing = attach_counted(&g, &has("e2"), no_count).await;
+        assert_eq!(missing, Err(GraphError::VertexMissing(v("e2"))));
+        g.add_vertex("f", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let conflict = attach_counted(&g, &has("f"), failing(StoreError::Conflict)).await;
+        assert_eq!(conflict, Err(GraphError::Conflict));
+        let throttled = attach_counted(&g, &has("f"), failing(StoreError::Throttled)).await;
+        assert_eq!(throttled, Err(GraphError::Throttled));
+        assert_eq!(position(&memory, "f").await, None);
+
+        let in_tree = || Tree {
+            edges: Labels::from(Label::parse("in").unwrap()),
+            parent: Parent::Target,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
+        };
+        let shared = Memory::new();
+        let over = |trees: Vec<&str>| {
+            let trees = trees.into_iter().map(|t| (tree(t), in_tree()));
+            Graph::builder()
+                .storage(shared.storage())
+                .trees(Trees::parse(trees).unwrap())
+                .build()
+        };
+        let (site, both) = (over(vec!["site"]), over(vec!["org", "site"]));
+        for id in ["m", "h", "h0"] {
+            site.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        site.add_edge("m", "in", "h0", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let refused = attach_counted(&both, &edge("m", "in", "h").unwrap(), no_count).await;
+        assert_eq!(
+            refused,
+            Err(GraphError::TreeParentExists(tree("site"), v("m")))
+        );
+    }
+
+    /// Given a chain of 511 first children (1,022 bytes) ending at n511, and one of 512 ending
+    /// at p512 (1,024 bytes)
+    /// When 36 children are attached under n511, and one under p512
+    /// Then the first 35 take 2-byte components (1,024 bytes) and the 36th, 3 bytes (210), is
+    /// PathTooLong(1025) after its count; the one under p512 is PathTooLong(1026) before any.
+    #[tokio::test]
+    async fn a_path_too_long_is_refused_by_its_counted_component() {
+        let g = pathed(0);
+        let none = [] as [(&str, Value); 0];
+        let chain = async |name: &str, levels: usize| {
+            let id = |i: usize| format!("{name}{i}");
+            g.add_vertex(id(0), "node", none.clone()).await.unwrap();
+            for i in 1..=levels {
+                g.add_vertex(id(i), "node", none.clone()).await.unwrap();
+                g.add_edge(id(i - 1), "has", id(i), none.clone())
+                    .await
+                    .unwrap();
+            }
+        };
+        chain("n", 511).await;
+        assert_eq!(path_of(&g, "n511").await.len(), 1022);
+        for i in 1..=36 {
+            let child = format!("k{i}");
+            g.add_vertex(child.as_str(), "node", none.clone())
+                .await
+                .unwrap();
+            let attached = g
+                .add_edge("n511", "has", child.as_str(), none.clone())
+                .await;
+            match i {
+                36 => assert_eq!(attached, Err(GraphError::PathTooLong(1025))),
+                _ => assert_eq!(attached, Ok(())),
+            }
+        }
+        assert_eq!(path_of(&g, "k35").await.len(), 1024);
+
+        chain("p", 512).await;
+        g.add_vertex("q", "node", none.clone()).await.unwrap();
+        let deep = attach_counted(&g, &edge("p512", "has", "q").unwrap(), no_count).await;
+        assert_eq!(deep, Err(GraphError::PathTooLong(1026)));
+    }
+
     /// Given p under r, and an attach of c under p computed from a read
     /// When p is detached and attached under r again after that read (same ancestors, a new path)
     /// Then the attach of c conflicts: its path would start with the path p no longer has.
