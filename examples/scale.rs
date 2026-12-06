@@ -1,8 +1,8 @@
-//! Loads one seeded synthetic tree into a local store with the tree indexed one of two ways,
-//! closure items or path (docs/tree-index-proposal.md), and measures what loading and reading
-//! it costs through the library.
+//! Loads one seeded synthetic tree into a local store with the tree indexed by path
+//! (docs/tree-index-proposal.md), and measures what loading and reading it costs through the
+//! library.
 //!
-//! AWS_ENDPOINT_URL=... cargo run --release --example scale -- <closure|path> <load|read> <vertices>
+//! AWS_ENDPOINT_URL=... cargo run --release --example scale -- <load|read> <vertices>
 //! Local only: the AWS Emulator (https://127.0.0.1) or DynamoDB Local (http://127.0.0.1); any
 //! other endpoint is refused. Wall-clock times are the local store's, not DynamoDB's.
 
@@ -183,7 +183,7 @@ fn row(layout: &str, what: &str, items: usize, from: Spent) {
     );
 }
 
-// ---- The tree: seeded, the same for both layouts ----
+// ---- The tree: seeded ----
 
 struct Node {
     id: String,
@@ -321,7 +321,7 @@ const WORKERS: usize = 64;
 const EDGE: &str = "has";
 const TREE: &str = "t";
 
-// ---- The two layouts: the tree as closure items, or indexed by path ----
+// ---- The layout: the tree indexed by path ----
 
 /// Path layout: one index partition per grandchild of the root.
 const PARTITION_DEPTH: usize = 2;
@@ -331,7 +331,7 @@ const INDEXES: [(&str, &str, &str); 3] = [
     ("children", "prnt", "chld"),
 ];
 
-fn graph(client: &Client, table: &str, layout: &str) -> Graph {
+fn graph(client: &Client, table: &str) -> Graph {
     let tree = Tree {
         edges: Labels::any_of([Label::parse(EDGE).unwrap()]),
         parent: Parent::Source,
@@ -339,13 +339,10 @@ fn graph(client: &Client, table: &str, layout: &str) -> Graph {
         edge_labels: Labels::none(),
     };
     let name = || TreeName::parse(TREE).unwrap();
-    let graph = Graph::builder()
+    Graph::builder()
         .storage(grady_db::dynamodb::storage(client.clone(), table))
-        .trees(Trees::parse([(name(), tree)]).unwrap());
-    match layout {
-        "path" => graph.build(),
-        _ => graph.build(),
-    }
+        .trees(Trees::parse([(name(), tree)]).unwrap())
+        .build()
 }
 
 /// Filler text of SCALE_PAD bytes for every vertex (default none), to size the properties.
@@ -523,11 +520,8 @@ async fn local_client() -> Client {
 #[tokio::main(flavor = "multi_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [layout, phase, n] = [0, 1, 2].map(|i| {
-        args.get(i)
-            .expect("<closure|path> <load|read> <vertices>")
-            .as_str()
-    });
+    let [phase, n] = [0, 1].map(|i| args.get(i).expect("<load|read> <vertices>").as_str());
+    let layout = "path";
     let n: usize = n.parse().unwrap();
     let base = local_client().await;
     let client = Client::from_conf(base.config().to_builder().interceptor(Meter).build());
@@ -536,7 +530,7 @@ async fn main() {
     let deepest = nodes.iter().map(|n| n.depth).max().unwrap();
     let tenants = (n / 10_000).max(3);
     println!("tree | {n} vertices, deepest {deepest}, {tenants} tenants");
-    let g = Arc::new(graph(&client, &table, layout));
+    let g = Arc::new(graph(&client, &table));
 
     if phase == "load" {
         create_table(&client, &table).await;
@@ -590,10 +584,7 @@ async fn main() {
         }
         let wanted = children_of(&nodes, top);
         let from = now();
-        let found = match layout {
-            "path" => g.v_unchecked([id]).children(TREE, None).vertices().await,
-            _ => g.v_unchecked([id]).out(EDGE).vertices().await,
-        };
+        let found = g.v_unchecked([id]).children(TREE, None).vertices().await;
         let found = ids(found.unwrap());
         row(layout, &format!("children of {what}"), found.len(), from);
         assert!(
