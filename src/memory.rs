@@ -9,8 +9,8 @@ use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys,
-    IndexQuery, Indexed, Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, VertexDelete,
-    VertexUpdate, VertexWrite,
+    IndexQuery, Indexed, Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, Ulid,
+    VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -20,7 +20,7 @@ use crate::logic::StoreError;
 // shortcut: one lock for all items and no paging, so it scales to test graphs only; use the
 // emulator for anything bigger.
 #[derive(Debug, Clone, Default)]
-pub struct Memory(Arc<Mutex<BTreeMap<Key, Item>>>);
+pub struct Memory(Arc<Mutex<BTreeMap<Key, Item>>>, Arc<AtomicU64>);
 
 // Test-sized stores: a vertex item's size does not matter here.
 
@@ -56,6 +56,10 @@ impl Memory {
             .update_edge(self.port(Self::update_edge))
             .delete_edge(self.port(Self::delete_edge))
             .reindex_edges(self.port(Self::reindex_edges))
+            .ulid({
+                let memory = self.clone();
+                move || memory.ulid()
+            })
             .build()
     }
 
@@ -65,6 +69,11 @@ impl Memory {
     ) -> impl Fn(In) -> Stored<Out> + Send + Sync + 'static {
         let memory = self.clone();
         move |input| Box::pin(ready(op(&memory, input)))
+    }
+
+    /// The ULIDs 0, 1, 2, ... in the order asked for, so tests can tell the paths they get.
+    fn ulid(&self) -> Ulid {
+        Ulid::new(0, self.1.fetch_add(1, Ordering::Relaxed).into())
     }
 
     fn items(&self) -> MutexGuard<'_, BTreeMap<Key, Item>> {
@@ -474,6 +483,15 @@ mod tests {
         .unwrap();
         found.sort();
         found
+    }
+
+    /// Given two memories
+    /// Then each gives the ULIDs 0, 1, 2, ... in turn, apart from the other.
+    #[test]
+    fn a_memory_counts_its_ulids() {
+        let (one, two) = (Memory::new().storage(), Memory::new().storage());
+        let counted = [(one.ulid)(), (one.ulid)(), (two.ulid)(), (one.ulid)()];
+        assert_eq!(counted, [0, 1, 0, 2].map(|n| Ulid::new(0, n)));
     }
 
     /// Given a vertex added with "name" declared for equality, when it is added again, then it is

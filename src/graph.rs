@@ -14,7 +14,7 @@ use crate::domain::{
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange,
-    Read, Record, TreePath, VertexDelete, VertexUpdate, VertexWrite,
+    Read, Record, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
 use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
@@ -78,6 +78,9 @@ pub struct Storage {
     /// Re-indexes out-edges of a vertex that has not moved since (`dynamodb::reindex_edges`).
     #[builder(setter(transform = |f: impl Fn(EdgeReindex) -> Stored<()> + Send + Sync + 'static| Box::new(f) as Port<EdgeReindex, ()>))]
     pub reindex_edges: Port<EdgeReindex, ()>,
+    /// A new ULID, a child's path component in the path-indexed tree (`dynamodb::ulid`).
+    #[builder(setter(transform = |f: impl Fn() -> Ulid + Send + Sync + 'static| Box::new(f) as Box<dyn Fn() -> Ulid + Send + Sync>))]
+    pub ulid: Box<dyn Fn() -> Ulid + Send + Sync>,
 }
 
 /// A plain argument: text, a Rust literal or an already parsed value, parsed when it is used.
@@ -1160,6 +1163,8 @@ mod tests {
                     port(w)
                 })
             },
+            // Not a storage call: it reads nothing.
+            ulid: s.ulid,
         }
     }
 

@@ -21,7 +21,7 @@ use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
     IndexItem, IndexKeys, IndexQuery, IndexedEdge, Key, KeyRange, Place, Position, Read, Record,
-    Stay, TreeIndex, TreePath, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
+    Stay, TreeIndex, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
     ancestors_from_list,
 };
 use crate::logic::StoreError;
@@ -71,6 +71,7 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         .update_edge(port!(update_edge))
         .delete_edge(port!(delete_edge))
         .reindex_edges(port!(reindex_edges))
+        .ulid(ulid)
         .build()
 }
 
@@ -160,6 +161,14 @@ fn stamp() -> String {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let nanos = since.map_or(0, |d| d.as_nanos());
     format!("{nanos:x}-{:016x}", RandomState::new().hash_one(()))
+}
+
+/// A ULID no other path component gets: the time and 80 random bits.
+pub fn ulid() -> Ulid {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let millis = since.map_or(0, |d| d.as_millis() as u64);
+    let random = |part: u8| u128::from(RandomState::new().hash_one(part));
+    Ulid::new(millis, random(0) << 64 | random(1))
 }
 
 /// The value placeholder of a grady attribute: its name without the `#`.
@@ -1163,6 +1172,28 @@ where
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Given two ULIDs made one after the other
+    /// Then they differ, and each starts with the time in milliseconds at which it was made.
+    #[test]
+    fn each_ulid_differs_and_starts_with_the_time() {
+        let millis = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        let (before, a, b, after) = (millis(), ulid(), ulid(), millis());
+        assert_ne!(a, b);
+        for u in [a, b] {
+            let time = &u.to_string()[..10];
+            let at = |m| Ulid::new(m, 0).to_string()[..10].to_owned();
+            assert!(
+                at(before).as_str() <= time && time <= at(after).as_str(),
+                "{u}"
+            );
+        }
+    }
 
     /// Given a list holding a map, a float and an empty list, and a map holding a list, then
     /// they are stored as DynamoDB lists and maps and read back equal.
