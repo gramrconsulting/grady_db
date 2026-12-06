@@ -955,6 +955,45 @@ async fn a_vertex_item_of_an_earlier_layout_reads_as_malformed() {
     assert!(malformed(got.map(|_| None)));
 }
 
+/// Given alice (no index items, so deleted without a transaction) knows bob, when she is
+/// deleted, then it is refused as having edges; once the edge is removed she is deleted, and a
+/// delete of a vertex that does not exist is refused as missing.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_plain_delete_is_refused_like_a_transaction() {
+    let (client, table) = people("plain-delete").await;
+    let knows = edge("alice", "knows", "bob");
+    add(&client, &table, &knows).await.unwrap();
+    let delete = async |id: &str| {
+        let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+        let none = Indexes::new();
+        delete_vertex(&v(id), &none, get, |w| db_delete_vertex(&client, &table, w)).await
+    };
+
+    assert_eq!(
+        delete("alice").await,
+        Err(GraphError::VertexHasEdges(v("alice")))
+    );
+    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
+    remove_edge(&knows, &Trees::new(), get, |w| {
+        delete_edge(&client, &table, w)
+    })
+    .await
+    .unwrap();
+    delete("alice").await.unwrap();
+    assert_eq!(read_v(&client, &table, "alice").await, None);
+    let missing = VertexDelete {
+        key: vertex_key(&v("zed")),
+        revision: 0,
+        born: String::new(),
+        index: vec![],
+    };
+    assert_eq!(
+        db_delete_vertex(&client, &table, missing).await,
+        Err(StoreError::Missing(vertex_key(&v("zed"))))
+    );
+}
+
 /// Given alice (age 42, name Al, both indexed) knows bob in DynamoDB, when she is deleted,
 /// then it is refused; once the edge is removed she is deleted, index starts no longer find her,
 /// and an edge to her is refused.

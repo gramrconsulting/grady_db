@@ -9,6 +9,7 @@ use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::config::AsyncSleep;
 use aws_sdk_dynamodb::error::DisplayErrorContext;
 use aws_sdk_dynamodb::error::ProvideErrorMetadata;
+use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
 use aws_sdk_dynamodb::operation::query::builders::QueryFluentBuilder;
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
@@ -136,6 +137,28 @@ async fn update_alone(client: &Client, u: Update) -> Result<(), Refusal> {
         .await;
     sent.map(|_| ()).map_err(|e| match e.into_service_error() {
         UpdateItemError::ConditionalCheckFailedException(c) => {
+            Refusal::Condition(0, found(c.item()))
+        }
+        e => Refusal::Store(alone(e)),
+    })
+}
+
+/// One delete sent alone, as [`update_alone`].
+async fn delete_alone(client: &Client, d: Delete) -> Result<(), Refusal> {
+    let sent = client
+        .delete_item()
+        .table_name(d.table_name())
+        .set_key(Some(d.key().clone()))
+        .set_condition_expression(d.condition_expression().map(Into::into))
+        .set_expression_attribute_names(d.expression_attribute_names().cloned())
+        .set_expression_attribute_values(d.expression_attribute_values().cloned())
+        .set_return_values_on_condition_check_failure(
+            d.return_values_on_condition_check_failure().cloned(),
+        )
+        .send()
+        .await;
+    sent.map(|_| ()).map_err(|e| match e.into_service_error() {
+        DeleteItemError::ConditionalCheckFailedException(c) => {
             Refusal::Condition(0, found(c.item()))
         }
         e => Refusal::Store(alone(e)),
@@ -1008,7 +1031,8 @@ pub async fn update_vertex(
     })
 }
 
-/// Deletes a vertex item and its index items in one transaction. Nothing is written when it is
+/// Deletes a vertex item and its index items in one transaction (a plain delete when it has
+/// none). Nothing is written when it is
 /// refused: `Missing` if the vertex is gone, `Conflict` if its revision or creation stamp differ
 /// from the write's, else `HasEdges` if it counts edge items.
 pub async fn delete_vertex(
@@ -1033,12 +1057,18 @@ pub async fn delete_vertex(
         .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
         .build()
         .map_err(other)?;
-    let mut items = vec![TransactWriteItem::builder().delete(delete).build()];
+    let mut items = Vec::new();
     for key in write.index {
         items.push(delete_key(table, key)?);
     }
+    let sent = if items.is_empty() {
+        delete_alone(client, delete).await
+    } else {
+        items.insert(0, TransactWriteItem::builder().delete(delete).build());
+        transact(client, items).await
+    };
     // Only the vertex delete has a condition; the item it found tells which part failed.
-    transact(client, items).await.map_err(|r| match r {
+    sent.map_err(|r| match r {
         Refusal::Condition(_, None) => StoreError::Missing(write.key),
         Refusal::Condition(_, Some(old))
             if old.get(REVISION) != Some(&revision) || old.get(BORN) != Some(&born) =>
