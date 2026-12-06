@@ -24,9 +24,8 @@ use grady_db::dynamodb::{
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
     EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexKeys, IndexQuery, Key, Place, Read,
-    TreeIndex, TreePath, VertexDelete, VertexUpdate, children_partition, closure_prefix, edge_key,
-    edge_partition, edge_prefix, escape, label_partition, membership_key, range_key,
-    subtree_partition, vertex_key,
+    TreeIndex, TreePath, VertexDelete, VertexUpdate, children_partition, edge_key, edge_partition,
+    edge_prefix, escape, label_partition, membership_key, range_key, subtree_partition, vertex_key,
 };
 use grady_db::logic::{
     GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
@@ -215,17 +214,11 @@ async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<Ver
     let query = |k| query_prefix(client, table, k, Read::Strong);
     let range = |r| query_range(client, table, r, Read::Strong);
     let edge_items = |keys| get_edges(client, table, keys, Read::Strong);
-    let mut found = ids(
-        traversal,
-        edges,
-        get,
-        edge_items,
-        query,
-        traversal::no_tree_index,
-        range,
-    )
-    .await
-    .unwrap();
+    let index = |q| query_index(client, table, q);
+    let traversal = traversal.clone().indexed(&PathIndexes::from(&org_tree()));
+    let mut found = ids(&traversal, edges, get, edge_items, query, index, range)
+        .await
+        .unwrap();
     found.sort();
     found
 }
@@ -2048,9 +2041,56 @@ async fn attach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError
     unthrottled(async || {
         let read = |keys| get_vertices(client, table, keys, Read::Strong);
         let write = |w| put_edge(client, table, w);
-        add_edge(e, &Properties::new(), &org_tree(), read, write).await
+        attach_planned(client, table, e, read, write).await
     })
     .await
+}
+
+/// Adds `e` with the org tree declared, reading the ends with `read` and writing with `write`,
+/// so a test can act between the read and the write.
+async fn attach_planned<G, GF, F, Fut>(
+    client: &Client,
+    table: &str,
+    e: &Edge,
+    read: G,
+    write: F,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, grady_db::keys::Record)>, StoreError>>,
+    F: FnOnce(EdgeWrite) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
+    let trees = org_tree();
+    let edges = |k| query_edges(client, table, k, Read::Strong);
+    let reindex = |w| reindex_edges(client, table, w);
+    let props = Properties::new();
+    let indexes = PathIndexes::from(&trees);
+    add_edge_indexed(
+        e, &props, &trees, &indexes, read, edges, write, reindex, ulid,
+    )
+    .await
+}
+
+/// Removes `e` as [`attach_planned`] adds one.
+async fn detach_planned<G, GF, F, Fut>(
+    client: &Client,
+    table: &str,
+    e: &Edge,
+    read: G,
+    write: F,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, grady_db::keys::Record)>, StoreError>>,
+    F: FnOnce(grady_db::keys::EdgeDelete) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
+    let trees = org_tree();
+    let edges = |k| query_edges(client, table, k, Read::Strong);
+    let reindex = |w| reindex_edges(client, table, w);
+    let indexes = PathIndexes::from(&trees);
+    remove_edge_indexed(e, &trees, &indexes, read, edges, write, reindex).await
 }
 
 /// The shared table, holding this test's company acme and zeta, site north, building hall
@@ -2084,21 +2124,22 @@ async fn place(client: &Client, table: &str, id: &str) -> Place {
         .unwrap_or_default()
 }
 
-/// The sort keys of `ancestor`'s closure items in org, of one label or all, as read.
-async fn closure(client: &Client, table: &str, ancestor: &str, label: Option<&str>) -> Vec<String> {
-    let label = label.map(|l| Label::parse(l).unwrap());
-    let prefix = closure_prefix(&org(), &v(ancestor), label.as_ref());
-    let found = query_prefix(client, table, prefix, Read::Strong)
-        .await
-        .unwrap();
-    found.into_iter().map(|k| k.sk).collect()
+/// The label on `id`'s membership item in org, if it has one.
+async fn member(client: &Client, table: &str, id: &str) -> Option<String> {
+    let item = member_item(client, table, "org", id).await?;
+    Some(item["lbl"].as_s().unwrap().clone())
+}
+
+/// The ancestors and child count in org stored on `id`'s vertex item.
+async fn spot(client: &Client, table: &str, id: &str) -> (Vec<String>, u64) {
+    let place = place(client, table, id).await;
+    (place.ancestors, place.children)
 }
 
 /// Given acme, north, hall and m1 in DynamoDB, when acme has_site north, north has_building
 /// hall and hall has_sensor m1 are added with the org tree declared, then each vertex item
-/// holds its ancestors and child count, acme's closure partition its three descendants, and
-/// a label prefix exactly those of the label; attaching north again, under zeta, is refused
-/// and writes nothing.
+/// holds its ancestors and child count, and each child a membership item with its label;
+/// attaching north again, under zeta, is refused and writes nothing.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn attaching_writes_the_tree_state_in_the_edge_transaction() {
@@ -2113,40 +2154,38 @@ async fn attaching_writes_the_tree_state_in_the_edge_transaction() {
             .unwrap();
     }
 
-    let place_of = |ancestors: &[&str], children| Place {
-        ancestors: ancestors.iter().map(|a| ns(a)).collect(),
-        children,
-        path: None,
+    let place_of = |ancestors: &[&str], children| {
+        (
+            ancestors.iter().map(|a| ns(a)).collect::<Vec<_>>(),
+            children,
+        )
     };
-    assert_eq!(place(&client, &table, "acme").await, place_of(&[], 1));
+    assert_eq!(spot(&client, &table, "acme").await, place_of(&[], 1));
+    assert_eq!(spot(&client, &table, "north").await, place_of(&["acme"], 1));
     assert_eq!(
-        place(&client, &table, "north").await,
-        place_of(&["acme"], 1)
-    );
-    assert_eq!(
-        place(&client, &table, "m1").await,
+        spot(&client, &table, "m1").await,
         place_of(&["acme", "north", "hall"], 0)
     );
-    let sk = |label: &str, depth: &str, id: &str| format!("{label}#{depth}#{}", ns(id));
-    assert_eq!(
-        closure(&client, &table, "acme", None).await,
-        [
-            sk("building", "002", "hall"),
-            sk("sensor", "003", "m1"),
-            sk("site", "001", "north")
-        ]
-    );
-    assert_eq!(
-        closure(&client, &table, "north", Some("sensor")).await,
-        [sk("sensor", "002", "m1")]
-    );
+    let labels = [
+        ("acme", None),
+        ("north", Some("site")),
+        ("hall", Some("building")),
+        ("m1", Some("sensor")),
+    ];
+    for (id, label) in labels {
+        assert_eq!(member(&client, &table, id).await.as_deref(), label, "{id}");
+    }
 
-    let before = closure(&client, &table, "zeta", None).await;
+    let before = place(&client, &table, "north").await;
     assert_eq!(
         attach(&client, &table, &edge("zeta", "has_site", "north")).await,
         Err(GraphError::TreeParentExists(org(), v("north")))
     );
-    assert_eq!(closure(&client, &table, "zeta", None).await, before);
+    assert_eq!(place(&client, &table, "north").await, before);
+    assert_eq!(
+        member(&client, &table, "north").await.as_deref(),
+        Some("site")
+    );
     assert_eq!(
         read(&client, &table, Direction::Out, "zeta", None).await,
         vec![]
@@ -2176,7 +2215,7 @@ async fn an_attach_is_refused_for_a_child_with_children_or_a_stale_read() {
         put_edge(&client, &table, w).await
     };
     let stale = edge("zeta", "has_sensor", "m1");
-    let found = add_edge(&stale, &Properties::new(), &org_tree(), get, write).await;
+    let found = attach_planned(&client, &table, &stale, get, write).await;
     assert_eq!(found, Err(GraphError::Conflict));
     assert_eq!(place(&client, &table, "zeta").await, Place::default());
     assert_eq!(
@@ -2188,7 +2227,7 @@ async fn an_attach_is_refused_for_a_child_with_children_or_a_stale_read() {
 /// Given hall has_sensor m1 added without the org tree in DynamoDB, read for a removal with org
 /// declared (m1 not in the tree), when the edge is removed and attached again before the
 /// write reaches the adapter, then it is refused as a conflict and writes nothing: m1 stays
-/// under hall with its edge and closure item.
+/// under hall with its edge and membership item.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_removal_of_an_edge_attached_since_the_read_is_refused() {
@@ -2202,18 +2241,13 @@ async fn a_removal_of_an_edge_attached_since_the_read_is_refused() {
         attach(&client, &table, &sensor).await.unwrap();
         delete_edge(&client, &table, w).await
     };
-    let found = remove_edge(&sensor, &org_tree(), get, write).await;
+    let found = detach_planned(&client, &table, &sensor, get, write).await;
     assert_eq!(found, Err(GraphError::Conflict));
-    let under_hall = Place {
-        ancestors: vec![ns("hall")],
-        children: 0,
-        path: None,
-    };
-    assert_eq!(place(&client, &table, "m1").await, under_hall);
+    assert_eq!(spot(&client, &table, "m1").await, (vec![ns("hall")], 0));
     assert_eq!(place(&client, &table, "hall").await.children, 1);
     assert_eq!(
-        closure(&client, &table, "hall", None).await,
-        [format!("sensor#001#{}", ns("m1"))]
+        member(&client, &table, "m1").await.as_deref(),
+        Some("sensor")
     );
     assert_eq!(
         read(&client, &table, Direction::Out, "hall", None).await,
@@ -2247,13 +2281,10 @@ async fn a_tree_write_whose_child_was_added_again_with_another_label_is_refused(
         again("north", "building").await;
         put_edge(&client, &table, w).await
     };
-    let found = add_edge(&site, &Properties::new(), &org_tree(), get, write).await;
+    let found = attach_planned(&client, &table, &site, get, write).await;
     assert_eq!(found, Err(GraphError::Conflict));
     assert_eq!(place(&client, &table, "north").await, Place::default());
-    assert_eq!(
-        closure(&client, &table, "acme", None).await,
-        Vec::<String>::new()
-    );
+    assert_eq!(member(&client, &table, "north").await, None);
 
     let sensor = edge("hall", "has_sensor", "m1");
     attach(&client, &table, &sensor).await.unwrap();
@@ -2263,34 +2294,11 @@ async fn a_tree_write_whose_child_was_added_again_with_another_label_is_refused(
         attach(&client, &table, &sensor).await.unwrap();
         delete_edge(&client, &table, w).await
     };
-    let found = remove_edge(&sensor, &org_tree(), get, write).await;
+    let found = detach_planned(&client, &table, &sensor, get, write).await;
     assert_eq!(found, Err(GraphError::Conflict));
     assert_eq!(
-        closure(&client, &table, "hall", None).await,
-        [format!("meter#001#{}", ns("m1"))]
-    );
-}
-
-/// Given a chain c0 has_ c1 has_ ... c95 in DynamoDB, when c96 is attached under c95, then
-/// its transaction of exactly 100 operations is written; c97 under c96 is refused.
-#[tokio::test]
-#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
-async fn an_attach_of_100_operations_is_written() {
-    let (client, table) = shared_table("attach-deep").await;
-    for i in 0..=97 {
-        add_v(&client, &table, &vertex(&format!("c{i}"), "node", &[]))
-            .await
-            .unwrap();
-    }
-    for i in 1..=96 {
-        let e = edge(&format!("c{}", i - 1), "has_", &format!("c{i}"));
-        attach(&client, &table, &e).await.unwrap();
-    }
-    assert_eq!(place(&client, &table, "c96").await.ancestors.len(), 96);
-    assert_eq!(closure(&client, &table, "c0", None).await.len(), 96);
-    assert_eq!(
-        attach(&client, &table, &edge("c96", "has_", "c97")).await,
-        Err(GraphError::TransactionTooLarge(101))
+        member(&client, &table, "m1").await.as_deref(),
+        Some("meter")
     );
 }
 
@@ -2720,7 +2728,7 @@ async fn position(client: &Client, table: &str, id: &str) -> Option<IndexKeys> {
 /// When acme has_site north, north has_building hall and acme has_sensor m1 are added
 /// Then each child's membership item holds its index keys, its path (one ULID component a
 /// level) also on its vertex item, acme no
-/// #nxt, and no closure item is written; detached, m1 holds no index key; an attach under acme
+/// #nxt; detached, m1 holds no index key; an attach under acme
 /// computed before m1 was detached and attached again succeeds, as siblings do not conflict; an
 /// attach under m1 computed before m1 moved conflicts and writes nothing.
 #[tokio::test]
@@ -2779,7 +2787,6 @@ async fn a_path_tree_keeps_its_index_keys_on_the_membership_items() {
             .await
             .contains_key("#nxt")
     );
-    assert_eq!(closure(&client, &table, "acme", None).await, [""; 0]);
     assert_eq!(
         place(&client, &table, "hall").await.ancestors,
         [ns("acme"), ns("north")]
@@ -3916,15 +3923,15 @@ async fn detach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError
     unthrottled(async || {
         let read = |keys| get_vertices(client, table, keys, Read::Strong);
         let write = |w| delete_edge(client, table, w);
-        remove_edge(e, &org_tree(), read, write).await
+        detach_planned(client, table, e, read, write).await
     })
     .await
 }
 
 /// Given acme has_site north, north has_building hall and hall has_sensor m1 in DynamoDB, when
 /// north has_building hall is removed, then it is refused (hall has children); when hall
-/// has_sensor m1 is removed, then m1 has no ancestors, hall no child and no closure item names
-/// m1; m1 then attaches under zeta, and with every tree edge removed m1 can be deleted.
+/// has_sensor m1 is removed, then m1 has no ancestors, hall no child and m1 no membership
+/// item; m1 then attaches under zeta, and with every tree edge removed m1 can be deleted.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn detaching_a_leaf_removes_its_tree_state() {
@@ -3946,21 +3953,22 @@ async fn detaching_a_leaf_removes_its_tree_state() {
 
     assert_eq!(place(&client, &table, "m1").await, Place::default());
     assert_eq!(place(&client, &table, "hall").await.children, 0);
-    let sk = |label: &str, depth: &str, id: &str| format!("{label}#{depth}#{}", ns(id));
     assert_eq!(
-        closure(&client, &table, "acme", None).await,
-        [sk("building", "002", "hall"), sk("site", "001", "north")]
+        member(&client, &table, "hall").await.as_deref(),
+        Some("building")
     );
     assert_eq!(
-        closure(&client, &table, "hall", None).await,
-        Vec::<String>::new()
+        member(&client, &table, "north").await.as_deref(),
+        Some("site")
     );
+    assert_eq!(member(&client, &table, "m1").await, None);
 
     let elsewhere = edge("zeta", "has_sensor", "m1");
     attach(&client, &table, &elsewhere).await.unwrap();
+    assert_eq!(spot(&client, &table, "m1").await, (vec![ns("zeta")], 0));
     assert_eq!(
-        closure(&client, &table, "zeta", None).await,
-        [sk("sensor", "001", "m1")]
+        member(&client, &table, "m1").await.as_deref(),
+        Some("sensor")
     );
     detach(&client, &table, &elsewhere).await.unwrap();
     let delete = |k| db_delete_vertex(&client, &table, k);
@@ -3968,10 +3976,7 @@ async fn detaching_a_leaf_removes_its_tree_state() {
     delete_vertex(&v("m1"), &Indexes::new(), get, delete)
         .await
         .unwrap();
-    assert_eq!(
-        closure(&client, &table, "zeta", None).await,
-        Vec::<String>::new()
-    );
+    assert_eq!(member(&client, &table, "m1").await, None);
 }
 
 /// Given acme has_site north, north has_building hall and hall has_sensor m1 in DynamoDB, when
@@ -4038,27 +4043,27 @@ async fn descendants_beyond_one_query_page_are_all_read() {
             let link = edge("hub", "has_sensor", id);
             retrying(|| add_v(&client, &table, &sensor)).await?;
             // Attaches to one hub update its child count, so concurrent ones may conflict, and
-            // their closure items share the hub's partition, which real DynamoDB throttles.
+            // their membership items share the hub's index partition, which real DynamoDB throttles.
             retrying(|| attach(&client, &table, &link)).await
         })
         .buffer_unordered(16)
         .collect()
         .await;
     added.into_iter().collect::<Result<(), _>>().unwrap();
-    let partition = closure_prefix(&org(), &v("hub"), None).pk;
+    let partition = subtree_partition(&org(), &v("hub"));
     let first_page = client
         .query()
         .table_name(&table)
-        .consistent_read(true)
+        .index_name("subtree")
         .key_condition_expression("#pk = :pk")
-        .expression_attribute_names("#pk", "pk")
+        .expression_attribute_names("#pk", "sbtr")
         .expression_attribute_values(":pk", AttributeValue::S(partition))
         .send()
         .await
         .unwrap();
     assert!(
         first_page.last_evaluated_key().is_some(),
-        "the closure items must span several pages for this test to mean anything"
+        "the membership items must span several pages for this test to mean anything"
     );
 
     let below = Traversal::v_unchecked([v("hub")]).descendants(org(), None);
