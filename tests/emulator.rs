@@ -18,7 +18,7 @@ use grady_db::domain::{
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
     get_vertices, put_edge, put_vertex, query_edges, query_index, query_prefix, query_range,
-    reindex_edges, update_edge as db_update_edge, update_vertex as db_update_vertex,
+    reindex_edges, ulid, update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
@@ -2194,6 +2194,7 @@ async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
             edges,
             write,
             |w| reindex_edges(client, table, w),
+            ulid,
         )
         .await
     })
@@ -2220,6 +2221,20 @@ async fn path_of(client: &Client, table: &str, id: &str) -> String {
     keys.path.as_str().to_owned()
 }
 
+/// `id`'s stored path, asserted to be `above`'s (empty under a root) plus one ULID component:
+/// `q`, its length in base 36, then 26 lower-case Crockford digits.
+async fn path_under(client: &Client, table: &str, id: &str, above: &str) -> String {
+    let path = path_of(client, table, id).await;
+    let component = path.strip_prefix(above).expect("under its parent");
+    let crockford = |c: char| c.is_ascii_digit() || c.is_ascii_lowercase() && !"ilou".contains(c);
+    let digits = component.strip_prefix('q').unwrap_or_default();
+    assert!(
+        digits.len() == 26 && digits.chars().all(crockford),
+        "{path}"
+    );
+    path
+}
+
 /// The position in the path-indexed tree stored on `id`'s vertex item.
 async fn position(client: &Client, table: &str, id: &str) -> Position {
     let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong);
@@ -2228,8 +2243,8 @@ async fn position(client: &Client, table: &str, id: &str) -> Position {
 
 /// Given acme, north, hall, m1 and zeta in DynamoDB and the org tree indexed by path
 /// When acme has_site north, north has_building hall and acme has_sensor m1 are added
-/// Then each child's item holds its path and index keys, acme its next ordinal, and no closure
-/// item is written; an attach computed before m1 was detached and attached again conflicts and
+/// Then each child's item holds its path, one ULID component a level, and index keys, acme its
+/// next ordinal, and no closure item is written; an attach computed before m1 was detached and attached again conflicts and
 /// writes nothing; detached, m1 holds no index key.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
@@ -2257,10 +2272,12 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         ]
     };
     let acme = id("acme");
+    let north = path_under(&client, &table, "north", "").await;
+    let hall = path_under(&client, &table, "hall", &north).await;
     assert_eq!(
         keys(position(&client, &table, "north").await),
         [
-            "10".to_owned(),
+            north.clone(),
             format!("S#{}", id("north")),
             format!("L#{}#site", id("north")),
             format!("K#{acme}"),
@@ -2270,14 +2287,15 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     assert_eq!(
         keys(position(&client, &table, "hall").await),
         [
-            "1010".to_owned(),
+            hall,
             format!("S#{}", id("north")),
             format!("L#{}#building", id("north")),
             format!("K#{}", id("north")),
             format!("building#{}", id("hall"))
         ]
     );
-    assert_eq!(path_of(&client, &table, "m1").await, "11");
+    let m1 = path_under(&client, &table, "m1", "").await;
+    assert_ne!(m1, north);
     let root = position(&client, &table, "acme").await;
     assert_eq!((root.keys, root.next), (None, 2));
     assert_eq!(closure(&client, &table, "acme", None).await, [""; 0]);
@@ -2294,7 +2312,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
     detach_path(&client, &table, &sensor).await.unwrap();
     assert_eq!(position(&client, &table, "m1").await, Position::default());
     attach_path(&client, &table, &sensor).await.unwrap();
-    assert_eq!(path_of(&client, &table, "m1").await, "12");
+    assert_ne!(path_under(&client, &table, "m1", "").await, m1);
     let late = add_edge_indexed(
         &edge("acme", "has_company", "zeta"),
         &Properties::new(),
@@ -2304,6 +2322,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
+        ulid,
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2326,13 +2345,15 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
+        ulid,
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
     attach_path(&client, &table, &edge("m1", "has_company", "zeta"))
         .await
         .unwrap();
-    assert_eq!(path_of(&client, &table, "zeta").await, "1310");
+    let m1 = path_of(&client, &table, "m1").await;
+    path_under(&client, &table, "zeta", &m1).await;
 }
 
 /// Given acme over north (over hall), one index partition per child of a root, in DynamoDB,
@@ -2400,7 +2421,9 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     };
     let at = |id: &str, path: &str| (ns(id), Some(path.to_owned()));
 
-    let in_north = vec![at("hall", "1010"), at("north", "10")];
+    let north_path = path_under(&client, &table, "north", "").await;
+    let hall = path_under(&client, &table, "hall", &north_path).await;
+    let in_north = vec![at("hall", &hall), at("north", &north_path)];
     assert_eventually(async || sources(&from("north").await), in_north).await;
     let north = from("north").await;
     let expected: Properties = shared
@@ -2409,10 +2432,10 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
         .collect();
     assert_eq!(north[1].2.properties, expected);
     assert_eq!(north[1].2.edge, edge("north", "weight", "m1"));
-    assert_eq!(sources(&from("hall").await), [at("hall", "1010")]);
+    assert_eq!(sources(&from("hall").await), [at("hall", &hall)]);
     assert_eq!(
         sources(&from("acme").await),
-        [at("hall", "1010"), at("north", "10")]
+        [at("hall", &hall), at("north", &north_path)]
     );
     let feeds = IndexQuery {
         index: TreeIndex::Edges,
@@ -2426,7 +2449,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
         .unwrap();
     assert_eventually(
         async || sources(&from("north").await),
-        vec![at("north", "10")],
+        vec![at("north", &north_path)],
     )
     .await;
 
@@ -2446,6 +2469,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
+        ulid,
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2456,9 +2480,10 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     })
     .await
     .unwrap();
+    let zeta = path_under(&client, &table, "zeta", "").await;
     assert_eventually(
         async || sources(&from("zeta").await),
-        vec![at("zeta", "11")],
+        vec![at("zeta", &zeta)],
     )
     .await;
 }
@@ -2467,7 +2492,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
 /// declaring "weight", and m1 and hall outside the tree with weight edges to zeta
 /// When m1 is attached under north, then detached, and hall attached under north from a read
 /// made before hall gained a second weight edge
-/// Then attached, m1's edge is read from north with m1's path 1010; detached, from neither
+/// Then attached, m1's edge is read from north with m1's path; detached, from neither
 /// north nor m1; hall's stale attach conflicts and writes nothing.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
@@ -2505,7 +2530,11 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
     };
 
     add("north", "has_sensor", "m1").await.unwrap();
-    let m1 = vec![(v("m1"), Some("1010".to_owned()))];
+    let north = path_of(&client, &table, "north").await;
+    let m1 = vec![(
+        v("m1"),
+        Some(path_under(&client, &table, "m1", &north).await),
+    )];
     assert_eventually(async || from("north").await, m1).await;
     unthrottled(async || g.remove_edge(ns("north"), "has_sensor", ns("m1")).await)
         .await
@@ -2527,6 +2556,7 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
+        ulid,
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2536,7 +2566,7 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
 /// Given a tree "part" whose edges "part_of" point from child to parent in DynamoDB, indexed by
 /// path with "part_of" declared as an edge label
 /// When hall is attached in north, then detached
-/// Then attached, the tree edge itself carries hall's new path 10; the detach, which deletes
+/// Then attached, the tree edge itself carries hall's new path; the detach, which deletes
 /// that edge, does not also update it, and leaves nothing indexed.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
@@ -2574,7 +2604,10 @@ async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
             .map(|(e, path)| (e.edge, path.map(|p| p.as_str().to_owned())))
             .collect::<Vec<_>>()
     };
-    let hall = vec![(edge("hall", "part_of", "north"), Some("10".to_owned()))];
+    let hall = vec![(
+        edge("hall", "part_of", "north"),
+        Some(path_under(&client, &table, "hall", "").await),
+    )];
     assert_eventually(found, hall).await;
     unthrottled(async || g.remove_edge(ns("hall"), "part_of", ns("north")).await)
         .await
@@ -2688,6 +2721,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
         |_| std::future::ready(Ok(edges.clone())),
         |w| put_edge(&client, &table, w),
         |w| reindex_edges(&client, &table, w),
+        ulid,
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
@@ -2708,7 +2742,8 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     )
     .await;
     assert_eq!(late, Err(GraphError::Conflict));
-    assert_eq!(path_of(&client, &table, "hall").await, "1010");
+    let north = path_of(&client, &table, "north").await;
+    path_under(&client, &table, "hall", &north).await;
 }
 
 /// The `#lab` and `#path` attributes of the item at `key`, read strongly.
@@ -2733,8 +2768,8 @@ async fn edge_index_of(client: &Client, table: &str, key: Key) -> (Option<String
     (text("#lab"), text("#path"))
 }
 
-/// Given north under acme in DynamoDB (path 10, heading its partition) with a weight edge to
-/// zeta indexed as E#north#weight at 10
+/// Given north under acme in DynamoDB (heading its partition) with a weight edge to zeta
+/// indexed as E#north#weight at north's path
 /// When the edge re-index port is given that edge with north's keys as they are not (none),
 /// with no keys for a source that does not exist, then with an edge to m1 that does not exist,
 /// then right, removing the keys, then setting them
@@ -2769,9 +2804,10 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
         keys,
         edges,
     };
+    let north = path_under(&client, &table, "north", "").await;
     let indexed = (
         Some(format!("E#{}#weight", ns("north"))),
-        Some("10".to_owned()),
+        Some(north.clone()),
     );
     let reindex = async |w: EdgeReindex| loop {
         match reindex_edges(&client, &table, w.clone()).await {
@@ -2799,7 +2835,7 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     );
     let set = EdgeIndexKeys {
         labels: format!("E#{}#weight", ns("north")),
-        path: TreePath::parse("10").unwrap(),
+        path: TreePath::parse(&north).unwrap(),
     };
     let back = reindex(write(keys, vec![(out("zeta"), Some(set))])).await;
     assert_eq!(back, Ok(()));
@@ -2865,9 +2901,9 @@ fn sensors() -> impl Iterator<Item = String> {
 }
 
 /// Given z with weight edges to 250 sensors in DynamoDB, outside the tree
-/// When z is attached under north (path 10, heading its partition), then detached
-/// Then attached, every edge item carries #lab E#north#weight and #path 1010, z's first child
-/// path, and all 250 are found from z, the attach holding 96 and re-index writes of 99 and 55
+/// When z is attached under north (heading its partition), then detached
+/// Then attached, every edge item carries #lab E#north#weight and #path z's path, one
+/// component below north's, and all 250 are found from z, the attach holding 96 and re-index writes of 99 and 55
 /// following it; detached, no edge item carries either attribute, after the same writes.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
@@ -2889,13 +2925,15 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         reindex,
+        ulid,
     )
     .await;
     assert_eq!(attached, Ok(()));
     assert_eq!(writes.take(), [99, 55]);
+    let north = path_of(&client, &table, "north").await;
     let indexed = (
         Some(format!("E#{}#weight", ns("north"))),
-        Some("1010".to_owned()),
+        Some(path_under(&client, &table, "z", &north).await),
     );
     let found = fan_index(&client, &table, sensors()).await;
     assert_eq!(found, vec![indexed; 250]);
@@ -2925,9 +2963,9 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
 /// When z is attached under north while, before its first follow-up, another writer removes the
 /// first edge that follow-up carries; and later detached while, before its first follow-up,
 /// another writer attaches z under north again
-/// Then the attach succeeds and the 249 edges left carry #path 1010; the detach succeeds, its
+/// Then the attach succeeds and the 249 edges left carry z's #path; the detach succeeds, its
 /// follow-up is refused (z moved) and the rest skipped, so the 249 edges carry the re-attach's
-/// path 1011, not removed keys.
+/// new path, not removed keys.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
@@ -2955,6 +2993,7 @@ async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
         removing,
+        ulid,
     )
     .await;
     assert_eq!(attached, Ok(()));
@@ -2967,7 +3006,9 @@ async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
         )
     };
     let found = fan_index(&client, &table, left()).await;
-    assert_eq!(found, vec![at("1010"); 249]);
+    let north = path_of(&client, &table, "north").await;
+    let z = path_under(&client, &table, "z", &north).await;
+    assert_eq!(found, vec![at(&z); 249]);
 
     let moved = Cell::new(false);
     let moving = async |w| {
@@ -2992,9 +3033,10 @@ async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
     )
     .await;
     assert_eq!(detached, Ok(()));
-    assert_eq!(path_of(&client, &table, "z").await, "1011");
+    let again = path_under(&client, &table, "z", &north).await;
+    assert_ne!(again, z);
     let found = fan_index(&client, &table, left()).await;
-    assert_eq!(found, vec![at("1011"); 249]);
+    assert_eq!(found, vec![at(&again); 249]);
 }
 
 /// Given acme over north (over hall) and m1, and zeta over a site of its own, in DynamoDB with
@@ -3588,7 +3630,7 @@ async fn properties_named_like_grady_attributes_round_trip() {
     east.properties.insert(named("label"), Value::Int(3));
     east.properties.remove(&named("path"));
     assert_eq!(g.get_vertex(ns("east")).await, Ok(Some(east)));
-    assert_eq!(path_of(&client, &table, "east").await, "10");
+    path_under(&client, &table, "east", "").await;
     let raw = client
         .get_item()
         .table_name(&table)

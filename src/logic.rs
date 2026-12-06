@@ -10,7 +10,7 @@ use crate::domain::{
 use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
     IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Reindex, Stay,
-    TreePath, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
+    TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
     closure_key, edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
     label_partition, range_key, subtree_partition, vertex_from_key, vertex_key,
 };
@@ -407,6 +407,7 @@ where
 {
     let no_edges = |_| std::future::ready(Ok(Vec::new()));
     let no_reindex = |_| std::future::ready(Ok(()));
+    let no_ulid = || unreachable!("only an attach in the path-indexed tree takes a ULID");
     add_edge_indexed(
         edge,
         properties,
@@ -416,6 +417,7 @@ where
         no_edges,
         put_edge_fn,
         no_reindex,
+        no_ulid,
     )
     .await
 }
@@ -444,7 +446,7 @@ where
 // shortcut: concurrent attaches under one parent conflict on its next ordinal; take the ordinal
 // with an atomic counter update first when a parent is written by many at once.
 #[allow(clippy::too_many_arguments)]
-pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
+pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF, U>(
     edge: &Edge,
     properties: &Properties,
     trees: &Trees,
@@ -453,6 +455,7 @@ pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
     query_edges_fn: E,
     put_edge_fn: F,
     reindex_edges_fn: R,
+    ulid_fn: U,
 ) -> Result<(), GraphError>
 where
     G: FnOnce(Vec<Key>) -> GF,
@@ -463,6 +466,8 @@ where
     Fut: Future<Output = Result<(), StoreError>>,
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
+    // Fn, not FnOnce, only to be called in a loop: one tree at most is indexed by path.
+    U: Fn() -> Ulid,
 {
     let source = vertex_key(&edge.source);
     let roles = tree_roles(edge, trees);
@@ -477,7 +482,7 @@ where
     };
     let mut attach = match roles.is_empty() {
         true => Vec::new(),
-        false => attaching(edge, &roles, index, &read, &query_edges_fn).await?,
+        false => attaching(edge, &roles, index, &read, &query_edges_fn, &ulid_fn).await?,
     };
     let indexed = match declared {
         true => Some(indexed_edge(edge, &read, &attach)?),
@@ -715,16 +720,18 @@ fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, Graph
 
 /// The attachments of `edge`'s child end under its parent end, one per tree in `roles`, from
 /// the `read` of both vertices; refused if a child has a parent or children there.
-async fn attaching<E, EF>(
+async fn attaching<E, EF, U>(
     edge: &Edge,
     roles: &[(&TreeName, &VertexId, &VertexId)],
     index: Option<&PathIndex>,
     read: &HashMap<Key, Record>,
     query_edges_fn: &E,
+    ulid_fn: &U,
 ) -> Result<Vec<Attach>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    U: Fn() -> Ulid,
 {
     let record = |id: &VertexId| {
         read.get(&vertex_key(id))
@@ -751,7 +758,7 @@ where
         ancestors.push((*parent).clone());
         let (index, reindex) = match index.filter(|i| i.tree == *tree) {
             Some(i) => {
-                let indexed = indexed(i, record(parent)?, &ancestors, &label, child)?;
+                let indexed = indexed(i, record(parent)?, &ancestors, &label, child, ulid_fn())?;
                 let keys = Some(&indexed.keys);
                 // The edge added here gets its keys from its put; re-indexing it too would be
                 // a second operation on its item when it already exists.
@@ -781,19 +788,20 @@ where
     Ok(attach)
 }
 
-/// The index keys of `child`, labelled `label`, as the next child of the vertex `parent` was
-/// read as, the last of `ancestors`.
+/// The index keys of `child`, labelled `label`, with the path component `ulid` under the
+/// vertex `parent` as read, the last of `ancestors`.
 fn indexed(
     index: &PathIndex,
     parent: &Record,
     ancestors: &[VertexId],
     label: &Label,
     child: &VertexId,
+    ulid: Ulid,
 ) -> Result<Indexed, GraphError> {
     let above = &ancestors[ancestors.len() - 1];
     let ordinal = parent.position.next;
     let parent_path = parent.position.keys.as_ref().map(|k| &k.path);
-    let path = TreePath::under(parent_path, ordinal);
+    let path = TreePath::below(parent_path, ulid);
     if path.as_str().len() > MAX_PATH {
         return Err(GraphError::PathTooLong(path.as_str().len()));
     }

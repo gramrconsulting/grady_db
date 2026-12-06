@@ -375,7 +375,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|(e, path)| (e.edge.source.as_str(), path.as_ref().map_or("", |p| p.as_str())))
         .collect();
-    assert_eq!(sources, [("north", "10"), ("hall", "1010")]);
+    let [(north, above), (hall, path)] = sources[..] else { panic!("two edges") };
+    // One 27-byte component a level: a ULID led by its length.
+    assert_eq!((north, hall, above.len(), &path[..27]), ("north", "hall", 27, above));
     Ok(())
 }
 ```
