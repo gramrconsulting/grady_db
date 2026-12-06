@@ -48,7 +48,7 @@ static PAGES: AtomicU64 = AtomicU64::new(0);
 static CONFLICTS: AtomicU64 = AtomicU64::new(0);
 /// DynamoDB Local misreports the table units of writes (transactions above all), so there they
 /// are computed from the request: 1 per item written, 2 in a transaction, every item being
-/// under 1 KB but for the ~30 chain vertices. Index units are taken as reported in both stores.
+/// under 1 KB but for the ~90 chain vertices. Index units are taken as reported in both stores.
 static COMPUTED_WRITES: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug)]
@@ -192,14 +192,14 @@ struct Node {
 }
 
 const LABELS: [&str; 3] = ["site", "area", "unit"];
-const CHAIN: usize = 30;
+const CHAIN: usize = 90;
 
 fn label(n: &Node) -> &'static str {
     LABELS[n.depth % 3]
 }
 
 /// Parents come before their children. Index 0 is the root, then the tenants (skewed in size),
-/// one chain 30 deep under the first tenant and one parent with n/20 children under the second.
+/// one chain 90 deep under the first tenant and one parent with n/20 children under the second.
 fn tree(n: usize) -> Vec<Node> {
     let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
     let mut random = move || {
@@ -556,7 +556,7 @@ async fn main() {
         ("the second tenant", 2),
         ("a parent with n/20 children", hub),
         ("a vertex at depth 4", middle),
-        ("the top of the 30-deep chain", chain_top),
+        ("the top of the 90-deep chain", chain_top),
     ];
     for (what, top) in tops {
         let id = nodes[top].id.as_str();
