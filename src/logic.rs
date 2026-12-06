@@ -588,7 +588,7 @@ where
 }
 
 /// [`remove_edge`] where the tree `index` names is indexed by path: a detach there removes the
-/// child's index keys with its ancestors, holding on its revision as read and moving it on, as
+/// child's path and membership item with its ancestors, holding on its revision as read and moving it on, as
 /// in [`add_edge_indexed`]. When `index` declares edge labels, the child's out-edges of those
 /// labels lose their keys, read, guarded and split between the transaction and follow-ups with
 /// `reindex_edges_fn` as in [`add_edge_indexed`].

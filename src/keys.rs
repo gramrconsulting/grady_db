@@ -210,7 +210,7 @@ pub struct Detach {
     pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
-    /// Set in the path-indexed tree: the child's membership item and index keys go too.
+    /// Set in the path-indexed tree: the child's membership item and path go too.
     pub membership: Option<Membership>,
     /// Set in the path-indexed tree when its index declares edge labels.
     pub reindex: Option<Reindex>,
@@ -611,8 +611,9 @@ pub struct IndexQuery {
     pub prefix: String,
 }
 
-/// A vertex as an index holds it: its key, label, properties and path, not yet validated; or an
-/// out-edge item, with no label (its label is in its key) and its source's path.
+/// A vertex as an index holds it: its membership item's key, its label, properties and path, not
+/// yet validated; or an out-edge item, with no label (its label is in its key) and its source's
+/// path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexItem {
     pub key: Key,

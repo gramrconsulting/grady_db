@@ -686,7 +686,7 @@ pub async fn delete_edge(
 }
 
 /// Re-indexes out-edges in one transaction: a ConditionCheck that the source still has the path
-/// and partition of `keys` (no path for `None`), then one update per edge. Nothing is written
+/// of `keys` as its `pth#<tree>` (none for `None`), then one update per edge. Nothing is written
 /// when it is refused: `Moved` if the source is not as given (or gone), else `Missing` naming
 /// the first absent edge.
 pub async fn reindex_edges(
