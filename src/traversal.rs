@@ -306,6 +306,79 @@ fn with(
     Step::EdgesWith(directions, labels, others, in_path)
 }
 
+/// The steps on any element that `Body` and `Traversal` share; each caller gives the docs.
+macro_rules! any_steps {
+    (
+        $builder:ident;
+        $(#[$dedup:meta])* dedup;
+        $(#[$limit:meta])* limit;
+        $(#[$has_label:meta])* has_label;
+        $(#[$has:meta])* has;
+        $(#[$has_where:meta])* has_where;
+        $(#[$has_key:meta])* has_key;
+        $(#[$has_not:meta])* has_not;
+        $(#[$where_:meta])* where_;
+        $(#[$not:meta])* not;
+        $(#[$union:meta])* union;
+        $(#[$simple_path:meta])* simple_path;
+    ) => {
+        $(#[$dedup])*
+        pub fn dedup(self) -> Self {
+            self.then(Step::Dedup)
+        }
+
+        $(#[$limit])*
+        pub fn limit(self, n: usize) -> Self {
+            self.then(Step::Limit(n))
+        }
+
+        $(#[$has_label])*
+        pub fn has_label(self, label: Label) -> Self {
+            self.then(Step::HasLabel(label))
+        }
+
+        $(#[$has])*
+        pub fn has(self, key: PropertyKey, value: Value) -> Self {
+            self.then(Step::Has(key, value))
+        }
+
+        $(#[$has_where])*
+        pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
+            self.then(Step::HasWhere(key, predicate))
+        }
+
+        $(#[$has_key])*
+        pub fn has_key(self, key: PropertyKey) -> Self {
+            self.then(Step::HasKey(key))
+        }
+
+        $(#[$has_not])*
+        pub fn has_not(self, key: PropertyKey) -> Self {
+            self.then(Step::HasNot(key))
+        }
+
+        $(#[$where_])*
+        pub fn where_<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
+            self.then(Step::Where(sub(Body::empty()).0))
+        }
+
+        $(#[$not])*
+        pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
+            self.then(Step::Not(sub(Body::empty()).0))
+        }
+
+        $(#[$union])*
+        pub fn union<To>(self, branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> $builder<To> {
+            self.to(union(branches))
+        }
+
+        $(#[$simple_path])*
+        pub fn simple_path(self) -> Self {
+            self.then(Step::SimplePath)
+        }
+    };
+}
+
 /// The steps from edges that `Body` and `Traversal` share; `$vertices` is the builder on vertices.
 macro_rules! edge_steps {
     ($vertices:ty) => {
@@ -351,62 +424,33 @@ impl<At> Body<At> {
         Self(Vec::new(), PhantomData)
     }
 
-    /// Keeps one traverser at each vertex, or at each edge (source, label, target).
-    pub fn dedup(self) -> Self {
-        self.then(Step::Dedup)
-    }
-
-    /// Keeps `n` traversers, unspecified which.
-    pub fn limit(self, n: usize) -> Self {
-        self.then(Step::Limit(n))
-    }
-
-    /// Keeps the vertices, or edges, with this label.
-    pub fn has_label(self, label: Label) -> Self {
-        self.then(Step::HasLabel(label))
-    }
-
-    /// Keeps the vertices, or edges, whose property `key` equals `value`; one without the key
-    /// is dropped.
-    pub fn has(self, key: PropertyKey, value: Value) -> Self {
-        self.then(Step::Has(key, value))
-    }
-
-    /// Keeps the vertices, or edges, whose property `key` satisfies `predicate`; one without
-    /// the key is dropped.
-    pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
-        self.then(Step::HasWhere(key, predicate))
-    }
-
-    /// Keeps the vertices, or edges, that have the property `key`, whatever its value.
-    pub fn has_key(self, key: PropertyKey) -> Self {
-        self.then(Step::HasKey(key))
-    }
-
-    /// Keeps the vertices, or edges, that lack the property `key`.
-    pub fn has_not(self, key: PropertyKey) -> Self {
-        self.then(Step::HasNot(key))
-    }
-
-    /// Keeps the traversers from whose element `sub` yields something (see [`Traversal::where_`]).
-    pub fn where_<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Where(sub(Body::empty()).0))
-    }
-
-    /// Keeps the traversers from whose element `sub` yields nothing (see [`Traversal::not`]).
-    pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Not(sub(Body::empty()).0))
-    }
-
-    /// The results of every branch together (see [`Traversal::union`]).
-    pub fn union<To>(self, branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> Body<To> {
-        self.to(union(branches))
-    }
-
-    /// Keeps the traversers whose path visits no element twice: stops a repeat going round
-    /// a cycle.
-    pub fn simple_path(self) -> Self {
-        self.then(Step::SimplePath)
+    any_steps! {
+        Body;
+        /// Keeps one traverser at each vertex, or at each edge (source, label, target).
+        dedup;
+        /// Keeps `n` traversers, unspecified which.
+        limit;
+        /// Keeps the vertices, or edges, with this label.
+        has_label;
+        /// Keeps the vertices, or edges, whose property `key` equals `value`; one without the key
+        /// is dropped.
+        has;
+        /// Keeps the vertices, or edges, whose property `key` satisfies `predicate`; one without
+        /// the key is dropped.
+        has_where;
+        /// Keeps the vertices, or edges, that have the property `key`, whatever its value.
+        has_key;
+        /// Keeps the vertices, or edges, that lack the property `key`.
+        has_not;
+        /// Keeps the traversers from whose element `sub` yields something (see [`Traversal::where_`]).
+        where_;
+        /// Keeps the traversers from whose element `sub` yields nothing (see [`Traversal::not`]).
+        not;
+        /// The results of every branch together (see [`Traversal::union`]).
+        union;
+        /// Keeps the traversers whose path visits no element twice: stops a repeat going round
+        /// a cycle.
+        simple_path;
     }
 
     fn then(mut self, step: Step) -> Self {
@@ -557,16 +601,49 @@ impl Body<OnEdge> {
 }
 
 impl<At> Traversal<At> {
-    /// Keeps one traverser at each vertex, or at each edge (source, label, target): the first,
-    /// in the order of a preceding [`order`](Self::order).
-    pub fn dedup(self) -> Self {
-        self.then(Step::Dedup)
-    }
-
-    /// Keeps `n` traversers: the first n after [`order`](Self::order), so `order(..).limit(n)`
-    /// is a top n; otherwise unspecified which. Steps before it still read everything they match.
-    pub fn limit(self, n: usize) -> Self {
-        self.then(Step::Limit(n))
+    any_steps! {
+        Traversal;
+        /// Keeps one traverser at each vertex, or at each edge (source, label, target): the first,
+        /// in the order of a preceding [`order`](Self::order).
+        dedup;
+        /// Keeps `n` traversers: the first n after [`order`](Self::order), so `order(..).limit(n)`
+        /// is a top n; otherwise unspecified which. Steps before it still read everything they match.
+        limit;
+        /// Keeps the vertices, or edges, with this label.
+        has_label;
+        /// Keeps the vertices, or edges, whose property `key` equals `value`; one without the key is
+        /// dropped. On edges it reads nothing: their properties came with them.
+        has;
+        /// Keeps the vertices, or edges, whose property `key` satisfies `predicate`; one without the
+        /// key is dropped, also for `Neq`. On edges it reads nothing: their properties came with them.
+        has_where;
+        /// Keeps the vertices, or edges, that have the property `key`, whatever its value, as
+        /// Gremlin's `has(key)`. On edges it reads nothing.
+        has_key;
+        /// Keeps the vertices, or edges, that lack the property `key`, as Gremlin's `hasNot(key)`.
+        /// A vertex that does not exist is dropped, as by every vertex filter. On edges it reads
+        /// nothing.
+        has_not;
+        /// Keeps the traversers from whose element the sub-traversal `sub` yields at least one
+        /// traverser, as Gremlin's `where(traversal)`. `sub` runs once per distinct element, not
+        /// per traverser, all elements together hop by hop (one query per distinct vertex and
+        /// direction, the run's vertex cache); an element whose sub-traversers are all gone costs
+        /// nothing more. Inside `sub`, `dedup` and `limit` act per element and `simple_path`
+        /// sees the path from the element. A filter: it keeps the order of [`order`](Self::order)
+        /// and adds nothing to the path.
+        where_;
+        /// Keeps the traversers from whose element the sub-traversal `sub` yields nothing, as
+        /// Gremlin's `not(traversal)`; costs as [`where_`](Self::where_). `not(|b| b.has_label(l))`
+        /// is the negative label filter.
+        not;
+        /// Gremlin's `union(a, b, ...)`: applies each branch to the traversers and returns all
+        /// branches' results as one bag, so a traverser reached by two branches comes twice. Paths
+        /// go on through the branch taken. The cost is the sum of the branches (each queries its
+        /// own hops), with the run's vertex cache shared. The order after it is unspecified.
+        union;
+        /// Keeps the traversers whose path visits no element twice, as Gremlin's `simplePath()`.
+        /// It makes the run track paths; no storage call.
+        simple_path;
     }
 
     /// Sorts the traversers by the property `key` of their vertex or edge, stably; one without
@@ -575,68 +652,6 @@ impl<At> Traversal<At> {
     /// Not available in a repeat body.
     pub fn order(self, key: PropertyKey, order: Order) -> Self {
         self.then(Step::Order(key, order))
-    }
-
-    /// Keeps the vertices, or edges, with this label.
-    pub fn has_label(self, label: Label) -> Self {
-        self.then(Step::HasLabel(label))
-    }
-
-    /// Keeps the vertices, or edges, whose property `key` equals `value`; one without the key is
-    /// dropped. On edges it reads nothing: their properties came with them.
-    pub fn has(self, key: PropertyKey, value: Value) -> Self {
-        self.then(Step::Has(key, value))
-    }
-
-    /// Keeps the vertices, or edges, whose property `key` satisfies `predicate`; one without the
-    /// key is dropped, also for `Neq`. On edges it reads nothing: their properties came with them.
-    pub fn has_where(self, key: PropertyKey, predicate: Predicate) -> Self {
-        self.then(Step::HasWhere(key, predicate))
-    }
-
-    /// Keeps the vertices, or edges, that have the property `key`, whatever its value, as
-    /// Gremlin's `has(key)`. On edges it reads nothing.
-    pub fn has_key(self, key: PropertyKey) -> Self {
-        self.then(Step::HasKey(key))
-    }
-
-    /// Keeps the vertices, or edges, that lack the property `key`, as Gremlin's `hasNot(key)`.
-    /// A vertex that does not exist is dropped, as by every vertex filter. On edges it reads
-    /// nothing.
-    pub fn has_not(self, key: PropertyKey) -> Self {
-        self.then(Step::HasNot(key))
-    }
-
-    /// Keeps the traversers from whose element the sub-traversal `sub` yields at least one
-    /// traverser, as Gremlin's `where(traversal)`. `sub` runs once per distinct element, not
-    /// per traverser, all elements together hop by hop (one query per distinct vertex and
-    /// direction, the run's vertex cache); an element whose sub-traversers are all gone costs
-    /// nothing more. Inside `sub`, `dedup` and `limit` act per element and `simple_path`
-    /// sees the path from the element. A filter: it keeps the order of [`order`](Self::order)
-    /// and adds nothing to the path.
-    pub fn where_<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Where(sub(Body::empty()).0))
-    }
-
-    /// Keeps the traversers from whose element the sub-traversal `sub` yields nothing, as
-    /// Gremlin's `not(traversal)`; costs as [`where_`](Self::where_). `not(|b| b.has_label(l))`
-    /// is the negative label filter.
-    pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Not(sub(Body::empty()).0))
-    }
-
-    /// Gremlin's `union(a, b, ...)`: applies each branch to the traversers and returns all
-    /// branches' results as one bag, so a traverser reached by two branches comes twice. Paths
-    /// go on through the branch taken. The cost is the sum of the branches (each queries its
-    /// own hops), with the run's vertex cache shared. The order after it is unspecified.
-    pub fn union<To>(self, branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> Traversal<To> {
-        self.to(union(branches))
-    }
-
-    /// Keeps the traversers whose path visits no element twice, as Gremlin's `simplePath()`.
-    /// It makes the run track paths; no storage call.
-    pub fn simple_path(self) -> Self {
-        self.then(Step::SimplePath)
     }
 
     fn then(mut self, step: Step) -> Self {
