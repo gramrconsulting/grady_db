@@ -343,6 +343,8 @@ macro_rules! edge_steps {
 pub struct Traversal<At = OnVertex> {
     start: Start,
     stages: Vec<Stage>,
+    /// Set by [`Traversal::indexed`]: which tree's path an edge's source is given.
+    indexes: PathIndexes,
     at: PhantomData<At>,
 }
 
@@ -657,6 +659,7 @@ impl<At> Traversal<At> {
         Traversal {
             start: self.start,
             stages,
+            indexes: self.indexes,
             at: PhantomData,
         }
     }
@@ -678,6 +681,7 @@ impl<At> Traversal<At> {
             },
         };
         self.stages = self.stages.into_iter().map(stage).collect();
+        self.indexes = indexes.clone();
         self
     }
 
@@ -704,6 +708,7 @@ impl Traversal {
         Self {
             start,
             stages: Vec::new(),
+            indexes: PathIndexes::default(),
             at: PhantomData,
         }
     }
@@ -1097,8 +1102,8 @@ struct Cache {
     /// The ancestors of each vertex read from its item, in each tree where it has a parent; a
     /// vertex known only from a tree index has no entry.
     ancestors: HashMap<VertexId, Ancestry>,
-    /// The path of each vertex read, from its item or a tree index; empty outside the tree.
-    paths: HashMap<VertexId, Option<TreePath>>,
+    /// The path of each vertex read in each tree, from its item or a tree index.
+    paths: HashMap<VertexId, BTreeMap<TreeName, TreePath>>,
     /// Edge items read by key; `None` for a key with no item.
     edges: HashMap<Key, Option<EdgeWithProperties>>,
 }
@@ -1176,12 +1181,12 @@ where
     })
     .await?;
     for (id, found) in read.into_iter().flatten() {
-        let (vertex, ancestry, path) = match found {
-            Some(placed) => (Some(placed.vertex), placed.ancestry, placed.path),
-            None => (None, Ancestry::new(), None),
+        let (vertex, ancestry, paths) = match found {
+            Some(placed) => (Some(placed.vertex), placed.ancestry, placed.paths),
+            None => (None, Ancestry::new(), BTreeMap::new()),
         };
         cache.ancestors.insert(id.clone(), ancestry);
-        cache.paths.insert(id.clone(), path);
+        cache.paths.insert(id.clone(), paths);
         cache.vertices.insert(id, vertex);
     }
     Ok(())
@@ -1287,7 +1292,8 @@ fn places<'a>(
         .map(|(id, _)| {
             let above = cache.ancestors.get(id).and_then(|a| a.get(tree));
             let above = above.cloned().unwrap_or_default();
-            (id, (above, cache.paths[id].clone()))
+            let path = cache.paths.get(id).and_then(|p| p.get(tree));
+            (id, (above, path.cloned()))
         })
         .collect()
 }
@@ -1365,9 +1371,8 @@ where
                 properties: item.properties,
             };
             let edge = logic::edge_with_properties(Direction::Out, stored)?;
-            cache
-                .paths
-                .insert(edge.edge.source.clone(), Some(item.path));
+            let paths = cache.paths.entry(edge.edge.source.clone()).or_default();
+            paths.insert(tree.clone(), item.path);
             edges.push(edge);
         }
         reached.insert(start, edges);
@@ -1391,6 +1396,7 @@ where
 /// later step or the terminal reads none of them.
 async fn from_index<'a, F, Fut>(
     frontier: &'a [(VertexId, Path)],
+    tree: &TreeName,
     cache: &mut Cache,
     find: F,
 ) -> Result<Vec<(VertexId, Path)>, GraphError>
@@ -1409,7 +1415,8 @@ where
         for item in items {
             let (vertex, path) = logic::indexed_vertex(item)?;
             ids.push(vertex.id.clone());
-            cache.paths.insert(vertex.id.clone(), Some(path));
+            let paths = cache.paths.entry(vertex.id.clone()).or_default();
+            paths.insert(tree.clone(), path);
             cache
                 .vertices
                 .entry(vertex.id.clone())
@@ -1833,7 +1840,7 @@ where
                 let guessed: HashMap<&VertexId, Vec<IndexItem>> = guessed.into_iter().collect();
                 let places = places(&ids, cache, tree);
                 let (places, guessed) = (&places, &guessed);
-                let found = from_index(&ids, cache, |start| async move {
+                let found = from_index(&ids, tree, cache, |start| async move {
                     let Some((above, path)) = places.get(start) else {
                         return Ok(Vec::new());
                     };
@@ -1859,7 +1866,7 @@ where
             }
             (Step::PathChildren(tree, label), Vertices(ids)) => {
                 let label = label.as_ref();
-                let found = from_index(&ids, cache, |parent| async move {
+                let found = from_index(&ids, tree, cache, |parent| async move {
                     let query = IndexQuery {
                         index: TreeIndex::Children,
                         partition: children_partition(tree, parent),
@@ -2247,8 +2254,9 @@ where
     Ok(found.await?.into_iter().map(|(edge, _)| edge).collect())
 }
 
-/// Like [`edges`], each edge with its source's path in the path-indexed tree where the run
-/// learnt it: from [`Traversal::subtree_out_e`], or from a read of the source; `None` otherwise.
+/// Like [`edges`], each edge with its source's path in the tree whose path index declares its
+/// label, where the run learnt it: from [`Traversal::subtree_out_e`], or from a read of the
+/// source; `None` otherwise.
 /// No storage call is added.
 pub async fn edges_with_paths<E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<OnEdge>,
@@ -2283,7 +2291,9 @@ where
     let (found, cache) = stores.run(traversal, query_range_fn, false).await?;
     Ok((found.edges().into_iter())
         .map(|((edge, _), _)| {
-            let path = cache.paths.get(&edge.edge.source).cloned().flatten();
+            let tree = traversal.indexes.of_edge_label(&edge.edge.label);
+            let paths = cache.paths.get(&edge.edge.source);
+            let path = tree.and_then(|t| paths?.get(&t.tree)).cloned();
             (edge, path)
         })
         .collect())

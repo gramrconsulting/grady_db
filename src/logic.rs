@@ -319,8 +319,8 @@ pub(crate) type Ancestry = BTreeMap<TreeName, Vec<VertexId>>;
 pub(crate) struct Placed {
     pub vertex: Vertex,
     pub ancestry: Ancestry,
-    /// Its path in the path-indexed tree; none for a root or a vertex outside it.
-    pub path: Option<TreePath>,
+    /// Its path in each path-indexed tree where it has a parent.
+    pub paths: BTreeMap<TreeName, TreePath>,
 }
 
 /// The vertex an index item holds, with its path.
@@ -352,22 +352,22 @@ where
     let found = get_vertices_fn(keys).await.map_err(storage)?;
     let mut found: HashMap<Key, Record> = found.into_iter().collect();
     let read = |id: &VertexId, record: Record| {
-        let mut ancestry = Ancestry::new();
-        for tree in record.trees.keys() {
+        let (mut ancestry, mut paths) = (Ancestry::new(), BTreeMap::new());
+        for (name, place) in &record.trees {
             let corrupt = |_| GraphError::CorruptVertex(id.clone());
-            let tree = TreeName::parse(tree).map_err(corrupt)?;
+            let tree = TreeName::parse(name).map_err(corrupt)?;
             let ancestors = ancestors_in(id, &record, &tree)?;
+            if let Some(path) = &place.path {
+                paths.insert(tree.clone(), path.clone());
+            }
             if !ancestors.is_empty() {
                 ancestry.insert(tree, ancestors);
             }
         }
-        // shortcut: one tree a table is path-indexed, so a vertex has one path; key the paths
-        // by tree once every tree is.
-        let path = record.trees.values().find_map(|p| p.path.clone());
         Ok(Placed {
             vertex: parse_vertex(id, record)?,
             ancestry,
-            path,
+            paths,
         })
     };
     ids.iter()

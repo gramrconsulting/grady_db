@@ -1034,8 +1034,8 @@ impl Query<'_, OnEdge> {
         run!(traversal::edges, self)
     }
 
-    /// The edges reached, each with its source's path in the path-indexed tree where the run
-    /// learnt it, as [`traversal::edges_with_paths`].
+    /// The edges reached, each with its source's path in the tree whose path index declares
+    /// its label, where the run learnt it, as [`traversal::edges_with_paths`].
     pub async fn edges_with_paths(
         self,
     ) -> Result<Vec<(EdgeWithProperties, Option<TreePath>)>, GraphError> {
@@ -2042,6 +2042,121 @@ mod tests {
         assert_eq!((all, spent()), (Ok(6), (1, 4)));
         let kids = g.v_unchecked(["a"]).children("org", None).vertices().await;
         assert_eq!((kids.unwrap().len(), spent()), (2, (0, 1)));
+    }
+
+    /// A graph over `memory` with two path-indexed trees over shared vertices: org (r has a,
+    /// r has b, a has m; declaring weight edges) and site (m in h, b in h; declaring feeds
+    /// edges). m and b are in both; r and a in org only, h in site only.
+    async fn two_trees(memory: &Memory) -> Graph {
+        let tree_of = |label, parent| Tree {
+            edges: Labels::from(Label::parse(label).unwrap()),
+            parent,
+        };
+        let index = |name, label| PathIndex {
+            tree: tree(name),
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse(label).unwrap()),
+        };
+        let indexes = PathIndexes::parse([index("org", "weight"), index("site", "feeds")]);
+        let g = Graph::builder()
+            .storage(memory.storage())
+            .trees(Trees::from([
+                (tree("org"), tree_of("has", Parent::Source)),
+                (tree("site"), tree_of("in", Parent::Target)),
+            ]))
+            .path_index(indexes.unwrap())
+            .build();
+        for (id, label) in [("r", "node"), ("a", "node"), ("b", "node"), ("m", "meter")] {
+            g.add_vertex(id, label, [("name", Value::from(id))])
+                .await
+                .unwrap();
+        }
+        g.add_vertex("h", "hall", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let none = [] as [(&str, Value); 0];
+        for (source, label, target) in [
+            ("r", "has", "a"),
+            ("r", "has", "b"),
+            ("a", "has", "m"),
+            ("m", "in", "h"),
+            ("b", "in", "h"),
+        ] {
+            g.add_edge(source, label, target, none.clone())
+                .await
+                .unwrap();
+        }
+        g
+    }
+
+    /// A vertex's path in `tree` as its vertex item holds it.
+    async fn path_in(g: &Graph, tree: &str, id: &str) -> Option<String> {
+        let key = crate::keys::vertex_key(&v(id));
+        let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
+        let place = record.unwrap().trees.remove(tree).unwrap_or_default();
+        place.path.map(|p| p.as_str().to_owned())
+    }
+
+    /// Given two path-indexed trees over shared vertices
+    /// When each tree's descendants, children and label reads run
+    /// Then each returns only that tree's members, with their properties from its index, and
+    /// each declared edge comes with its source's path in the tree that declares its label.
+    #[tokio::test]
+    async fn each_path_indexed_tree_reads_only_its_own_members() {
+        let g = two_trees(&Memory::new()).await;
+
+        let below = async |start: &str, tree: &str, of: Option<&str>| {
+            let found = g.v_unchecked([start]).descendants(tree, of.map(label));
+            names(found.ids().await.unwrap())
+        };
+        assert_eq!(below("r", "org", None).await, ["a", "b", "m"]);
+        assert_eq!(below("h", "site", None).await, ["b", "m"]);
+        assert_eq!(below("r", "site", None).await, [] as [&str; 0]);
+        assert_eq!(below("h", "org", None).await, [] as [&str; 0]);
+        assert_eq!(below("r", "org", Some("meter")).await, ["m"]);
+        assert_eq!(below("h", "site", Some("meter")).await, ["m"]);
+        let kids = async |start: &str, tree: &str| {
+            names(
+                g.v_unchecked([start])
+                    .children(tree, None)
+                    .ids()
+                    .await
+                    .unwrap(),
+            )
+        };
+        assert_eq!(kids("a", "org").await, ["m"]);
+        assert_eq!(kids("h", "site").await, ["b", "m"]);
+        assert_eq!(kids("h", "org").await, [] as [&str; 0]);
+        let named = g
+            .v_unchecked(["h"])
+            .descendants("site", "meter")
+            .values("name");
+        assert_eq!(named.await, Ok(vec![Value::from("m")]));
+
+        let none = [] as [(&str, Value); 0];
+        g.add_vertex("x", "node", none.clone()).await.unwrap();
+        g.add_edge("m", "weight", "x", none.clone()).await.unwrap();
+        g.add_edge("m", "feeds", "x", none).await.unwrap();
+        let from = async |start: &str, tree: &str, label: &str| {
+            let found = g.v_unchecked([start]).subtree_out_e(tree, label);
+            sourced(found.edges_with_paths().await.unwrap())
+        };
+        let m_in = async |tree| path_in(&g, tree, "m").await.unwrap();
+        assert_eq!(
+            from("r", "org", "weight").await,
+            [at("m", "x", &m_in("org").await)]
+        );
+        assert_eq!(
+            from("h", "site", "feeds").await,
+            [at("m", "x", &m_in("site").await)]
+        );
+        assert_ne!(m_in("org").await, m_in("site").await);
+        let refused = g
+            .v_unchecked(["h"])
+            .subtree_out_e("site", "weight")
+            .count()
+            .await;
+        assert_eq!(refused, Err(GraphError::NotEdgeIndexed(label("weight"))));
     }
 
     /// Given the forest in a path tree
