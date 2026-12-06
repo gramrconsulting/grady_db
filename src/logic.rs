@@ -86,9 +86,11 @@ pub enum GraphError {
         "the path of the new child would be {0} bytes; a DynamoDB sort key holds at most 1,024"
     )]
     PathTooLong(usize),
-    #[error("tree {0:?} is not the path-indexed tree, which alone answers this step")]
+    #[error("tree {0:?} is not indexed by path, which alone answers this step")]
     NotPathIndexed(TreeName),
-    #[error("edge label {0:?} is not one the path index declares, so its edges are not indexed")]
+    #[error(
+        "edge label {0:?} is not one the tree's path index declares, so its edges are not indexed"
+    )]
     NotEdgeIndexed(Label),
     #[error("an edge from vertex {1:?} to itself cannot be an edge of tree {0:?}")]
     TreeLoop(TreeName, VertexId),
@@ -744,7 +746,7 @@ where
         .collect())
 }
 
-/// The index part of a write of `edge`, whose label the path index declares: its source's keys
+/// The index part of a write of `edge`, whose label `index` declares: its source's keys
 /// as `read`, and the edge's keys from them, or from an `attach` that places the source now.
 fn indexed_edge(
     index: &PathIndex,

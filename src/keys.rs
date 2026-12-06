@@ -7,8 +7,8 @@
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
 //! - Closure:  pk = `T#<tree>#<ancestor>`, sk = `<descendant's label>#<depth, 3 digits>#<descendant>`
-//! - Membership: pk = `V#<id>`, sk = `T#<tree>`, for a vertex attached in the path-indexed tree
-//! - An out-edge of a label the path index declares, from a source in the path-indexed tree,
+//! - Membership: pk = `V#<id>`, sk = `T#<tree>`, per path-indexed tree a vertex is attached in
+//! - An out-edge of a label a path index declares, from a source in that index's tree,
 //!   also carries `lblx` = `E#<tree>#<head>#<edge label>` and `tpth` = the source's path
 //!
 //! The keys are the attributes `pk` and `sk`; every attribute grady owns is reserved
@@ -80,7 +80,7 @@ pub struct EdgeIndexKeys {
     pub path: TreePath,
 }
 
-/// Part of an [`EdgeWrite`] of a label the path index declares: the vertex `source` still has
+/// Part of an [`EdgeWrite`] of a label a path index declares: the vertex `source` still has
 /// the path of the index keys it was `read` with (`None`: outside the tree), and the out-edge item carries
 /// `keys` (`None`: its source is outside the tree).
 #[derive(Debug, Clone, PartialEq, Eq)]
