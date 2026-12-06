@@ -68,8 +68,8 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 | `order(key, Order::Asc \| Order::Desc)` | both, not in a body | stable sort by the property; traversers lacking it dropped | vertex: batch read; edge: none |
 | `ancestors(tree)` | vertex | each ancestor in a declared tree | the start vertices' batch read only |
 | `descendants(tree, label)` | vertex | each descendant, of one vertex label or any | the starts' batch read and, beside it, one index query per distinct vertex, which is the answer for a vertex at the partition depth; below that depth one more query, above it one per level down to that depth and one per partition. The vertices found come with label and properties |
-| `children(tree, label)` | vertex | each child in the path-indexed tree, of one vertex label or any; `NotPathIndexed` for another tree | one index query per distinct vertex; the children come with label and properties |
-| `subtree_out_e(tree, label)` | vertex -> edge | the out-edges of `label` from the vertex and each of its descendants in the path-indexed tree, with their properties; `label` must be in its `edge_labels` (`NotEdgeIndexed`), the tree indexed by path (`NotPathIndexed`). A root's own edges are not indexed | as `descendants` in the path-indexed tree, on the `labels` GSI: for a vertex at the partition depth the starts' batch read and, beside it, one query; below it one more query; above it one query per level down to it and one per partition |
+| `children(tree, label)` | vertex | each child in a declared tree, of one vertex label or any; `NotPathIndexed` for a tree the handle does not declare | one index query per distinct vertex; the children come with label and properties |
+| `subtree_out_e(tree, label)` | vertex -> edge | the out-edges of `label` from the vertex and each of its descendants in the tree, with their properties; `label` must be in its `edge_labels` (`NotEdgeIndexed`), the tree declared (`NotPathIndexed`). A root's own edges are not indexed | as `descendants`, on the `labels` GSI: for a vertex at the partition depth the starts' batch read and, beside it, one query; below it one more query; above it one query per level down to it and one per partition |
 | `nearest(tree, sub)` | vertex | the vertex itself if `sub` yields something from it, else its nearest ancestor that does; dropped if none | the starts' batch read, then `sub` once over all distinct candidates |
 | `repeat(body)` ... `.times(n)` | vertex | bounded repeats, below | one run of the body per round |
 
@@ -122,7 +122,7 @@ All terminals are `async` methods on the traversal, with no storage argument (th
 | `ids` | vertex | `Vec<VertexId>` | none |
 | `vertices` | vertex | `Vec<Vertex>` | batch read of vertices not yet cached; missing ones dropped |
 | `edges` | edge | `Vec<EdgeWithProperties>` | none |
-| `edges_with_paths` | edge | `Vec<(EdgeWithProperties, Option<TreePath>)>`: each edge with its source's path in the tree whose path index declares the edge's label, where the run learnt it (from `subtree_out_e` or a read of the source), else `None` | none |
+| `edges_with_paths` | edge | `Vec<(EdgeWithProperties, Option<TreePath>)>`: each edge with its source's path in the tree whose `edge_labels` declares the edge's label, where the run learnt it (from `subtree_out_e` or a read of the source), else `None` | none |
 | `paths` | both | `Vec<Vec<Element>>` | none |
 | `count` | both | `usize` | none |
 | `values(key)` | both | `Vec<Value>` of elements that have the key | vertices: batch read |
@@ -145,5 +145,5 @@ In the core, `traversal::edges` shares its name with `logic::edges`; import it b
 - Edge starts (`E()`), a full scan (`V()`).
 - Server-side top n; aggregation over values (sum, mean, max).
 - `choose`, `coalesce`, side effects, `select`/`as`.
-- Depth bounds on `descendants`; `parent`/`children` tree steps (children is a hop over the tree's labels).
+- Depth bounds on `descendants`; a `parent` tree step (the parent is the last of a vertex's ancestors).
 - An index on edge properties.
