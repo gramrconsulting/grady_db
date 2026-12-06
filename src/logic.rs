@@ -241,7 +241,8 @@ where
 /// else `StoreError::HasEdges` if it counts edge items. Edges are not removed with it: more than
 /// 100 items cannot go in one transaction.
 ///
-/// Index items follow `indexes` as passed now, as in [`update_vertex`].
+/// Index items follow `indexes` as passed now, as in [`update_vertex`]; more than 99 of them
+/// are refused after the read ([`GraphError::TransactionTooLarge`]).
 pub async fn delete_vertex<G, GF, D, DF>(
     id: &VertexId,
     indexes: &Indexes,
@@ -260,9 +261,13 @@ where
     };
     let (revision, born) = (record.revision, record.born.clone());
     let vertex = parse_vertex(id, record)?;
-    let index = (vertex.properties.iter())
+    let index: Vec<Key> = (vertex.properties.iter())
         .flat_map(|(k, value)| index_items(indexes, id, k, value))
         .collect();
+    let operations = 1 + index.len();
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
     let write = VertexDelete {
         key,
         revision,
@@ -2626,6 +2631,34 @@ mod tests {
             .await
             .unwrap();
         assert!(store.has_item("P#k49#I#1", "V#alice"));
+    }
+
+    /// Given alice added with 50 equality-indexed keys, when she is deleted with all 50 declared
+    /// both-indexed, then the delete needs 1 + 100 = 101 operations and is refused with no write.
+    #[tokio::test]
+    async fn a_delete_that_exceeds_one_transaction_is_refused() {
+        let store = Store::default();
+        let keys: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
+        let declared = |kind| -> Indexes { keys.iter().map(|k| (key(k), kind)).collect() };
+        let props: Vec<(&str, Value)> = keys.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+        store
+            .add_declared(
+                &vertex("alice", "person", &props),
+                &declared(IndexKind::Equality),
+            )
+            .await
+            .unwrap();
+        let writes = std::cell::Cell::new(0);
+
+        let get = |k| store.get_vertex(k);
+        let got = delete_vertex(&v("alice"), &declared(IndexKind::Both), get, |_| {
+            writes.set(writes.get() + 1);
+            async { Ok(()) }
+        })
+        .await;
+
+        assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(writes.get(), 0);
     }
 
     /// Given 25 both-indexed keys, when all are changed, then the update may need
