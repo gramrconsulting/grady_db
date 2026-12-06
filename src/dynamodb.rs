@@ -297,6 +297,17 @@ fn vertex_update(
             names.insert(kids, format!("{KIDS}{}", a.tree));
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.child == *key) {
+            // The attach copies the child's properties: it holds only on the revision read.
+            unchanged(
+                &mut conditions,
+                &mut names,
+                &mut values,
+                &format!("a{i}"),
+                index.revision,
+                &index.born,
+            );
+            add.push(format!("#{REVISION} :one"));
+            values.insert(":one".into(), number(1));
             let keys = &index.keys;
             let attributes = [
                 (PATH, keys.path.as_str()),
@@ -353,6 +364,16 @@ fn vertex_update(
             names.insert(up, format!("{UP}{}", d.tree));
         }
         if d.indexed && d.child == *key {
+            unchanged(
+                &mut conditions,
+                &mut names,
+                &mut values,
+                &format!("d{i}"),
+                d.revision,
+                &d.born,
+            );
+            add.push(format!("#{REVISION} :one"));
+            values.insert(":one".into(), number(1));
             for name in [PATH, SUBTREE, LABELS, CHILDREN, SIBLING] {
                 remove.push(placeholder(name));
                 names.insert(placeholder(name), name.to_owned());
@@ -409,6 +430,23 @@ fn vertex_update(
         .build()
         .map_err(other)?;
     Ok(TransactWriteItem::builder().update(update).build())
+}
+
+/// Conditions a vertex update on the revision and creation stamp as read, under value
+/// placeholders tagged `tag`.
+fn unchanged(
+    conditions: &mut Vec<String>,
+    names: &mut HashMap<String, String>,
+    values: &mut HashMap<String, AttributeValue>,
+    tag: &str,
+    revision: u64,
+    born: &str,
+) {
+    conditions.push(format!("#{REVISION} = :r{tag} AND #{BORN} = :b{tag}"));
+    names.insert(placeholder(REVISION), REVISION.to_owned());
+    names.insert(placeholder(BORN), BORN.to_owned());
+    values.insert(format!(":r{tag}"), AttributeValue::N(revision.to_string()));
+    values.insert(format!(":b{tag}"), AttributeValue::S(born.to_owned()));
 }
 
 /// Applies an edge write in one transaction, each vertex's degree and tree changes in one

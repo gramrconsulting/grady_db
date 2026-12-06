@@ -451,7 +451,8 @@ where
 /// [`add_edge`] where the tree `index` names is indexed by path: an attach there writes no
 /// closure item, so it is 4 operations at any depth. The child's path is the parent's as read
 /// plus a ULID from `ulid_fn`, so siblings attached at once do not conflict; a parent moved
-/// since the read is a [`GraphError::Conflict`]. A path over 1,024 bytes is refused
+/// since the read is a [`GraphError::Conflict`], as is a child whose revision moved since: the
+/// attach copies its properties, and moves its revision on. A path over 1,024 bytes is refused
 /// ([`GraphError::PathTooLong`], after the read).
 ///
 /// An edge of a label `index` declares in its `edge_labels` reads its source first, strongly
@@ -570,7 +571,8 @@ where
 }
 
 /// [`remove_edge`] where the tree `index` names is indexed by path: a detach there removes the
-/// child's index keys with its ancestors. When `index` declares edge labels, the child's out-edges of those
+/// child's index keys with its ancestors, holding on its revision as read and moving it on, as
+/// in [`add_edge_indexed`]. When `index` declares edge labels, the child's out-edges of those
 /// labels lose their keys, read, guarded and split between the transaction and follow-ups with
 /// `reindex_edges_fn` as in [`add_edge_indexed`].
 pub async fn remove_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
@@ -781,7 +783,16 @@ where
         ancestors.push((*parent).clone());
         let (index, reindex) = match index.filter(|i| i.tree == *tree) {
             Some(i) => {
-                let indexed = indexed(i, record(parent)?, &ancestors, &label, child, ulid_fn())?;
+                let parent_record = record(parent)?;
+                let indexed = indexed(
+                    i,
+                    parent_record,
+                    child_record,
+                    &ancestors,
+                    &label,
+                    child,
+                    ulid_fn(),
+                )?;
                 let keys = Some(&indexed.keys);
                 // The edge added here gets its keys from its put; re-indexing it too would be
                 // a second operation on its item when it already exists.
@@ -811,11 +822,12 @@ where
     Ok(attach)
 }
 
-/// The index keys of `child`, labelled `label`, with the path component `ulid` under the
-/// vertex `parent` as read, the last of `ancestors`.
+/// The index keys of `child`, labelled `label` and read as `child_record`, with the path
+/// component `ulid` under the vertex `parent` as read, the last of `ancestors`.
 fn indexed(
     index: &PathIndex,
     parent: &Record,
+    child_record: &Record,
     ancestors: &[VertexId],
     label: &Label,
     child: &VertexId,
@@ -831,6 +843,8 @@ fn indexed(
     // the child heads its own.
     let head = ancestors.get(index.partition_depth).unwrap_or(child);
     Ok(Indexed {
+        revision: child_record.revision,
+        born: child_record.born.clone(),
         above: parent_path.cloned(),
         keys: IndexKeys {
             path,
@@ -1125,6 +1139,8 @@ where
             },
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             indexed,
+            revision: record.revision,
+            born: record.born.clone(),
             reindex,
         });
     }

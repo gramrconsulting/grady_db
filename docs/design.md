@@ -49,6 +49,7 @@
   - Open: the layout change needs existing tables rewritten (no backfill).
   - Provisional (2026-12-06, mine): a vertex keeps each tree's path on its own item under a name no GSI uses (`pth#<tree>`), beside `up#<tree>` and `chldn#<tree>`, so writes read and condition it on the operation they already have and tree reads take a start's path from its vertex read.
   - Provisional: an attach or detach copies or drops the child's properties, so it bumps the child's `rev` and is conditioned on `rev` as read, as `update_vertex` is; otherwise an update planned before an attach misses the new membership item, or an attach copies properties an update has since changed.
+  - Provisional (mine): the condition also holds `crtd` as read, as `update_vertex`'s does, since a child deleted and added again restarts at revision 0.
   - Provisional: an attach is 5 operations (two edge puts, two vertex updates, the membership put), a detach 5 likewise; the room for re-indexed out-edges shrinks by one.
   - Provisional: an out-edge item holds one `lblx` and `tpth`, so an edge label may be declared in the `edge_labels` of one tree only; a declaration naming one label in two is refused. (`shortcut:` edge membership items would lift it, when a use needs one edge label indexed in two trees.)
 - **Edges of declared labels are indexed by their source's path** (decided 2026-12-05), so all edges of one label from a partition of the path-indexed tree (every weight edge of a company) are one query instead of one per source vertex.

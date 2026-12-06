@@ -255,6 +255,11 @@ impl Memory {
             if a.index.as_ref().is_some_and(moved) {
                 return Err(StoreError::Conflict);
             }
+            let child = record(&mut items, &a.child);
+            let changed = |i: &Indexed| (child.revision, &child.born) != (i.revision, &i.born);
+            if a.index.as_ref().is_some_and(changed) {
+                return Err(StoreError::Conflict);
+            }
             if a.reindex
                 .as_ref()
                 .is_some_and(|r| !holds(&items, &a.child, r))
@@ -283,7 +288,9 @@ impl Memory {
             let parent = record(&mut items, &a.parent);
             parent.trees.entry(a.tree).or_default().children += 1;
             if let Some(i) = a.index {
-                record(&mut items, &a.child).position.keys = Some(i.keys);
+                let child = record(&mut items, &a.child);
+                child.position.keys = Some(i.keys);
+                child.revision += 1;
             }
             reindexed(&mut items, a.reindex.into_iter().flat_map(|r| r.edges));
             items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
@@ -335,7 +342,9 @@ impl Memory {
             if child.ancestors != d.ancestors || child.children > 0 {
                 return Err(StoreError::Conflict);
             }
-            if record(&mut items, &d.child).label != d.label {
+            let child = record(&mut items, &d.child);
+            let changed = (child.revision, &child.born) != (d.revision, &d.born);
+            if child.label != d.label || (d.indexed && changed) {
                 return Err(StoreError::Conflict);
             }
             if d.reindex
@@ -360,7 +369,9 @@ impl Memory {
             let child = &mut record(&mut items, &d.child).trees;
             child.entry(d.tree.clone()).or_default().ancestors.clear();
             if d.indexed {
-                record(&mut items, &d.child).position.keys = None;
+                let child = record(&mut items, &d.child);
+                child.position.keys = None;
+                child.revision += 1;
             }
             reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));
             let parent = &mut record(&mut items, &d.parent).trees;

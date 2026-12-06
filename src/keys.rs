@@ -48,7 +48,8 @@ pub struct Record {
     /// Edge items in the vertex's partition: storage bookkeeping, not a property.
     pub degree: u64,
     /// Moves on with every property write, so a write based on a read can check nothing
-    /// changed since; edge writes leave it alone.
+    /// changed since; edge writes leave it alone, but for an attach or detach in the
+    /// path-indexed tree, which copies or drops the properties.
     pub revision: u64,
     /// The ULID storage gave the item when it was written (`crtd`), unique per add: a vertex deleted
     /// and added again restarts its revision but gets a new stamp.
@@ -126,6 +127,10 @@ pub struct EdgeReindex {
 pub struct Indexed {
     pub above: Option<TreePath>,
     pub keys: IndexKeys,
+    /// The child's revision and creation stamp as read, which must still hold; its revision
+    /// moves on, as the attach copies its properties.
+    pub revision: u64,
+    pub born: String,
 }
 
 /// Where a vertex stands in one tree, as stored.
@@ -205,8 +210,11 @@ pub struct Detach {
     pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
-    /// In the path-indexed tree: the child's index keys go too.
+    /// In the path-indexed tree: the child's index keys go too, it must still be at `revision`
+    /// and `born` as read, and its revision moves on, as the detach drops its copied properties.
     pub indexed: bool,
+    pub revision: u64,
+    pub born: String,
     /// Set in the path-indexed tree when its index declares edge labels.
     pub reindex: Option<Reindex>,
 }

@@ -2318,6 +2318,81 @@ async fn path_under(client: &Client, table: &str, id: &str, above: &str) -> Stri
     path
 }
 
+/// Given acme and north in DynamoDB and the org tree indexed by path
+/// When an update of north lands after an attach of north under acme planned after it, and a
+/// detach, then an attach, of north each land after an update planned after them
+/// Then each late write is refused as a conflict and writes nothing; the attach and the
+/// detach each move north's revision on, as does each update: 1, 2, 3, 4.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
+    let (client, table) = plant("path-revision").await;
+    let none = Indexes::new();
+    let site = edge("acme", "has_site", "north");
+    let revision = async || {
+        let read = db_get_vertex(&client, &table, vertex_key(&v("north")), Read::Strong);
+        read.await.unwrap().unwrap().revision
+    };
+    let rename = async |name: &str| {
+        let changes = [("name", Some(Value::Str(name.into())))];
+        update(&client, &table, "north", &changes, &none)
+            .await
+            .unwrap();
+    };
+    let get = |k| get_vertices(&client, &table, k, Read::Strong);
+    let edges = |k| query_edges(&client, &table, k, Read::Strong);
+    let reindex = |w| reindex_edges(&client, &table, w);
+    let (trees, index) = (org_tree(), org_index());
+
+    let changes: BTreeMap<_, _> = [(key("name"), Some(Value::Str("N".into())))].into();
+    let late = update_vertex(
+        &v("north"),
+        &changes,
+        &none,
+        |k| db_get_vertex(&client, &table, k, Read::Strong),
+        |w| async {
+            attach_path(&client, &table, &site).await.unwrap();
+            db_update_vertex(&client, &table, w).await
+        },
+    )
+    .await;
+    assert_eq!(late, Err(GraphError::Conflict));
+    assert_eq!(revision().await, 1);
+
+    let delete = |w| async {
+        rename("S").await;
+        delete_edge(&client, &table, w).await
+    };
+    let late = remove_edge_indexed(&site, &trees, Some(&index), get, edges, delete, reindex);
+    assert_eq!(late.await, Err(GraphError::Conflict));
+    assert_eq!(revision().await, 2);
+    detach_path(&client, &table, &site).await.unwrap();
+    assert_eq!(revision().await, 3);
+
+    let put = |w| async {
+        rename("T").await;
+        put_edge(&client, &table, w).await
+    };
+    let props = Properties::new();
+    let late = add_edge_indexed(
+        &site,
+        &props,
+        &trees,
+        Some(&index),
+        get,
+        edges,
+        put,
+        reindex,
+        ulid,
+    );
+    assert_eq!(late.await, Err(GraphError::Conflict));
+    assert_eq!(
+        position(&client, &table, "north").await,
+        Position::default()
+    );
+    assert_eq!(revision().await, 4);
+}
+
 /// The position in the path-indexed tree stored on `id`'s vertex item.
 async fn position(client: &Client, table: &str, id: &str) -> Position {
     let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong);

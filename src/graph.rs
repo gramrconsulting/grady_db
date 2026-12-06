@@ -1498,6 +1498,117 @@ mod tests {
         assert_eq!(path_of(&g, "c").await, path(&[1, 3]));
     }
 
+    async fn revision_of(g: &Graph, id: &str) -> u64 {
+        let key = crate::keys::vertex_key(&v(id));
+        let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
+        record.unwrap().revision
+    }
+
+    /// Given r and c in a path tree
+    /// When c is attached under r, then detached
+    /// Then each moves c's revision on (1, then 2), as each copies or drops its properties; r
+    /// stays at 0.
+    #[tokio::test]
+    async fn an_attach_or_detach_in_a_path_tree_moves_the_child_revision() {
+        let g = pathed(0);
+        grown(&g, &[("r", "c")]).await;
+        assert_eq!(
+            (revision_of(&g, "r").await, revision_of(&g, "c").await),
+            (0, 1)
+        );
+        g.remove_edge("r", "has", "c").await.unwrap();
+        assert_eq!(
+            (revision_of(&g, "r").await, revision_of(&g, "c").await),
+            (0, 2)
+        );
+    }
+
+    /// Given r and c in a path tree, and an update of c's name computed from a read
+    /// When c is attached under r before the update lands
+    /// Then the update conflicts and writes nothing: the attach copied c's properties as read.
+    #[tokio::test]
+    async fn an_update_planned_before_an_attach_conflicts() {
+        let g = pathed(0);
+        for id in ["r", "c"] {
+            g.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        let named = BTreeMap::from([(key("name"), Some(Value::Str("C".into())))]);
+
+        let late = logic::update_vertex(
+            &v("c"),
+            &named,
+            &g.indexes,
+            |k| (g.storage.get_vertex)((k, Read::Strong)),
+            |w| async {
+                g.add_edge("r", "has", "c", [] as [(&str, Value); 0])
+                    .await
+                    .unwrap();
+                (g.storage.update_vertex)(w).await
+            },
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::Conflict));
+        let c = g.get_vertex("c").await.unwrap().unwrap();
+        assert_eq!(c.properties, Properties::new());
+    }
+
+    /// Given r and c in a path tree, and an attach of c under r computed from a read
+    /// When c's name is updated before the attach lands, and likewise for its detach
+    /// Then the attach and the detach conflict and write nothing: they would copy or drop
+    /// properties c no longer has.
+    #[tokio::test]
+    async fn an_attach_or_detach_planned_before_an_update_conflicts() {
+        let g = pathed(0);
+        for id in ["r", "c"] {
+            g.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        let rename = async |name: &str| {
+            let changes = [("name", Some(Value::Str(name.into())))];
+            g.update_vertex("c", changes).await.unwrap();
+        };
+        let has = edge("r", "has", "c").unwrap();
+        let (get, edges, reindex) = (
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.reindex_edges)(w),
+        );
+
+        let put = |w| async {
+            rename("C").await;
+            (g.storage.put_edge)(w).await
+        };
+        let (trees, index) = (&g.trees, g.path_index.as_ref());
+        let props = Properties::new();
+        let late = logic::add_edge_indexed(
+            &has,
+            &props,
+            trees,
+            index,
+            get,
+            edges,
+            put,
+            reindex,
+            &g.storage.ulid,
+        );
+        assert_eq!(late.await, Err(GraphError::Conflict));
+        assert_eq!(position(&g, "c").await.keys, None);
+
+        g.add_edge("r", "has", "c", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let delete = |w| async {
+            rename("D").await;
+            (g.storage.delete_edge)(w).await
+        };
+        let late = logic::remove_edge_indexed(&has, trees, index, get, edges, delete, reindex);
+        assert_eq!(late.await, Err(GraphError::Conflict));
+        assert_eq!(path_of(&g, "c").await, path(&[1]));
+    }
+
     /// Given a chain in a path tree, each level adding a 27-byte component to the path
     /// Then level 37 (999 bytes) is attached and level 38 (1,026) is refused: a path tree is
     /// shallower than the 96 levels a closure tree allows.
