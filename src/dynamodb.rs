@@ -794,15 +794,6 @@ pub async fn query_index(
         .index_name(index)
         .expression_attribute_names("#h", hash)
         .expression_attribute_values(":h", AttributeValue::S(query.partition));
-    // shortcut: vertex items still share these GSIs, so only membership items are read; drop
-    // this filter when the vertex items leave them.
-    let request = match query.index {
-        TreeIndex::Edges => request,
-        _ => request
-            .filter_expression("begins_with(#sk, :member)")
-            .expression_attribute_names("#sk", SK)
-            .expression_attribute_values(":member", AttributeValue::S("T#".into())),
-    };
     let request = match query.prefix.is_empty() {
         true => request.key_condition_expression("#h = :h"),
         false => request

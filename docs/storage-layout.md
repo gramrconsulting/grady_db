@@ -164,7 +164,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 | an equality index start | Query `pk = P#... AND begins_with(sk, V#)`, all pages |
 | a range index start | Query `pk = R#...` with `BETWEEN`, `>=` or `<=` on `sk`, all pages |
 | a tree's descendants | Query `pk = T#<tree>#<ancestor>`, with `begins_with(sk, <label>#)` for one label, all pages |
-| descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages, filtered to membership items (`begins_with(sk, T#)`), as vertex items share the partitions; eventually consistent only (a GSI has no consistent read) |
+| descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages, reading membership items only; eventually consistent only (a GSI has no consistent read) |
 | declared out-edges of a subtree (`subtree_out_e`) | Query on the `labels` GSI, `lblx = E#<tree>#<head>#<label>`, with `begins_with(tpth, ...)` below the head, all pages; eventually consistent only |
 | a child's declared out-edges before its attach or detach, or a vertex's in `reindex_out_edges` | Query `pk = V#<child> AND begins_with(sk, O#<label>#)`, strongly consistent, all pages |
 
