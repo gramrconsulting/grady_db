@@ -20,7 +20,7 @@ use futures_util::stream::FuturesUnordered;
 
 pub use crate::domain::Labels;
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, PathIndex, Predicate, Properties,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Order, PathIndexes, Predicate, Properties,
     PropertyKey, Select, TreeName, Value, Vertex, VertexId,
 };
 use crate::keys::{
@@ -117,19 +117,25 @@ enum Step {
     PathOutE(usize, TreeName, Label, bool),
 }
 
-/// `steps` with the tree steps of the path-indexed tree `index` names set to read its indexes.
-fn steps_indexed(steps: Vec<Step>, index: &PathIndex) -> Vec<Step> {
-    let all = |steps: Vec<Step>| steps_indexed(steps, index);
+/// `steps` with the tree steps of each path-indexed tree set to read its indexes.
+fn steps_indexed(steps: Vec<Step>, indexes: &PathIndexes) -> Vec<Step> {
+    let all = |steps: Vec<Step>| steps_indexed(steps, indexes);
     (steps.into_iter())
         .map(|step| match step {
-            Step::Descendants(tree, label) if tree == index.tree => {
-                Step::PathDescendants(index.partition_depth, tree, label)
+            Step::Descendants(tree, label) => match indexes.get(&tree) {
+                Some(index) => Step::PathDescendants(index.partition_depth, tree, label),
+                None => Step::Descendants(tree, label),
+            },
+            Step::Children(tree, label) if indexes.get(&tree).is_some() => {
+                Step::PathChildren(tree, label)
             }
-            Step::Children(tree, label) if tree == index.tree => Step::PathChildren(tree, label),
-            Step::SubtreeOutE(tree, label) if tree == index.tree => {
-                let declared = index.edge_labels.contains(&label);
-                Step::PathOutE(index.partition_depth, tree, label, declared)
-            }
+            Step::SubtreeOutE(tree, label) => match indexes.get(&tree) {
+                Some(index) => {
+                    let declared = index.edge_labels.contains(&label);
+                    Step::PathOutE(index.partition_depth, tree, label, declared)
+                }
+                None => Step::SubtreeOutE(tree, label),
+            },
             Step::Where(sub) => Step::Where(all(sub)),
             Step::Not(sub) => Step::Not(all(sub)),
             Step::Union(branches) => Step::Union(branches.into_iter().map(all).collect()),
@@ -657,20 +663,17 @@ impl<At> Traversal<At> {
 }
 
 impl<At> Traversal<At> {
-    /// This traversal with the tree steps of the path-indexed tree `index` names, if any, set
-    /// to read its indexes. Without it `descendants` reads closure items, which a path-indexed
-    /// tree has none of, and `children` and `subtree_out_e` are refused.
-    pub fn indexed(mut self, index: Option<&PathIndex>) -> Self {
-        let Some(index) = index else {
-            return self;
-        };
+    /// This traversal with the tree steps of each tree `indexes` names set to read its
+    /// indexes. In any other tree `descendants` reads closure items, which a path-indexed tree
+    /// has none of, and `children` and `subtree_out_e` are refused.
+    pub fn indexed(mut self, indexes: &PathIndexes) -> Self {
         let stage = |stage| match stage {
             Stage::Step(step) => {
-                let mut steps = steps_indexed(vec![step], index);
+                let mut steps = steps_indexed(vec![step], indexes);
                 Stage::Step(steps.remove(0))
             }
             Stage::Repeat { body, repeat } => Stage::Repeat {
-                body: steps_indexed(body, index),
+                body: steps_indexed(body, indexes),
                 repeat,
             },
         };

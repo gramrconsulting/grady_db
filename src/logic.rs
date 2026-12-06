@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::domain::{
-    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, ParseError, PathIndex, Predicate,
-    Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
+    Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, ParseError, PathIndex,
+    PathIndexes, Predicate, Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 
 use crate::keys::{
@@ -452,7 +452,7 @@ where
         edge,
         properties,
         trees,
-        None,
+        &PathIndexes::default(),
         get_vertices_fn,
         no_edges,
         put_edge_fn,
@@ -462,19 +462,19 @@ where
     .await
 }
 
-/// [`add_edge`] where the tree `index` names is indexed by path: an attach there writes no
+/// [`add_edge`] where the trees `indexes` name are indexed by path: an attach there writes no
 /// closure item but the child's membership item, so it is 5 operations at any depth. The child's path is the parent's as read
 /// plus a ULID from `ulid_fn`, so siblings attached at once do not conflict; a parent moved
 /// since the read is a [`GraphError::Conflict`], as is a child whose revision moved since: the
 /// attach copies its properties, and moves its revision on. A path over 1,024 bytes is refused
 /// ([`GraphError::PathTooLong`], after the read).
 ///
-/// An edge of a label `index` declares in its `edge_labels` reads its source first, strongly
-/// consistent, and its out-edge item carries the source's place in the path-indexed tree (none
+/// An edge of a label an index declares in its `edge_labels` reads its source first, strongly
+/// consistent, and its out-edge item carries the source's place in that index's tree (none
 /// for a source outside it, a root included); the write holds only if the source is still where
 /// it was read, else [`GraphError::Conflict`].
 ///
-/// When `index` declares edge labels, an attach also gives the child's out-edges of those labels
+/// When the index declares edge labels, an attach there also gives the child's out-edges of those labels
 /// their keys: they are read with `query_edges_fn` (strongly consistent, one query per label
 /// prefix, none when the child has no edge), and the write holds only if the child's degree is
 /// as read and each of them still exists. The edges that fit go in the attach's transaction (95
@@ -489,7 +489,7 @@ pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF, U>(
     edge: &Edge,
     properties: &Properties,
     trees: &Trees,
-    index: Option<&PathIndex>,
+    indexes: &PathIndexes,
     get_vertices_fn: G,
     query_edges_fn: E,
     put_edge_fn: F,
@@ -505,7 +505,7 @@ where
     Fut: Future<Output = Result<(), StoreError>>,
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
-    // Fn, not FnOnce, only to be called in a loop: one tree at most is indexed by path.
+    // Fn: one ULID per path-indexed tree the edge attaches its child in.
     U: Fn() -> Ulid,
 {
     let source = vertex_key(&edge.source);
@@ -513,17 +513,17 @@ where
     if let Some((tree, ..)) = roles.first().filter(|_| edge.source == edge.target) {
         return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
     }
-    let declared = index.is_some_and(|i| i.edge_labels.contains(&edge.label));
-    let read = match (roles.is_empty(), declared) {
+    let declared = indexes.of_edge_label(&edge.label);
+    let read = match (roles.is_empty(), declared.is_some()) {
         (true, false) => HashMap::new(),
         // Outside any tree only the source's place is needed.
         (source_only, _) => read_ends(edge, source_only, get_vertices_fn).await?,
     };
     let mut attach = match roles.is_empty() {
         true => Vec::new(),
-        false => attaching(edge, &roles, index, &read, &query_edges_fn, &ulid_fn).await?,
+        false => attaching(edge, &roles, indexes, &read, &query_edges_fn, &ulid_fn).await?,
     };
-    let indexed = match index.filter(|_| declared) {
+    let indexed = match declared {
         Some(index) => Some(indexed_edge(index, edge, &read, &attach)?),
         None => None,
     };
@@ -556,7 +556,7 @@ where
         StoreError::Missing(_) => GraphError::VertexMissing(edge.target.clone()),
         e => storage(e),
     })?;
-    followed(edge, index, later, &query_edges_fn, &reindex_edges_fn).await
+    followed(edge, indexes, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
 /// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
@@ -584,18 +584,19 @@ where
     let no_edges = |_| std::future::ready(Ok(Vec::new()));
     let no_reindex = |_| std::future::ready(Ok(()));
     let get = get_vertices_fn;
-    remove_edge_indexed(edge, trees, None, get, no_edges, delete_edge_fn, no_reindex).await
+    let none = &PathIndexes::default();
+    remove_edge_indexed(edge, trees, none, get, no_edges, delete_edge_fn, no_reindex).await
 }
 
-/// [`remove_edge`] where the tree `index` names is indexed by path: a detach there removes the
+/// [`remove_edge`] where the trees `indexes` name are indexed by path: a detach there removes the
 /// child's path and membership item with its ancestors, holding on its revision as read and moving it on, as
-/// in [`add_edge_indexed`]. When `index` declares edge labels, the child's out-edges of those
+/// in [`add_edge_indexed`]. When the index declares edge labels, the child's out-edges of those
 /// labels lose their keys, read, guarded and split between the transaction and follow-ups with
 /// `reindex_edges_fn` as in [`add_edge_indexed`].
 pub async fn remove_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
     edge: &Edge,
     trees: &Trees,
-    index: Option<&PathIndex>,
+    indexes: &PathIndexes,
     get_vertices_fn: G,
     query_edges_fn: E,
     delete_edge_fn: F,
@@ -615,7 +616,7 @@ where
     let roles = tree_roles(edge, trees);
     let (mut detach, stay) = match roles.is_empty() {
         true => (Vec::new(), Vec::new()),
-        false => detaching(edge, &roles, index, get_vertices_fn, &query_edges_fn).await?,
+        false => detaching(edge, &roles, indexes, get_vertices_fn, &query_edges_fn).await?,
     };
     // As in an attach; a detach deletes no closure item beyond those the attach wrote.
     let operations = 4 + detach
@@ -639,7 +640,7 @@ where
         StoreError::Missing(key) if delete.contains(&key) => GraphError::EdgeMissing(edge.clone()),
         e => storage(e),
     })?;
-    followed(edge, index, later, &query_edges_fn, &reindex_edges_fn).await
+    followed(edge, indexes, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
 /// Sets (`Some`) or removes (`None`) properties of `edge` on both its items. There is no read:
@@ -810,7 +811,7 @@ fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, Graph
 async fn attaching<E, EF, U>(
     edge: &Edge,
     roles: &[(&TreeName, &VertexId, &VertexId)],
-    index: Option<&PathIndex>,
+    indexes: &PathIndexes,
     read: &HashMap<Key, Record>,
     query_edges_fn: &E,
     ulid_fn: &U,
@@ -843,7 +844,7 @@ where
             .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
         let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
         ancestors.push((*parent).clone());
-        let (index, reindex) = match index.filter(|i| i.tree == *tree) {
+        let (index, reindex) = match indexes.get(tree) {
             Some(i) => {
                 let parent_record = record(parent)?;
                 let indexed = indexed(
@@ -1068,7 +1069,7 @@ fn overflow(
 /// source moved again since is left to that move, which re-indexes all its edges.
 async fn followed<E, EF, R, RF>(
     edge: &Edge,
-    index: Option<&PathIndex>,
+    indexes: &PathIndexes,
     later: Vec<EdgeReindex>,
     query_edges_fn: &E,
     reindex_edges_fn: &R,
@@ -1079,10 +1080,11 @@ where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
-    let Some(index) = index else {
-        return Ok(());
-    };
     for write in later {
+        // Each write re-indexes its source in the tree whose path index made it.
+        let Some(index) = indexes.iter().find(|i| i.tree.as_str() == write.tree) else {
+            continue;
+        };
         let source = vertex_key(&edge.source) == write.source;
         let child = if source { &edge.source } else { &edge.target };
         let again = async || {
@@ -1132,7 +1134,7 @@ fn closure_items(
 async fn detaching<G, GF, E, EF>(
     edge: &Edge,
     roles: &[(&TreeName, &VertexId, &VertexId)],
-    index: Option<&PathIndex>,
+    indexes: &PathIndexes,
     get_vertices_fn: G,
     query_edges_fn: &E,
 ) -> Result<(Vec<Detach>, Vec<Stay>), GraphError>
@@ -1178,7 +1180,7 @@ where
         }
         let label =
             Label::parse(&record.label).map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
-        let path_index = index.filter(|i| i.tree == **tree);
+        let path_index = indexes.get(tree);
         // The edge removed here is not given keys: it goes.
         let removed = edge_key(Direction::Out, edge);
         let reindex = match path_index {
