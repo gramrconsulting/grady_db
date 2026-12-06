@@ -1091,6 +1091,10 @@ where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
+    // Every tree's follow-up runs; the first failure is reported.
+    // shortcut: it names one child, though two trees with opposite parent ends may each leave
+    // one; report both when a caller repairs from the error alone.
+    let mut failed = None;
     for write in later {
         // Each write re-indexes its source in the tree whose path index made it.
         let Some(index) = indexes.iter().find(|i| i.tree.as_str() == write.tree) else {
@@ -1112,10 +1116,10 @@ where
             first => settled(first),
         };
         if let Err(e) = done {
-            return Err(GraphError::ReindexIncomplete(child.clone(), Box::new(e)));
+            failed.get_or_insert(GraphError::ReindexIncomplete(child.clone(), Box::new(e)));
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// A follow-up's outcome: done, or stopped by a later move of its source, or failed.

@@ -2220,42 +2220,8 @@ mod tests {
     #[tokio::test]
     async fn one_edge_attaches_in_two_path_indexed_trees() {
         let memory = Memory::new();
-        let index = |name, label| PathIndex {
-            tree: tree(name),
-            partition_depth: 0,
-            edge_labels: Labels::from(Label::parse(label).unwrap()),
-        };
-        let in_edges = || Tree {
-            edges: Labels::from(Label::parse("in").unwrap()),
-            parent: Parent::Target,
-        };
-        let g = Graph::builder()
-            .storage(memory.storage())
-            .trees(Trees::from([
-                (tree("org"), in_edges()),
-                (tree("site"), in_edges()),
-            ]))
-            .path_index(
-                PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap(),
-            )
-            .build();
+        let g = in_two_trees(&memory, 60, 60).await;
         let none = [] as [(&str, Value); 0];
-        g.add_vertex("h", "hall", none.clone()).await.unwrap();
-        g.add_vertex("m", "meter", [("name", Value::from("m"))])
-            .await
-            .unwrap();
-        for i in 0..60 {
-            let t = format!("t{i}");
-            g.add_vertex(t.as_str(), "node", none.clone())
-                .await
-                .unwrap();
-            g.add_edge("m", "weight", t.as_str(), none.clone())
-                .await
-                .unwrap();
-            g.add_edge("m", "feeds", t.as_str(), none.clone())
-                .await
-                .unwrap();
-        }
         let revision = || {
             let key = crate::keys::vertex_key(&v("m"));
             match memory.items().get(&key) {
@@ -2297,6 +2263,95 @@ mod tests {
         assert_eq!(indexed("site", "feeds").await, Ok(0));
         let edges = g.v_unchecked(["m"]).out_e(Labels::all()).count().await;
         assert_eq!(edges, Ok(120));
+    }
+
+    /// Given org and site as in [`one_edge_attaches_in_two_path_indexed_trees`], m with 100
+    /// weight and 60 feeds out-edges, and every follow-up write of org failing
+    /// When m in h is added, then m's out-edges are re-indexed
+    /// Then the attach is reported as ReindexIncomplete(m, Throttled) after site's follow-up
+    /// ran too: org has the 94 edges of the transaction, site all 60 (none fitted); the
+    /// re-index then indexes all 100 in org.
+    #[tokio::test]
+    async fn each_trees_follow_up_runs_though_another_fails() {
+        let g = in_two_trees(&Memory::new(), 100, 60).await;
+        let indexed = async |tree: &str, label: &str| {
+            g.v_unchecked(["h"])
+                .subtree_out_e(tree, label)
+                .count()
+                .await
+        };
+        let reindex = |w: EdgeReindex| match w.tree.as_str() {
+            "org" => Box::pin(std::future::ready(Err(StoreError::Throttled))) as Stored<()>,
+            _ => (g.storage.reindex_edges)(w),
+        };
+
+        let attached = logic::add_edge_indexed(
+            &edge("m", "in", "h").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            &g.path_index,
+            |k| (g.storage.get_vertices)((k, Read::Strong)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            reindex,
+            &g.storage.ulid,
+        )
+        .await;
+
+        let incomplete = GraphError::ReindexIncomplete(v("m"), Box::new(GraphError::Throttled));
+        assert_eq!(attached, Err(incomplete));
+        assert_eq!(indexed("org", "weight").await, Ok(94));
+        assert_eq!(indexed("site", "feeds").await, Ok(60));
+        g.reindex_out_edges("m").await.unwrap();
+        assert_eq!(indexed("org", "weight").await, Ok(100));
+        assert_eq!(indexed("site", "feeds").await, Ok(60));
+    }
+
+    /// Org and site, both made of in edges and path-indexed, org declaring weight edges and
+    /// site feeds edges, over `memory`: h, and m with `weights` weight and `feeds` feeds
+    /// out-edges to t0, t1, ...
+    async fn in_two_trees(memory: &Memory, weights: usize, feeds: usize) -> Graph {
+        let index = |name, label| PathIndex {
+            tree: tree(name),
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse(label).unwrap()),
+        };
+        let in_edges = || Tree {
+            edges: Labels::from(Label::parse("in").unwrap()),
+            parent: Parent::Target,
+        };
+        let g = Graph::builder()
+            .storage(memory.storage())
+            .trees(Trees::from([
+                (tree("org"), in_edges()),
+                (tree("site"), in_edges()),
+            ]))
+            .path_index(
+                PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap(),
+            )
+            .build();
+        let none = [] as [(&str, Value); 0];
+        g.add_vertex("h", "hall", none.clone()).await.unwrap();
+        g.add_vertex("m", "meter", [("name", Value::from("m"))])
+            .await
+            .unwrap();
+        for i in 0..weights.max(feeds) {
+            let t = format!("t{i}");
+            g.add_vertex(t.as_str(), "node", none.clone())
+                .await
+                .unwrap();
+            if i < weights {
+                g.add_edge("m", "weight", t.as_str(), none.clone())
+                    .await
+                    .unwrap();
+            }
+            if i < feeds {
+                g.add_edge("m", "feeds", t.as_str(), none.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+        g
     }
 
     /// The name m's membership item in `tree` holds, if it has one.
