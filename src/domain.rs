@@ -22,6 +22,10 @@ pub enum ParseError {
     Reserved(String),
     #[error("a float must be finite, not {0}")]
     NotFinite(String),
+    #[error("tree {0:?} is indexed by path twice")]
+    PathIndexedTwice(TreeName),
+    #[error("trees {0:?} and {1:?} both index an edge label; an out-edge item holds one")]
+    EdgeLabelsOverlap(TreeName, TreeName),
 }
 
 fn segment(kind: &'static str, s: &str) -> Result<String, ParseError> {
@@ -311,6 +315,31 @@ impl Labels {
         selected && kept && !self.except.contains(label)
     }
 
+    /// Whether some label is in both sets.
+    pub(crate) fn overlaps(&self, other: &Labels) -> bool {
+        let shared = |l: &&Label| self.contains(l) && other.contains(l);
+        match (self.listed(), other.listed()) {
+            (Some(listed), _) | (_, Some(listed)) => listed.iter().any(|l| shared(&l)),
+            // Two infinite sets less finitely many labels share infinitely many, unless their
+            // prefixes diverge.
+            _ => match (&self.select, &other.select) {
+                (Select::Prefix(a), Select::Prefix(b)) => {
+                    let (a, b) = (a.as_str(), b.as_str());
+                    a.starts_with(b) || b.starts_with(a)
+                }
+                _ => true,
+            },
+        }
+    }
+
+    /// The candidates of a finite set, which `any_of` or `only` make it; `None` if infinite.
+    fn listed(&self) -> Option<&BTreeSet<Label>> {
+        match &self.select {
+            Select::AnyOf(labels) => Some(labels),
+            _ => self.only.as_ref(),
+        }
+    }
+
     fn selecting(select: Select) -> Self {
         Self {
             select,
@@ -363,6 +392,53 @@ pub struct PathIndex {
     pub edge_labels: Labels,
 }
 
+/// The declared trees indexed by path, each once. An edge label is declared in the
+/// `edge_labels` of one at most, as an out-edge item holds one place in the labels index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathIndexes(BTreeMap<TreeName, PathIndex>);
+
+impl PathIndexes {
+    /// Refuses a tree given twice ([`ParseError::PathIndexedTwice`]) and two indexes sharing
+    /// an edge label ([`ParseError::EdgeLabelsOverlap`]).
+    pub fn parse(indexes: impl IntoIterator<Item = PathIndex>) -> Result<Self, ParseError> {
+        let mut parsed = BTreeMap::new();
+        for index in indexes {
+            if parsed.contains_key(&index.tree) {
+                return Err(ParseError::PathIndexedTwice(index.tree));
+            }
+            let overlap = |o: &&PathIndex| o.edge_labels.overlaps(&index.edge_labels);
+            if let Some(other) = parsed.values().find(overlap) {
+                return Err(ParseError::EdgeLabelsOverlap(
+                    other.tree.clone(),
+                    index.tree,
+                ));
+            }
+            parsed.insert(index.tree.clone(), index);
+        }
+        Ok(Self(parsed))
+    }
+
+    /// The index of `tree`, if it is indexed by path.
+    pub fn get(&self, tree: &TreeName) -> Option<&PathIndex> {
+        self.0.get(tree)
+    }
+
+    /// The index whose `edge_labels` declare `label`, if any.
+    pub fn of_edge_label(&self, label: &Label) -> Option<&PathIndex> {
+        self.0.values().find(|i| i.edge_labels.contains(label))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &PathIndex> {
+        self.0.values()
+    }
+}
+
+impl From<PathIndex> for PathIndexes {
+    fn from(index: PathIndex) -> Self {
+        Self(BTreeMap::from([(index.tree.clone(), index)]))
+    }
+}
+
 /// Identified by (source, label, target): no parallel edges, no separate edge id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Edge {
@@ -402,6 +478,82 @@ mod tests {
             PropertyKey::parse(""),
             Err(ParseError::Empty("property key"))
         );
+    }
+
+    fn indexed(tree: &str, labels: Labels) -> PathIndex {
+        PathIndex {
+            tree: TreeName::parse(tree).unwrap(),
+            partition_depth: 0,
+            edge_labels: labels,
+        }
+    }
+
+    fn named(labels: &[&str]) -> Labels {
+        Labels::any_of(labels.iter().map(|l| Label::parse(l).unwrap()))
+    }
+
+    /// Given path indexes of org and sites declaring the edge labels weight and feeds apart,
+    /// then both parse and each is found by its tree and its edge label.
+    #[test]
+    fn path_indexes_of_distinct_edge_labels_parse() {
+        let parsed = PathIndexes::parse([
+            indexed("org", named(&["weight"])),
+            indexed("sites", named(&["feeds"])),
+        ])
+        .unwrap();
+
+        let org = TreeName::parse("org").unwrap();
+        assert_eq!(parsed.get(&org).map(|i| &i.tree), Some(&org));
+        let feeds = parsed.of_edge_label(&Label::parse("feeds").unwrap());
+        assert_eq!(feeds.map(|i| i.tree.as_str()), Some("sites"));
+        assert_eq!(parsed.iter().count(), 2);
+    }
+
+    /// Given a tree indexed twice, or two trees declaring a shared edge label (listed, all, or
+    /// prefixes one of which extends the other), then the declaration is refused.
+    #[test]
+    fn a_tree_indexed_twice_or_a_shared_edge_label_is_refused() {
+        let tree = |t| TreeName::parse(t).unwrap();
+        let twice = PathIndexes::parse([
+            indexed("org", Labels::none()),
+            indexed("org", Labels::none()),
+        ]);
+        assert_eq!(twice, Err(ParseError::PathIndexedTwice(tree("org"))));
+        let prefix = |p| Labels::prefix(Label::parse(p).unwrap());
+        for (a, b) in [
+            (named(&["weight", "feeds"]), named(&["weight"])),
+            (Labels::all(), named(&["weight"])),
+            (Labels::all().except(named_list(&["feeds"])), Labels::all()),
+            (prefix("we"), prefix("weight")),
+            (Labels::all().only(named_list(&["weight"])), prefix("w")),
+        ] {
+            let refused = PathIndexes::parse([indexed("org", a), indexed("sites", b)]);
+            assert_eq!(
+                refused,
+                Err(ParseError::EdgeLabelsOverlap(tree("org"), tree("sites")))
+            );
+        }
+    }
+
+    /// Given edge label sets with no label in common, then two trees may declare them.
+    #[test]
+    fn disjoint_edge_label_sets_parse() {
+        let prefix = |p| Labels::prefix(Label::parse(p).unwrap());
+        for (a, b) in [
+            (
+                Labels::all().except(named_list(&["weight"])),
+                named(&["weight"]),
+            ),
+            (prefix("weight"), prefix("feeds")),
+            (Labels::all().only(named_list(&["feeds"])), prefix("w")),
+            (Labels::none(), Labels::all()),
+        ] {
+            assert!(PathIndexes::parse([indexed("org", a), indexed("sites", b)]).is_ok());
+        }
+    }
+
+    fn named_list(labels: &[&str]) -> Vec<Label> {
+        labels.iter().map(|l| Label::parse(l).unwrap()).collect()
     }
 
     /// Given a bound of 30, when values just below, at and just above it are tested,
