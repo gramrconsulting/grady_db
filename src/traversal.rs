@@ -306,6 +306,31 @@ fn with(
     Step::EdgesWith(directions, labels, others, in_path)
 }
 
+/// The steps from edges that `Body` and `Traversal` share; `$vertices` is the builder on vertices.
+macro_rules! edge_steps {
+    ($vertices:ty) => {
+        /// Moves to each edge's target.
+        pub fn in_v(self) -> $vertices {
+            self.to(Step::InV)
+        }
+
+        /// Moves to each edge's source.
+        pub fn out_v(self) -> $vertices {
+            self.to(Step::OutV)
+        }
+
+        /// Moves to the end the traverser did not come from; for a self-loop, the same vertex.
+        pub fn other_v(self) -> $vertices {
+            self.to(Step::OtherV)
+        }
+
+        /// Moves to both ends, source then target: two traversers per edge.
+        pub fn both_v(self) -> $vertices {
+            self.to(Step::BothV)
+        }
+    };
+}
+
 /// A traversal, built step by step and run with [`ids`] or [`vertices`] while its traversers
 /// are on vertices, and with [`edges`] while they are on edges.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,25 +553,7 @@ impl Body {
 }
 
 impl Body<OnEdge> {
-    /// Moves to each edge's target.
-    pub fn in_v(self) -> Body {
-        self.to(Step::InV)
-    }
-
-    /// Moves to each edge's source.
-    pub fn out_v(self) -> Body {
-        self.to(Step::OutV)
-    }
-
-    /// Moves to the end the traverser did not come from; for a self-loop, the same vertex.
-    pub fn other_v(self) -> Body {
-        self.to(Step::OtherV)
-    }
-
-    /// Moves to both ends, source then target: two traversers per edge.
-    pub fn both_v(self) -> Body {
-        self.to(Step::BothV)
-    }
+    edge_steps!(Body);
 }
 
 impl<At> Traversal<At> {
@@ -924,25 +931,7 @@ impl Traversal {
 }
 
 impl Traversal<OnEdge> {
-    /// Moves to each edge's target.
-    pub fn in_v(self) -> Traversal {
-        self.to(Step::InV)
-    }
-
-    /// Moves to each edge's source.
-    pub fn out_v(self) -> Traversal {
-        self.to(Step::OutV)
-    }
-
-    /// Moves to the end the traverser did not come from; for a self-loop, the same vertex.
-    pub fn other_v(self) -> Traversal {
-        self.to(Step::OtherV)
-    }
-
-    /// Moves to both ends, source then target: two traversers per edge.
-    pub fn both_v(self) -> Traversal {
-        self.to(Step::BothV)
-    }
+    edge_steps!(Traversal);
 }
 
 /// An edge traverser: the edge, and the direction it was reached in (`Out`: from its source).
