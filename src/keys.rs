@@ -626,6 +626,25 @@ impl TreePath {
         Self(format!("{above}q{ulid}"))
     }
 
+    /// The path of a child under a parent at `above`, or under a root, by the child's
+    /// `ordinal` among its parent's children: its base-36 digits led by their count.
+    pub fn below_ordinal(above: Option<&TreePath>, ordinal: u64) -> Self {
+        let mut digits = Vec::new();
+        let mut n = ordinal;
+        loop {
+            digits.push(std::char::from_digit((n % 36) as u32, 36).expect("below 36"));
+            n /= 36;
+            if n == 0 {
+                break;
+            }
+        }
+        let count = std::char::from_digit(digits.len() as u32, 36).expect("at most 13 digits");
+        let component: String = std::iter::once(count)
+            .chain(digits.into_iter().rev())
+            .collect();
+        Self(format!("{}{component}", above.map_or("", TreePath::as_str)))
+    }
+
     /// A stored path; `None` if the text is empty or no sequence of components.
     pub fn parse(text: &str) -> Option<Self> {
         let mut rest = text;
@@ -1122,6 +1141,29 @@ mod tests {
         for old in ["10", "1z", "210", "d3w5e11264sgsf"] {
             assert!(!new.starts_with(old) && !old.starts_with(new), "{old}");
         }
+    }
+
+    /// Given ordinals at the edges of each digit count, and the largest
+    /// Then each component is its base-36 digits led by their count, and extends a ULID path.
+    #[test]
+    fn an_ordinal_component_is_its_digits_led_by_their_count() {
+        let component = |n| TreePath::below_ordinal(None, n).as_str().to_owned();
+        let cases = [
+            (0, "10"),
+            (35, "1z"),
+            (36, "210"),
+            (1295, "2zz"),
+            (1296, "3100"),
+        ];
+        for (n, text) in cases {
+            assert_eq!(component(n), text, "{n}");
+        }
+        assert_eq!(component(1_679_615), "4zzzz");
+        assert_eq!(component(u64::MAX), "d3w5e11264sgsf");
+        let ulid = TreePath::below(None, Ulid::new(1_469_918_176_385, 1));
+        let mixed = TreePath::below_ordinal(Some(&ulid), 36);
+        assert_eq!(mixed.as_str(), "q01aryz6s410000000000000001210");
+        assert_eq!(TreePath::parse(mixed.as_str()), Some(mixed));
     }
 
     /// Given two heads, one with a separator in its id
