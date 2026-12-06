@@ -3016,7 +3016,7 @@ async fn a_vertex_update_does_not_recreate_a_lost_membership_item_in_dynamodb() 
 /// `next`, as that code counted its children.
 async fn attach_at_ordinal(client: &Client, table: &str, e: &Edge, old: &str, next: u64) {
     let put = |mut w: EdgeWrite| {
-        for i in w.attach.iter_mut().filter_map(|a| a.index.as_mut()) {
+        for i in w.attach.iter_mut().map(|a| &mut a.index) {
             i.keys.path = TreePath::parse(old).unwrap();
         }
         put_edge(client, table, w)

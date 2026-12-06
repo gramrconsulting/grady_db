@@ -1841,7 +1841,7 @@ mod tests {
     /// path `old`, written in place of the path the attach would give.
     async fn attach_at_ordinal(g: &Graph, parent: &str, child: &str, old: &str) {
         let put = |mut w: EdgeWrite| {
-            for i in w.attach.iter_mut().filter_map(|a| a.index.as_mut()) {
+            for i in w.attach.iter_mut().map(|a| &mut a.index) {
                 i.keys.path = TreePath::parse(old).unwrap();
             }
             (g.storage.put_edge)(w)

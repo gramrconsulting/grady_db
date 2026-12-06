@@ -293,7 +293,8 @@ fn vertex_update(
             names.insert(up, format!("{UP}{}", a.tree));
             names.insert(kids, format!("{KIDS}{}", a.tree));
         }
-        if let Some(index) = a.index.as_ref().filter(|_| a.child == *key) {
+        if a.child == *key {
+            let index = &a.index;
             // The attach copies the child's properties: it holds only on the revision read.
             unchanged(
                 &mut conditions,
@@ -311,10 +312,10 @@ fn vertex_update(
                 AttributeValue::S(keys.path.as_str().to_owned()),
             );
         }
-        if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
+        if a.parent == *key {
             // The child's path extends the parent's as read: a parent moved since has another.
             names.insert(format!("#pp{i}"), format!("{PTH}{}", a.tree));
-            match &index.above {
+            match &a.index.above {
                 None => conditions.push(format!("attribute_not_exists(#pp{i})")),
                 Some(above) => {
                     conditions.push(format!("#pp{i} = :above{i}"));
@@ -398,7 +399,7 @@ fn vertex_update(
     }
     // One revision step however many path-indexed trees the write moves the vertex in: an
     // update names `rev` once.
-    let moved = attach.iter().any(|a| a.child == *key && a.index.is_some())
+    let moved = attach.iter().any(|a| a.child == *key)
         || detach
             .iter()
             .any(|d| d.child == *key && d.membership.is_some());
@@ -483,9 +484,7 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
         items.push(TransactWriteItem::builder().put(put).build());
     }
     for a in &write.attach {
-        if let Some(index) = &a.index {
-            items.push(membership_put(table, &a.label, index)?);
-        }
+        items.push(membership_put(table, &a.label, &a.index)?);
     }
     // Each update of an out-edge given keys goes last, so its index tells it apart.
     let reindexed = items.len();

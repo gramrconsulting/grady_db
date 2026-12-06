@@ -508,7 +508,7 @@ async fn import() -> Imported {
                     };
                     let size = Cell::new((0, 0, 0));
                     let write = |w: keys::EdgeWrite| {
-                        let members = w.attach.iter().filter(|a| a.index.is_some()).count();
+                        let members = w.attach.len();
                         size.set((2 + w.degree.len() + members, 2 + members, members));
                         put_edge(client, TABLE, w)
                     };

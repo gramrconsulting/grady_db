@@ -9,8 +9,8 @@ use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, IndexQuery, Indexed, Key, KeyRange, Membership, Place, Read, Record,
-    Reindex, TreeIndex, Ulid, VertexDelete, VertexUpdate, VertexWrite,
+    IndexItem, IndexKeys, IndexQuery, Key, KeyRange, Membership, Place, Read, Record, Reindex,
+    TreeIndex, Ulid, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -250,7 +250,7 @@ impl Memory {
     fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
         let attached = |a: &Attach| {
             let reindexed = a.reindex.as_ref().map_or(0, |r| r.edges.len());
-            usize::from(a.index.is_some()) + reindexed
+            1 + reindexed
         };
         transaction(write.degree.len() + 2 + write.attach.iter().map(attached).sum::<usize>())?;
         let mut items = self.items();
@@ -270,13 +270,11 @@ impl Memory {
             if record(&mut items, &a.child).label != a.label {
                 return Err(StoreError::Conflict);
             }
-            let moved = |i: &Indexed| i.above != parent.path;
-            if a.index.as_ref().is_some_and(moved) {
+            if a.index.above != parent.path {
                 return Err(StoreError::Conflict);
             }
             let child = record(&mut items, &a.child);
-            let changed = |i: &Indexed| (child.revision, &child.born) != (i.revision, &i.born);
-            if a.index.as_ref().is_some_and(changed) {
+            if (child.revision, &child.born) != (a.index.revision, &a.index.born) {
                 return Err(StoreError::Conflict);
             }
             if a.reindex
@@ -308,20 +306,18 @@ impl Memory {
             child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
             let parent = record(&mut items, &a.parent);
             parent.trees.entry(a.tree.clone()).or_default().children += 1;
-            if let Some(i) = a.index {
-                let child = record(&mut items, &a.child);
-                child.trees.entry(a.tree.clone()).or_default().path = Some(i.keys.path.clone());
-                if bumped.insert(a.child.clone()) {
-                    child.revision += 1;
-                }
-                let (label, properties, keys) = (a.label, i.properties, i.keys);
-                let member = Item::Membership {
-                    label,
-                    properties,
-                    keys,
-                };
-                items.insert(i.membership, member);
+            let (i, child) = (a.index, record(&mut items, &a.child));
+            child.trees.entry(a.tree.clone()).or_default().path = Some(i.keys.path.clone());
+            if bumped.insert(a.child.clone()) {
+                child.revision += 1;
             }
+            let (label, properties, keys) = (a.label, i.properties, i.keys);
+            let member = Item::Membership {
+                label,
+                properties,
+                keys,
+            };
+            items.insert(i.membership, member);
             reindexed(&mut items, a.reindex.into_iter().flat_map(|r| r.edges));
         }
         Ok(())

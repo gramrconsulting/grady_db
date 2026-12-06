@@ -172,8 +172,7 @@ pub struct Attach {
     pub child: Key,
     pub label: String,
     pub ancestors: Vec<String>,
-    /// Set in the path-indexed tree.
-    pub index: Option<Indexed>,
+    pub index: Indexed,
     /// Set in the path-indexed tree when its index declares edge labels.
     pub reindex: Option<Reindex>,
 }

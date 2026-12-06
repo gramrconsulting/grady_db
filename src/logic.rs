@@ -524,10 +524,7 @@ where
     };
     // The two edge items and two vertex updates, plus the
     // membership item; the child's out-edges given keys fill the rest, and those beyond follow.
-    let operations = 4 + attach
-        .iter()
-        .map(|a| usize::from(a.index.is_some()))
-        .sum::<usize>();
+    let operations = 4 + attach.len();
     if !attach.is_empty() && operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
@@ -535,9 +532,8 @@ where
     let mut room = MAX_TRANSACTION - operations;
     let later: Vec<EdgeReindex> = (attach.iter_mut())
         .filter_map(|a| {
-            let keys = a.index.as_ref().map(|i| &i.keys);
             let r = a.reindex.as_mut()?;
-            let rest = overflow(r, &a.child, &a.tree, keys, room);
+            let rest = overflow(r, &a.child, &a.tree, Some(&a.index.keys), room);
             room -= r.edges.len();
             Some(rest)
         })
@@ -743,7 +739,7 @@ fn indexed_edge(
     let source = vertex_key(&edge.source);
     let record = (read.get(&source)).ok_or(GraphError::VertexMissing(edge.source.clone()))?;
     let placing = |a: &&Attach| a.child == source && a.tree == tree.as_str();
-    let placed = attach.iter().filter(placing).find_map(|a| a.index.as_ref());
+    let placed = attach.iter().find(placing).map(|a| &a.index);
     let read = index_keys(tree, declared, &edge.source, record)?;
     let keys = placed.map(|i| &i.keys).or(read.as_ref());
     Ok(IndexedEdge {
@@ -867,14 +863,13 @@ where
             query_edges_fn,
         );
         let reindex = reindex.await?;
-        let index = Some(indexed);
         attach.push(Attach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
             child: vertex_key(child),
             label: label.as_str().to_owned(),
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
-            index,
+            index: indexed,
             reindex,
         });
     }
