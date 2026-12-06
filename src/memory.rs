@@ -26,7 +26,7 @@ pub struct Memory(Arc<Mutex<BTreeMap<Key, Item>>>, Arc<AtomicU64>);
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Item {
+pub(crate) enum Item {
     Vertex(Record),
     /// Its properties, and on an out-edge item of a declared label its keys in the labels index.
     Edge(BTreeMap<String, Value>, Option<EdgeIndexKeys>),
@@ -76,7 +76,7 @@ impl Memory {
         Ulid::new(0, self.1.fetch_add(1, Ordering::Relaxed).into())
     }
 
-    fn items(&self) -> MutexGuard<'_, BTreeMap<Key, Item>> {
+    pub(crate) fn items(&self) -> MutexGuard<'_, BTreeMap<Key, Item>> {
         self.0
             .lock()
             .expect("a writer panicked while holding the items")

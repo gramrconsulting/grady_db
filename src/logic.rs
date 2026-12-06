@@ -1191,10 +1191,12 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::MutexGuard;
 
     use crate::domain::{IndexKind, Labels, Tree};
-    use crate::keys::KeyRange;
+    use crate::graph::Storage;
+    use crate::keys::{KeyRange, Read};
+    use crate::memory::{Item, Memory};
     use crate::traversal::{Traversal, ids};
 
     fn changes_of(changes: &[(&str, Option<Value>)]) -> BTreeMap<PropertyKey, Option<Value>> {
@@ -1208,77 +1210,41 @@ mod tests {
         PropertyKey::parse(k).unwrap()
     }
 
-    /// An item as the fake stores it.
-    // Test-sized stores: a vertex item's size does not matter here.
-    #[allow(clippy::large_enum_variant)]
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Item {
-        Vertex(Record),
-        Edge(BTreeMap<String, Value>),
-        Index,
-        Closure,
+    /// The items of the in-memory storage, read and written in place by tests.
+    struct Items(Memory);
+
+    impl Items {
+        fn borrow(&self) -> MutexGuard<'_, BTreeMap<Key, Item>> {
+            self.0.items()
+        }
+
+        fn borrow_mut(&self) -> MutexGuard<'_, BTreeMap<Key, Item>> {
+            self.0.items()
+        }
     }
 
-    /// A creation stamp no earlier write was given, as storage makes one.
-    fn stamp() -> String {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        NEXT.fetch_add(1, Ordering::Relaxed).to_string()
-    }
+    /// Items by key, with the storage operations over them.
+    struct Store(Items, Storage);
 
-    /// Items by key.
-    #[derive(Default)]
-    struct Store(RefCell<BTreeMap<Key, Item>>);
+    impl Default for Store {
+        fn default() -> Self {
+            let memory = Memory::new();
+            let storage = memory.storage();
+            Self(Items(memory), storage)
+        }
+    }
 
     impl Store {
         async fn put_vertex(&self, write: VertexWrite) -> Result<(), StoreError> {
-            let mut items = self.0.borrow_mut();
-            if items.contains_key(&write.key) {
-                return Err(StoreError::AlreadyExists);
-            }
-            let (key, record, index) = write.record(stamp());
-            items.insert(key, Item::Vertex(record));
-            items.extend(index.into_iter().map(|k| (k, Item::Index)));
-            Ok(())
+            (self.1.put_vertex)(write).await
         }
 
         async fn update_vertex(&self, write: VertexUpdate) -> Result<(), StoreError> {
-            let mut items = self.0.borrow_mut();
-            let Some(Item::Vertex(record)) = items.get_mut(&write.key) else {
-                return Err(StoreError::Missing(write.key));
-            };
-            if record.revision != write.revision || record.born != write.born {
-                return Err(StoreError::Conflict);
-            }
-            for (name, value) in write.changes {
-                match value {
-                    Some(value) => record.properties.insert(name, value),
-                    None => record.properties.remove(&name),
-                };
-            }
-            record.revision += 1;
-            for k in write.delete {
-                items.remove(&k);
-            }
-            items.extend(write.put.into_iter().map(|k| (k, Item::Index)));
-            Ok(())
+            (self.1.update_vertex)(write).await
         }
 
         async fn delete_vertex(&self, write: VertexDelete) -> Result<(), StoreError> {
-            let mut items = self.0.borrow_mut();
-            let Some(Item::Vertex(record)) = items.get(&write.key) else {
-                return Err(StoreError::Missing(write.key));
-            };
-            if record.revision != write.revision || record.born != write.born {
-                return Err(StoreError::Conflict);
-            }
-            if record.degree != 0 {
-                return Err(StoreError::HasEdges);
-            }
-            items.remove(&write.key);
-            for k in write.index {
-                items.remove(&k);
-            }
-            Ok(())
+            (self.1.delete_vertex)(write).await
         }
 
         async fn delete(&self, id: &str, indexes: &Indexes) -> Result<(), GraphError> {
@@ -1287,164 +1253,39 @@ mod tests {
         }
 
         async fn get_vertex(&self, key: Key) -> Result<Option<Record>, StoreError> {
-            Ok(match self.0.borrow().get(&key) {
-                Some(Item::Vertex(record)) => Some(record.clone()),
-                _ => None,
-            })
+            (self.1.get_vertex)((key, Read::Strong)).await
         }
 
         async fn get_vertices(&self, keys: Vec<Key>) -> Result<Vec<(Key, Record)>, StoreError> {
-            let items = self.0.borrow();
-            let vertex = |key: Key| match items.get(&key) {
-                Some(Item::Vertex(record)) => Some((key, record.clone())),
-                _ => None,
-            };
-            Ok(keys.into_iter().filter_map(vertex).collect())
+            (self.1.get_vertices)((keys, Read::Strong)).await
         }
 
         async fn get_edges(&self, keys: Vec<Key>) -> Result<Vec<EdgeItem>, StoreError> {
-            let items = self.0.borrow();
-            let edge = |key: Key| match items.get(&key) {
-                Some(Item::Edge(properties)) => Some(EdgeItem {
-                    key,
-                    properties: properties.clone(),
-                }),
-                _ => None,
-            };
-            Ok(keys.into_iter().filter_map(edge).collect())
+            (self.1.get_edges)(keys).await
         }
 
         async fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
-            let mut items = self.0.borrow_mut();
-            let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
-            if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
-                return Err(StoreError::Missing(missing.clone()));
-            }
-            for a in &write.attach {
-                let (child, parent) = (
-                    place(&items, &a.child, &a.tree),
-                    place(&items, &a.parent, &a.tree),
-                );
-                let above = &a.ancestors[..a.ancestors.len() - 1];
-                if !child.ancestors.is_empty() || child.children > 0 || parent.ancestors != above {
-                    return Err(StoreError::Conflict);
-                }
-                if label(&items, &a.child) != a.label {
-                    return Err(StoreError::Conflict);
-                }
-            }
-            if write.put.iter().any(|k| items.contains_key(k)) {
-                return Err(StoreError::AlreadyExists);
-            }
-            for (k, n) in write.degree {
-                record(items.get_mut(&k)).degree += n;
-            }
-            items.extend(write.put.map(|k| (k, Item::Edge(write.properties.clone()))));
-            for a in write.attach {
-                let child = &mut record(items.get_mut(&a.child)).trees;
-                child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
-                let parent = &mut record(items.get_mut(&a.parent)).trees;
-                parent.entry(a.tree).or_default().children += 1;
-                items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
-            }
-            Ok(())
+            (self.1.put_edge)(write).await
         }
 
         async fn update_edge(&self, write: EdgeUpdate) -> Result<(), StoreError> {
-            let mut items = self.0.borrow_mut();
-            let edge = |k| matches!(items.get(k), Some(Item::Edge(_)));
-            if let Some(missing) = write.keys.iter().find(|k| !edge(k)) {
-                return Err(StoreError::Missing(missing.clone()));
-            }
-            for k in &write.keys {
-                let Some(Item::Edge(properties)) = items.get_mut(k) else {
-                    unreachable!("checked above")
-                };
-                for (name, value) in &write.changes {
-                    match value {
-                        Some(value) => properties.insert(name.clone(), value.clone()),
-                        None => properties.remove(name),
-                    };
-                }
-            }
-            Ok(())
+            (self.1.update_edge)(write).await
         }
 
         async fn delete_edge(&self, write: EdgeDelete) -> Result<(), StoreError> {
-            let mut items = self.0.borrow_mut();
-            if let Some(missing) = write.delete.iter().find(|k| !items.contains_key(k)) {
-                return Err(StoreError::Missing(missing.clone()));
-            }
-            let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
-            if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
-                return Err(StoreError::Missing(missing.clone()));
-            }
-            for d in &write.detach {
-                let child = place(&items, &d.child, &d.tree);
-                if child.ancestors != d.ancestors || child.children > 0 {
-                    return Err(StoreError::Conflict);
-                }
-                if label(&items, &d.child) != d.label {
-                    return Err(StoreError::Conflict);
-                }
-            }
-            for s in &write.stay {
-                if place(&items, &s.child, &s.tree).ancestors != s.ancestors {
-                    return Err(StoreError::Conflict);
-                }
-            }
-            for (k, n) in write.degree {
-                record(items.get_mut(&k)).degree -= n;
-            }
-            for k in write.delete {
-                items.remove(&k);
-            }
-            for d in write.detach {
-                let child = &mut record(items.get_mut(&d.child)).trees;
-                child.entry(d.tree.clone()).or_default().ancestors.clear();
-                let parent = &mut record(items.get_mut(&d.parent)).trees;
-                parent.entry(d.tree).or_default().children -= 1;
-                for k in d.closure {
-                    items.remove(&k);
-                }
-            }
-            Ok(())
+            (self.1.delete_edge)(write).await
         }
 
         async fn query_prefix(&self, prefix: Key) -> Result<Vec<Key>, StoreError> {
-            let items = self.0.borrow();
-            Ok(items
-                .keys()
-                .filter(|k| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
-                .cloned()
-                .collect())
+            (self.1.query_prefix)(prefix).await
         }
 
         async fn query_edges(&self, prefix: Key) -> Result<Vec<EdgeItem>, StoreError> {
-            let items = self.0.borrow();
-            let edge = |(key, item): (&Key, &Item)| match item {
-                Item::Edge(properties) => Some(EdgeItem {
-                    key: key.clone(),
-                    properties: properties.clone(),
-                }),
-                _ => None,
-            };
-            Ok(items
-                .iter()
-                .filter(|(k, _)| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
-                .filter_map(edge)
-                .collect())
+            (self.1.query_edges)((prefix, Read::Strong)).await
         }
 
         async fn query_range(&self, range: KeyRange) -> Result<Vec<Key>, StoreError> {
-            let items = self.0.borrow();
-            Ok(items
-                .keys()
-                .filter(|k| k.pk == range.pk)
-                .filter(|k| range.from.as_ref().is_none_or(|from| k.sk >= *from))
-                .filter(|k| range.to.as_ref().is_none_or(|to| k.sk <= *to))
-                .cloned()
-                .collect())
+            (self.1.query_range)(range).await
         }
 
         /// The ids a traversal ends on, sorted: result order is unspecified.
@@ -1634,14 +1475,6 @@ mod tests {
     fn place(items: &BTreeMap<Key, Item>, key: &Key, tree: &str) -> crate::keys::Place {
         match items.get(key) {
             Some(Item::Vertex(record)) => record.trees.get(tree).cloned().unwrap_or_default(),
-            other => panic!("not a vertex item: {other:?}"),
-        }
-    }
-
-    /// The label of a vertex item the test knows exists.
-    fn label<'a>(items: &'a BTreeMap<Key, Item>, key: &Key) -> &'a str {
-        match items.get(key) {
-            Some(Item::Vertex(record)) => &record.label,
             other => panic!("not a vertex item: {other:?}"),
         }
     }
@@ -2075,7 +1908,7 @@ mod tests {
             sk: sk.into(),
         };
         match store.0.borrow().get(&key) {
-            Some(Item::Edge(properties)) => properties.clone(),
+            Some(Item::Edge(properties, _)) => properties.clone(),
             other => panic!("not an edge item: {other:?}"),
         }
     }
