@@ -151,7 +151,7 @@
 - `Direction` is a front-end enum, separate from `domain::Direction` (the two stored directions); `to`/`to_e` map it to the core's `out`/`in_`/`both` hops, so `Both` never reaches the key layer and the core is unchanged; `out`, `in_`, `both` and the edge forms call `to`/`to_e`.
 - the repeat bound as `.times(n)` closing a `Repeating` value (Gremlin's shape) rather than `until(cond, max)`: `until(cond).times(max)`; two state markers, `Open` (may take `emit` or `until`) and `Chosen`, as the core allows one ending per repeat; emit-first as `emit()` on the query, which offers only `repeat`.
 - crate-private `empty()` constructors on `Body`, `Union` and `Until`, so the front end builds bodies directly rather than through the core's closures.
-- `Memory` shipped in the crate (the README examples run on it and assert), with the adapter's write conditions under one lock and BatchGetItem's limits refused as a storage error; the core's own test fakes stay, as they assert those limits and inspect raw items.
+- `Memory` shipped in the crate (the README examples run on it and assert), with the adapter's write conditions under one lock and BatchGetItem's limits refused as a storage error; the logic tests run on it too and read its items in place; the traversal tests keep their own fake, as they count storage calls.
 
 ### Send futures
 
