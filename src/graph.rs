@@ -2211,6 +2211,94 @@ mod tests {
         );
     }
 
+    /// Given org and site both made of in edges and path-indexed, org declaring weight edges
+    /// and site feeds edges, and m with 60 weight and 60 feeds out-edges
+    /// When m in h is added, then m's name is updated, then the edge is removed
+    /// Then the one edge attaches m in both trees (one revision step), its 120 edges take the
+    /// room of one transaction and the rest follow, the update rewrites both membership items
+    /// and the removal detaches m from both, its edges losing their keys.
+    #[tokio::test]
+    async fn one_edge_attaches_in_two_path_indexed_trees() {
+        let memory = Memory::new();
+        let index = |name, label| PathIndex {
+            tree: tree(name),
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse(label).unwrap()),
+        };
+        let in_edges = || Tree {
+            edges: Labels::from(Label::parse("in").unwrap()),
+            parent: Parent::Target,
+        };
+        let g = Graph::builder()
+            .storage(memory.storage())
+            .trees(Trees::from([
+                (tree("org"), in_edges()),
+                (tree("site"), in_edges()),
+            ]))
+            .path_index(
+                PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap(),
+            )
+            .build();
+        let none = [] as [(&str, Value); 0];
+        g.add_vertex("h", "hall", none.clone()).await.unwrap();
+        g.add_vertex("m", "meter", [("name", Value::from("m"))])
+            .await
+            .unwrap();
+        for i in 0..60 {
+            let t = format!("t{i}");
+            g.add_vertex(t.as_str(), "node", none.clone())
+                .await
+                .unwrap();
+            g.add_edge("m", "weight", t.as_str(), none.clone())
+                .await
+                .unwrap();
+            g.add_edge("m", "feeds", t.as_str(), none.clone())
+                .await
+                .unwrap();
+        }
+        let revision = || {
+            let key = crate::keys::vertex_key(&v("m"));
+            match memory.items().get(&key) {
+                Some(crate::memory::Item::Vertex(record)) => record.revision,
+                _ => panic!("m is gone"),
+            }
+        };
+        let indexed = async |tree: &str, label: &str| {
+            g.v_unchecked(["h"])
+                .subtree_out_e(tree, label)
+                .count()
+                .await
+        };
+
+        g.add_edge("m", "in", "h", none).await.unwrap();
+        assert_eq!(revision(), 1);
+        assert!(path_in(&g, "org", "m").await.is_some());
+        assert!(path_in(&g, "site", "m").await.is_some());
+        assert_eq!(indexed("org", "weight").await, Ok(60));
+        assert_eq!(indexed("site", "feeds").await, Ok(60));
+
+        g.update_vertex("m", [("name", Some(Value::from("meter m")))])
+            .await
+            .unwrap();
+        assert_eq!(
+            member_name(&memory, "org", "m"),
+            Some(Value::from("meter m"))
+        );
+        assert_eq!(
+            member_name(&memory, "site", "m"),
+            Some(Value::from("meter m"))
+        );
+
+        g.remove_edge("m", "in", "h").await.unwrap();
+        assert_eq!(revision(), 3);
+        assert_eq!(member_name(&memory, "org", "m"), None);
+        assert_eq!(member_name(&memory, "site", "m"), None);
+        assert_eq!(indexed("org", "weight").await, Ok(0));
+        assert_eq!(indexed("site", "feeds").await, Ok(0));
+        let edges = g.v_unchecked(["m"]).out_e(Labels::all()).count().await;
+        assert_eq!(edges, Ok(120));
+    }
+
     /// The name m's membership item in `tree` holds, if it has one.
     fn member_name(memory: &Memory, tree: &str, id: &str) -> Option<Value> {
         use crate::memory::Item;

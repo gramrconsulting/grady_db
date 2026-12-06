@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
-    EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys,
-    IndexQuery, Indexed, Key, KeyRange, Membership, Place, Read, Record, Reindex, TreeIndex, Ulid,
-    VertexDelete, VertexUpdate, VertexWrite,
+    Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
+    IndexItem, IndexKeys, IndexQuery, Indexed, Key, KeyRange, Membership, Place, Read, Record,
+    Reindex, TreeIndex, Ulid, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -249,6 +249,11 @@ impl Memory {
     }
 
     fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
+        let attached = |a: &Attach| {
+            let reindexed = a.reindex.as_ref().map_or(0, |r| r.edges.len());
+            a.closure.len() + usize::from(a.index.is_some()) + reindexed
+        };
+        transaction(write.degree.len() + 2 + write.attach.iter().map(attached).sum::<usize>())?;
         let mut items = self.items();
         let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
         if let Some((missing, _)) = write.degree.iter().find(|(k, _)| !vertex(k)) {
@@ -297,6 +302,8 @@ impl Memory {
         let keys = write.indexed.and_then(|i| i.keys);
         items.insert(out, Item::Edge(write.properties.clone(), keys));
         items.insert(into, Item::Edge(write.properties, None));
+        // One revision step for the child however many path-indexed trees it moves in.
+        let mut bumped = BTreeSet::new();
         for a in write.attach {
             let child = &mut record(&mut items, &a.child).trees;
             child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
@@ -305,7 +312,9 @@ impl Memory {
             if let Some(i) = a.index {
                 let child = record(&mut items, &a.child);
                 child.trees.entry(a.tree.clone()).or_default().path = Some(i.keys.path.clone());
-                child.revision += 1;
+                if bumped.insert(a.child.clone()) {
+                    child.revision += 1;
+                }
                 let (label, properties, keys) = (a.label, i.properties, i.keys);
                 let member = Item::Membership {
                     label,
@@ -335,6 +344,12 @@ impl Memory {
     }
 
     fn delete_edge(&self, write: EdgeDelete) -> Result<(), StoreError> {
+        let detached = |d: &Detach| {
+            let reindexed = d.reindex.as_ref().map_or(0, |r| r.edges.len());
+            d.closure.len() + usize::from(d.membership.is_some()) + reindexed
+        };
+        let detach = write.detach.iter().map(detached).sum::<usize>();
+        transaction(write.degree.len() + write.delete.len() + detach)?;
         let mut items = self.items();
         if let Some(missing) = write.delete.iter().find(|k| !items.contains_key(k)) {
             return Err(StoreError::Missing(missing.clone()));
@@ -382,13 +397,16 @@ impl Memory {
         for k in write.delete {
             items.remove(&k);
         }
+        let mut bumped = BTreeSet::new();
         for d in write.detach {
             let child = &mut record(&mut items, &d.child).trees;
             child.entry(d.tree.clone()).or_default().ancestors.clear();
             if let Some(membership) = d.membership {
                 let child = record(&mut items, &d.child);
                 child.trees.entry(d.tree.clone()).or_default().path = None;
-                child.revision += 1;
+                if bumped.insert(d.child.clone()) {
+                    child.revision += 1;
+                }
                 items.remove(&membership.key);
             }
             reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));

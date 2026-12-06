@@ -535,11 +535,15 @@ where
     if !attach.is_empty() && operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
-    let room = MAX_TRANSACTION - operations;
+    // Each tree's re-indexed edges take what room the trees before left.
+    let mut room = MAX_TRANSACTION - operations;
     let later: Vec<EdgeReindex> = (attach.iter_mut())
         .filter_map(|a| {
             let keys = a.index.as_ref().map(|i| &i.keys);
-            (a.reindex.as_mut()).map(|r| overflow(r, &a.child, &a.tree, keys, room))
+            let r = a.reindex.as_mut()?;
+            let rest = overflow(r, &a.child, &a.tree, keys, room);
+            room -= r.edges.len();
+            Some(rest)
         })
         .collect();
     let write = EdgeWrite {
@@ -625,9 +629,14 @@ where
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
-    let room = MAX_TRANSACTION - operations;
+    let mut room = MAX_TRANSACTION - operations;
     let later: Vec<EdgeReindex> = (detach.iter_mut())
-        .filter_map(|d| (d.reindex.as_mut()).map(|r| overflow(r, &d.child, &d.tree, None, room)))
+        .filter_map(|d| {
+            let r = d.reindex.as_mut()?;
+            let rest = overflow(r, &d.child, &d.tree, None, room);
+            room -= r.edges.len();
+            Some(rest)
+        })
         .collect();
     let write = EdgeDelete {
         delete: delete.clone(),
