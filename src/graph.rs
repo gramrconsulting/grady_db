@@ -1637,7 +1637,8 @@ mod tests {
         memory.items().remove(&member);
 
         let got = g.update_vertex("c", [("name", Some("C".into()))]).await;
-        assert!(matches!(got, Err(GraphError::Storage(_))), "{got:?}");
+        let missing = format!("membership item {member:?} is missing");
+        assert_eq!(got, Err(GraphError::Storage(missing)));
         let c = g.get_vertex("c").await.unwrap().unwrap();
         assert_eq!(c.properties, Properties::new());
         assert_eq!(memory.items().get(&member), None);

@@ -2580,9 +2580,9 @@ async fn a_path_tree_attach_puts_the_membership_item_in_dynamodb() {
 
 /// Given west (a site with 3 floors) attached under acme in DynamoDB, the org tree indexed by
 /// path
-/// When west's floors are set to 4 and a name W added, then both removed
+/// When west's floors are set to 4 and a name W (equality-indexed) added, then both removed
 /// Then her membership item's copy follows each update (a removal-only update included), its
-/// label and index keys unchanged.
+/// label and index keys unchanged, and the name's index item comes and goes with it.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_vertex_update_rewrites_the_membership_item_in_dynamodb() {
@@ -2606,12 +2606,21 @@ async fn a_vertex_update_rewrites_the_membership_item_in_dynamodb() {
         key("floors").as_str().to_owned(),
         key("name").as_str().to_owned(),
     );
-    let none = Indexes::new();
+    let named = Indexes::from([(key("name"), IndexKind::Equality)]);
+    let index = Key {
+        pk: format!("P#{name}#S#W"),
+        sk: "V#".into(),
+    };
+    let indexed = async || {
+        let found = query_prefix(&client, &table, index.clone(), Read::Strong).await;
+        found.unwrap().len()
+    };
 
     let changes = [("floors", Some(Value::Int(4))), ("name", Some("W".into()))];
-    update(&client, &table, "west", &changes, &none)
+    update(&client, &table, "west", &changes, &named)
         .await
         .unwrap();
+    assert_eq!(indexed().await, 1);
     let mut expected = attached.clone();
     expected.insert(floors.clone(), AttributeValue::N("4".into()));
     expected.insert(name.clone(), AttributeValue::S("W".into()));
@@ -2621,10 +2630,11 @@ async fn a_vertex_update_rewrites_the_membership_item_in_dynamodb() {
         &table,
         "west",
         &[("floors", None), ("name", None)],
-        &none,
+        &named,
     )
     .await
     .unwrap();
+    assert_eq!(indexed().await, 0);
     expected.remove(&floors);
     expected.remove(&name);
     assert_eq!(raw().await, expected);
@@ -2660,7 +2670,8 @@ async fn a_vertex_update_does_not_recreate_a_lost_membership_item_in_dynamodb() 
 
     let changes = [("floors", Some(Value::Int(4)))];
     let got = update(&client, &table, "west", &changes, &Indexes::new()).await;
-    assert!(matches!(got, Err(GraphError::Storage(_))), "{got:?}");
+    let missing = format!("membership item {member:?} is missing");
+    assert_eq!(got, Err(GraphError::Storage(missing)));
     assert_eq!(read_v(&client, &table, "west").await, Some(west));
     let [(pk, p), (sk, s)] = item();
     let get = client.get_item().table_name(&table).key(pk, p).key(sk, s);
