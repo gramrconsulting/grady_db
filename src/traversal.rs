@@ -1924,16 +1924,16 @@ where
         &self,
         traversal: &Traversal<At>,
         query_range_fn: R,
-        cache: &mut Cache,
         track: bool,
-    ) -> Result<Frontier, GraphError>
+    ) -> Result<(Frontier, Cache), GraphError>
     where
         R: FnOnce(KeyRange) -> RF,
         RF: Future<Output = Result<Vec<Key>, StoreError>>,
     {
+        let mut cache = Cache::default();
         let start: Vec<VertexId> = match &traversal.start {
             Start::Ids(ids) => {
-                load(cache, ids, self.get_vertices_fn).await?;
+                load(&mut cache, ids, self.get_vertices_fn).await?;
                 ids.iter()
                     .filter(|id| cache.vertices[*id].is_some())
                     .cloned()
@@ -1964,16 +1964,16 @@ where
         for stage in &traversal.stages {
             match stage {
                 Stage::Step(step) => {
-                    frontier = self.apply(step, frontier, cache).await?;
+                    frontier = self.apply(step, frontier, &mut cache).await?;
                 }
                 Stage::Repeat { body, repeat } => {
                     let start = frontier.vertices();
-                    let found = self.looped(body, repeat, start, cache);
+                    let found = self.looped(body, repeat, start, &mut cache);
                     frontier = Frontier::Vertices(found.await?);
                 }
             }
         }
-        Ok(frontier)
+        Ok((frontier, cache))
     }
 
     /// A repeat stage: the body applied round after round to `start`, as `repeat` says.
@@ -2162,10 +2162,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, _) = stores.run(traversal, query_range_fn, false).await?;
     Ok(found.vertices().into_iter().map(|(id, _)| id).collect())
 }
 
@@ -2200,11 +2197,8 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?
-        .vertices();
+    let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
+    let found = found.vertices();
     load(&mut cache, found.iter().map(|(id, _)| id), &get_vertices_fn).await?;
     Ok(found
         .iter()
@@ -2282,10 +2276,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, cache) = stores.run(traversal, query_range_fn, false).await?;
     Ok((found.edges().into_iter())
         .map(|((edge, _), _)| {
             let path = cache.paths.get(&edge.edge.source).cloned().flatten();
@@ -2328,10 +2319,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, true)
-        .await?;
+    let (found, _) = stores.run(traversal, query_range_fn, true).await?;
     Ok(found.paths())
 }
 
@@ -2367,10 +2355,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, _) = stores.run(traversal, query_range_fn, false).await?;
     Ok(found.len())
 }
 
@@ -2410,10 +2395,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
     Ok(found
         .into_iter()
@@ -2455,10 +2437,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
     let row = |(_, properties): (Label, Properties)| {
         keys.iter()
@@ -2501,10 +2480,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, _) = stores.run(traversal, query_range_fn, false).await?;
     let groups: Vec<Element> = match found {
         Frontier::Vertices(ids) => ids.into_iter().map(|(id, _)| Element::Vertex(id)).collect(),
         Frontier::Edges(edges) => (edges.into_iter())
@@ -2551,10 +2527,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
     let groups = found.into_iter().map(|(label, _)| label);
     let mut counts = BTreeMap::new();
@@ -2598,10 +2571,7 @@ where
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
     };
-    let mut cache = Cache::default();
-    let found = stores
-        .run(traversal, query_range_fn, &mut cache, false)
-        .await?;
+    let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
     let groups = (found.into_iter()).filter_map(|(_, mut properties)| properties.remove(key));
     let mut counts = BTreeMap::new();
