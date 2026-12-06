@@ -807,7 +807,8 @@ fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, Graph
 }
 
 /// The attachments of `edge`'s child end under its parent end, one per tree in `roles`, from
-/// the `read` of both vertices; refused if a child has a parent or children there.
+/// the `read` of both vertices; refused if a child has a parent or children there. Every
+/// refusal is decided before a path component is taken.
 async fn attaching<E, EF, U>(
     edge: &Edge,
     roles: &[Role<'_>],
@@ -826,7 +827,7 @@ where
     };
     record(&edge.source)?;
     record(&edge.target)?;
-    let mut attach = Vec::new();
+    let mut planned = Vec::new();
     for (tree, declared, parent, child) in roles {
         let (child_record, tree) = (record(child)?, *tree);
         if !ancestors_in(child, child_record, tree)?.is_empty() {
@@ -843,11 +844,22 @@ where
             .map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
         let mut ancestors = ancestors_in(parent, record(parent)?, tree)?;
         ancestors.push((*parent).clone());
-        let parent_record = record(parent)?;
+        planned.push((
+            tree,
+            *declared,
+            *parent,
+            *child,
+            child_record,
+            label,
+            ancestors,
+        ));
+    }
+    let mut attach = Vec::new();
+    for (tree, declared, parent, child, child_record, label, ancestors) in planned {
         let indexed = indexed(
             tree,
             declared,
-            parent_record,
+            record(parent)?,
             child_record,
             &ancestors,
             &label,
