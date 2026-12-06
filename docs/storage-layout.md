@@ -95,7 +95,7 @@ The table must have three GSIs, each with string keys and projecting every attri
 
 Every write to an attached vertex item rewrites its three index entries, as every attribute is projected: a property write, and also an edge write that only moves `dgr` or `chldn#<tree>`.
 
-An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the same five attributes, so it lands in the same GSI partitions; reads still take the vertex item and filter the membership items out. Its copy of the properties is the one read at the attach, and `update_vertex` changes it with the vertex item. The vertex's index keys tell it has one: its tree is the one its `sbtr` names.
+An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the same five attributes, so it lands in the same GSI partitions; reads take the membership item, which holds the vertex's label and properties, and filter the vertex items out. Its copy of the properties is the one read at the attach, and `update_vertex` changes it with the vertex item. The vertex's index keys tell it has one: its tree is the one its `sbtr` names.
 
 #### Edges in the labels index
 
@@ -164,7 +164,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 | an equality index start | Query `pk = P#... AND begins_with(sk, V#)`, all pages |
 | a range index start | Query `pk = R#...` with `BETWEEN`, `>=` or `<=` on `sk`, all pages |
 | a tree's descendants | Query `pk = T#<tree>#<ancestor>`, with `begins_with(sk, <label>#)` for one label, all pages |
-| descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages, filtered to vertex items (`sk = V`), as membership items share the partitions; eventually consistent only (a GSI has no consistent read) |
+| descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages, filtered to membership items (`begins_with(sk, T#)`), as vertex items share the partitions; eventually consistent only (a GSI has no consistent read) |
 | declared out-edges of a subtree (`subtree_out_e`) | Query on the `labels` GSI, `lblx = E#<tree>#<head>#<label>`, with `begins_with(tpth, ...)` below the head, all pages; eventually consistent only |
 | a child's declared out-edges before its attach or detach, or a vertex's in `reindex_out_edges` | Query `pk = V#<child> AND begins_with(sk, O#<label>#)`, strongly consistent, all pages |
 

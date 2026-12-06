@@ -141,11 +141,14 @@ impl Memory {
                     path: keys.path.clone(),
                 });
             }
-            let Item::Vertex(record) = item else {
+            let Item::Membership {
+                label,
+                properties,
+                keys,
+            } = item
+            else {
                 return None;
             };
-            // A vertex with no parent has no index key, as a GSI holds no item without its keys.
-            let keys = record.position.keys.as_ref()?;
             let (partition, sort) = match query.index {
                 TreeIndex::Subtree => (&keys.subtree, keys.path.as_str()),
                 TreeIndex::Labels => (&keys.labels, keys.path.as_str()),
@@ -155,8 +158,8 @@ impl Memory {
             let within = *partition == query.partition && sort.starts_with(&query.prefix);
             within.then(|| IndexItem {
                 key: key.clone(),
-                label: Some(record.label.clone()),
-                properties: record.properties.clone(),
+                label: Some(label.clone()),
+                properties: properties.clone(),
                 path: keys.path.clone(),
             })
         });

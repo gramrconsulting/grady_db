@@ -1539,6 +1539,32 @@ mod tests {
         assert_eq!(memory.items().get(&member), None);
     }
 
+    /// Given c attached under r in a path tree partitioned at its roots
+    /// When the subtree, labels and children indexes are read where c is
+    /// Then each holds c's membership item (V#c, T#org), not its vertex item.
+    #[tokio::test]
+    async fn the_tree_indexes_hold_the_membership_items() {
+        use crate::keys::{IndexQuery, TreeIndex};
+        let g = pathed(0);
+        grown(&g, &[("r", "c")]).await;
+        let member = crate::keys::membership_key(&tree("org"), &v("c"));
+
+        for (index, partition) in [
+            (TreeIndex::Subtree, "S#org#r"),
+            (TreeIndex::Labels, "L#org#r#node"),
+            (TreeIndex::Children, "K#org#r"),
+        ] {
+            let query = IndexQuery {
+                index,
+                partition: partition.into(),
+                prefix: String::new(),
+            };
+            let found = (g.storage.query_index)(query).await.unwrap();
+            let keys: Vec<Key> = found.into_iter().map(|i| i.key).collect();
+            assert_eq!(keys, std::slice::from_ref(&member), "{index:?}");
+        }
+    }
+
     /// Given r and c in a path tree, c attached under r
     /// When c and r are updated
     /// Then c's write carries its membership item (V#c, T#org), r's none: r is a root.

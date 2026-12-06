@@ -24,7 +24,7 @@ use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
     IndexItem, IndexKeys, IndexQuery, Indexed, IndexedEdge, Key, KeyRange, Place, Position, Read,
-    Record, Stay, TreeIndex, TreePath, Ulid, VERTEX, VertexDelete, VertexUpdate, VertexWrite,
+    Record, Stay, TreeIndex, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite,
     ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
@@ -811,14 +811,14 @@ pub async fn query_index(
         .index_name(index)
         .expression_attribute_names("#h", hash)
         .expression_attribute_values(":h", AttributeValue::S(query.partition));
-    // shortcut: membership items share the vertex GSIs, so only vertex items are read; drop
-    // this filter when the reads move to membership items.
+    // shortcut: vertex items still share these GSIs, so only membership items are read; drop
+    // this filter when the vertex items leave them.
     let request = match query.index {
         TreeIndex::Edges => request,
         _ => request
-            .filter_expression("#sk = :vertex")
+            .filter_expression("begins_with(#sk, :member)")
             .expression_attribute_names("#sk", SK)
-            .expression_attribute_values(":vertex", AttributeValue::S(VERTEX.into())),
+            .expression_attribute_values(":member", AttributeValue::S("T#".into())),
     };
     let request = match query.prefix.is_empty() {
         true => request.key_condition_expression("#h = :h"),

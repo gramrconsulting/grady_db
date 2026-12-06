@@ -13,7 +13,7 @@ use crate::keys::{
     Reindex, Stay, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition,
     children_sort, closure_key, edge_from_key, edge_key, edge_partition, edge_prefix,
     head_of_subtree, index_key, label_partition, membership_key, range_key, subtree_partition,
-    vertex_from_key, vertex_key,
+    vertex_from_membership_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -329,7 +329,7 @@ pub(crate) struct Placed {
 /// The vertex an index item holds, with its path.
 pub(crate) fn indexed_vertex(item: IndexItem) -> Result<(Vertex, TreePath), GraphError> {
     let corrupt = || GraphError::CorruptKey(item.key.clone());
-    let id = vertex_from_key(&item.key).ok_or_else(corrupt)?;
+    let id = vertex_from_membership_key(&item.key).ok_or_else(corrupt)?;
     let record = Record {
         label: item.label.ok_or_else(corrupt)?,
         properties: item.properties,

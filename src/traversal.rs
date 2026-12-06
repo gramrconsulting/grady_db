@@ -27,7 +27,7 @@ use crate::keys::{
     EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
     children_partition, children_prefix, closure_prefix, descendant_from_closure_key, edge_key,
     edge_label_prefix, edge_partition, edge_prefix, index_prefix, label_partition, range_of,
-    subtree_partition, vertex_from_index_key, vertex_from_key, vertex_from_range_key,
+    subtree_partition, vertex_from_index_key, vertex_from_membership_key, vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -1226,7 +1226,12 @@ where
             query_index_fn(query).await.map_err(storage)
         });
         let children: Vec<(VertexId, IndexItem)> = (children.await?.into_iter().flatten())
-            .map(|child| Ok((vertex_from_key(&child.key).ok_or_else(corrupt)?, child)))
+            .map(|child| {
+                Ok((
+                    vertex_from_membership_key(&child.key).ok_or_else(corrupt)?,
+                    child,
+                ))
+            })
             .collect::<Result<_, GraphError>>()?;
         level = children.iter().map(|(id, _)| id.clone()).collect();
         found.push(children);

@@ -23,8 +23,9 @@ use grady_db::dynamodb::{
 use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
     EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexQuery, Key, Place, Position, Read,
-    TreeIndex, TreePath, VertexDelete, VertexUpdate, closure_prefix, edge_key, edge_partition,
-    edge_prefix, escape, membership_key, range_key, vertex_key,
+    TreeIndex, TreePath, VertexDelete, VertexUpdate, children_partition, closure_prefix, edge_key,
+    edge_partition, edge_prefix, escape, label_partition, membership_key, range_key,
+    subtree_partition, vertex_key,
 };
 use grady_db::logic::{
     GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
@@ -2576,6 +2577,44 @@ async fn a_path_tree_attach_puts_the_membership_item_in_dynamodb() {
     assert_eq!(raw().await, Some(expected));
     detach_path(&client, &table, &site).await.unwrap();
     assert_eq!(raw().await, None);
+}
+
+/// Given west (a site) attached under acme in DynamoDB, the org tree indexed by path, one
+/// partition per child of a root
+/// When the subtree, labels and children indexes are read where west is
+/// Then each yields west's membership item (its partition, T#org), not its vertex item.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn the_tree_indexes_yield_the_membership_items_in_dynamodb() {
+    let (client, table) = plant("path-member-read").await;
+    add_v(&client, &table, &vertex("west", "site", &[]))
+        .await
+        .unwrap();
+    attach_path(&client, &table, &edge("acme", "has_site", "west"))
+        .await
+        .unwrap();
+    let member = membership_key(&org(), &v("west"));
+    let site = Label::parse("site").unwrap();
+
+    for (index, partition) in [
+        (TreeIndex::Subtree, subtree_partition(&org(), &v("west"))),
+        (
+            TreeIndex::Labels,
+            label_partition(&org(), &v("west"), &site),
+        ),
+        (TreeIndex::Children, children_partition(&org(), &v("acme"))),
+    ] {
+        let query = IndexQuery {
+            index,
+            partition,
+            prefix: String::new(),
+        };
+        let keys = async || {
+            let found = query_index(&client, &table, query.clone()).await.unwrap();
+            found.into_iter().map(|i| i.key).collect::<Vec<_>>()
+        };
+        assert_eventually(keys, vec![member.clone()]).await;
+    }
 }
 
 /// Given west (a site with 3 floors) attached under acme in DynamoDB, the org tree indexed by
