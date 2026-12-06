@@ -2103,7 +2103,8 @@ mod tests {
     /// Given two path-indexed trees over shared vertices
     /// When each tree's descendants, children and label reads run
     /// Then each returns only that tree's members, with their properties from its index, and
-    /// each declared edge comes with its source's path in the tree that declares its label.
+    /// each declared edge comes with its source's path in the tree that declares its label,
+    /// from the index or a read of the source; an undeclared edge with none.
     #[tokio::test]
     async fn each_path_indexed_tree_reads_only_its_own_members() {
         let g = two_trees(&Memory::new()).await;
@@ -2144,16 +2145,16 @@ mod tests {
             let found = g.v_unchecked([start]).subtree_out_e(tree, label);
             sourced(found.edges_with_paths().await.unwrap())
         };
-        let m_in = async |tree| path_in(&g, tree, "m").await.unwrap();
-        assert_eq!(
-            from("r", "org", "weight").await,
-            [at("m", "x", &m_in("org").await)]
-        );
-        assert_eq!(
-            from("h", "site", "feeds").await,
-            [at("m", "x", &m_in("site").await)]
-        );
-        assert_ne!(m_in("org").await, m_in("site").await);
+        // The memory's ULIDs in attach order: a 0, b 1, m 2 in org, then m 3 and b 4 in site.
+        let (in_org, in_site) = (path(&[0, 2]), path(&[3]));
+        assert_eq!(path_in(&g, "org", "m").await, Some(in_org.clone()));
+        assert_eq!(from("r", "org", "weight").await, [at("m", "x", &in_org)]);
+        assert_eq!(from("h", "site", "feeds").await, [at("m", "x", &in_site)]);
+        let read =
+            async |label: &str| sourced(g.v(["m"]).out_e(label).edges_with_paths().await.unwrap());
+        assert_eq!(read("weight").await, [at("m", "x", &in_org)]);
+        assert_eq!(read("feeds").await, [at("m", "x", &in_site)]);
+        assert_eq!(read("in").await, [("m".to_owned(), "h".to_owned(), None)]);
         let refused = g
             .v_unchecked(["h"])
             .subtree_out_e("site", "weight")
