@@ -250,7 +250,7 @@ impl Repeat {
     /// still in the loop after `max_rounds` are dropped (Gremlin has no bound). The start
     /// traversers are not tested.
     pub fn until(condition: impl FnOnce(Until) -> Until, max_rounds: usize) -> Self {
-        Self::ending(Ends::Until(condition(Until(Vec::new())).0), max_rounds)
+        Self::ending(Ends::Until(condition(Until::empty()).0), max_rounds)
     }
 
     /// Takes each vertex at most once over the whole repeat, start included: a traverser on a
@@ -284,14 +284,14 @@ impl<At, To> Union<At, To> {
 
     /// Adds a branch; `|b| b` is the identity, the traverser itself.
     pub fn branch(mut self, branch: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.0.push(branch(Body(Vec::new(), PhantomData)).0);
+        self.0.push(branch(Body::empty()).0);
         self
     }
 }
 
 /// The step of a union built by `branches`.
 fn union<At, To>(branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> Step {
-    Step::Union(branches(Union(Vec::new(), PhantomData)).0)
+    Step::Union(branches(Union::empty()).0)
 }
 
 /// The step of an edge hop read by key: from each vertex to its edges of `labels` whose other
@@ -365,12 +365,12 @@ impl<At> Body<At> {
 
     /// Keeps the traversers from whose element `sub` yields something (see [`Traversal::where_`]).
     pub fn where_<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Where(sub(Body(Vec::new(), PhantomData)).0))
+        self.then(Step::Where(sub(Body::empty()).0))
     }
 
     /// Keeps the traversers from whose element `sub` yields nothing (see [`Traversal::not`]).
     pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Not(sub(Body(Vec::new(), PhantomData)).0))
+        self.then(Step::Not(sub(Body::empty()).0))
     }
 
     /// The results of every branch together (see [`Traversal::union`]).
@@ -523,7 +523,7 @@ impl Body {
     /// Moves to the nearest vertex in `tree` from which `sub` yields something (see
     /// [`Traversal::nearest`]).
     pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
-        self.then(Step::Nearest(tree, sub(Body(Vec::new(), PhantomData)).0))
+        self.then(Step::Nearest(tree, sub(Body::empty()).0))
     }
 }
 
@@ -608,14 +608,14 @@ impl<At> Traversal<At> {
     /// sees the path from the element. A filter: it keeps the order of [`order`](Self::order)
     /// and adds nothing to the path.
     pub fn where_<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Where(sub(Body(Vec::new(), PhantomData)).0))
+        self.then(Step::Where(sub(Body::empty()).0))
     }
 
     /// Keeps the traversers from whose element the sub-traversal `sub` yields nothing, as
     /// Gremlin's `not(traversal)`; costs as [`where_`](Self::where_). `not(|b| b.has_label(l))`
     /// is the negative label filter.
     pub fn not<To>(self, sub: impl FnOnce(Body<At>) -> Body<To>) -> Self {
-        self.then(Step::Not(sub(Body(Vec::new(), PhantomData)).0))
+        self.then(Step::Not(sub(Body::empty()).0))
     }
 
     /// Gremlin's `union(a, b, ...)`: applies each branch to the traversers and returns all
@@ -764,7 +764,7 @@ impl Traversal {
     /// Applies the body round after round, as [`Repeat`] describes; stops early once no
     /// traverser is left. Condition reads go through the per-run cache, as filters do.
     pub fn repeat_with(mut self, body: impl FnOnce(Body) -> Body, repeat: Repeat) -> Self {
-        let body = body(Body(Vec::new(), PhantomData)).0;
+        let body = body(Body::empty()).0;
         self.stages.push(Stage::Repeat { body, repeat });
         self
     }
@@ -919,7 +919,7 @@ impl Traversal {
     /// per-run cache) and `sub` once per distinct candidate, all together; no walk up. The
     /// path records the vertex reached, unless it is the traverser's own.
     pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
-        self.then(Step::Nearest(tree, sub(Body(Vec::new(), PhantomData)).0))
+        self.then(Step::Nearest(tree, sub(Body::empty()).0))
     }
 }
 
