@@ -78,6 +78,10 @@ pub struct Storage {
     /// Re-indexes out-edges of a vertex that has not moved since (`dynamodb::reindex_edges`).
     #[builder(setter(transform = |f: impl Fn(EdgeReindex) -> Stored<()> + Send + Sync + 'static| Box::new(f) as Port<EdgeReindex, ()>))]
     pub reindex_edges: Port<EdgeReindex, ()>,
+    /// Counts one more child of an existing vertex in a tree, returning the count: a child's
+    /// path component (`dynamodb::next_ordinal`).
+    #[builder(setter(transform = |f: impl Fn((Key, String)) -> Stored<u64> + Send + Sync + 'static| Box::new(f) as Port<(Key, String), u64>))]
+    pub next_ordinal: Port<(Key, String), u64>,
     /// A new ULID, a child's path component in the path-indexed tree (`dynamodb::ulid`).
     #[builder(setter(transform = |f: impl Fn() -> Ulid + Send + Sync + 'static| Box::new(f) as Box<dyn Fn() -> Ulid + Send + Sync>))]
     pub ulid: Box<dyn Fn() -> Ulid + Send + Sync>,
@@ -1160,6 +1164,7 @@ mod tests {
                     port(w)
                 })
             },
+            next_ordinal: counting(s.next_ordinal, calls, |c| &c.writes),
             // Not a storage call: it reads nothing.
             ulid: s.ulid,
         }

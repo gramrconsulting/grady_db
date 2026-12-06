@@ -20,7 +20,11 @@ use crate::logic::StoreError;
 // shortcut: one lock for all items and no paging, so it scales to test graphs only; use the
 // emulator for anything bigger.
 #[derive(Debug, Clone, Default)]
-pub struct Memory(Arc<Mutex<BTreeMap<Key, Item>>>, Arc<AtomicU64>);
+pub struct Memory(
+    Arc<Mutex<BTreeMap<Key, Item>>>,
+    Arc<AtomicU64>,
+    Arc<Mutex<BTreeMap<(Key, String), u64>>>,
+);
 
 // Test-sized stores: a vertex item's size does not matter here.
 
@@ -61,6 +65,7 @@ impl Memory {
             .update_edge(self.port(Self::update_edge))
             .delete_edge(self.port(Self::delete_edge))
             .reindex_edges(self.port(Self::reindex_edges))
+            .next_ordinal(self.port(Self::next_ordinal))
             .ulid({
                 let memory = self.clone();
                 move || memory.ulid()
@@ -244,7 +249,22 @@ impl Memory {
         for k in write.index {
             items.remove(&k);
         }
+        // The counters are attributes of the vertex item, so they go with it.
+        let mut counters = self.2.lock().expect("a writer panicked while counting");
+        counters.retain(|(k, _), _| *k != write.key);
         Ok(())
+    }
+
+    /// The vertex at `parent` counts one more child in `tree`: the count, from 1.
+    fn next_ordinal(&self, (parent, tree): (Key, String)) -> Result<u64, StoreError> {
+        let items = self.items();
+        if !matches!(items.get(&parent), Some(Item::Vertex(_))) {
+            return Err(StoreError::Missing(parent));
+        }
+        let mut counters = self.2.lock().expect("a writer panicked while counting");
+        let count = counters.entry((parent, tree)).or_default();
+        *count += 1;
+        Ok(*count)
     }
 
     fn put_edge(&self, write: EdgeWrite) -> Result<(), StoreError> {
@@ -543,6 +563,37 @@ mod tests {
         .unwrap();
         found.sort();
         found
+    }
+
+    /// Given a vertex a
+    /// When its next ordinal is taken in org twice, in loc once, and for a missing vertex b;
+    /// then a is deleted, added again and taken in org once more
+    /// Then org counts 1, 2 and loc 1; b is Missing and not created; the re-added a starts at 1.
+    #[tokio::test]
+    async fn a_memory_counts_ordinals_per_vertex_and_tree() {
+        let memory = Memory::new();
+        let s = memory.storage();
+        let next = |id: &str, tree: &str| {
+            (s.next_ordinal)((crate::keys::vertex_key(&v(id)), tree.to_owned()))
+        };
+        let (a, none) = (vertex("a", Properties::new()), Indexes::new());
+        let add = || add_vertex(&a, &none, |w| (s.put_vertex)(w));
+        add().await.unwrap();
+        let counted = [
+            next("a", "org").await,
+            next("a", "org").await,
+            next("a", "loc").await,
+        ];
+        assert_eq!(counted, [Ok(1), Ok(2), Ok(1)]);
+        let b = crate::keys::vertex_key(&v("b"));
+        assert_eq!(next("b", "org").await, Err(StoreError::Missing(b.clone())));
+        assert!(!memory.items().contains_key(&b));
+        let get = |k| (s.get_vertex)((k, Read::Strong));
+        delete_vertex(&v("a"), &Indexes::new(), get, |w| (s.delete_vertex)(w))
+            .await
+            .unwrap();
+        add().await.unwrap();
+        assert_eq!(next("a", "org").await, Ok(1));
     }
 
     /// Given two memories

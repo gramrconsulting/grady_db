@@ -16,7 +16,7 @@ use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{
     AttributeValue, CancellationReason, ConditionCheck, Delete, KeysAndAttributes, Put,
-    ReturnValuesOnConditionCheckFailure, TransactWriteItem, Update,
+    ReturnValue, ReturnValuesOnConditionCheckFailure, TransactWriteItem, Update,
 };
 
 use crate::domain::{Float, RESERVED, SEP, Value};
@@ -74,6 +74,7 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         .update_edge(port!(update_edge))
         .delete_edge(port!(delete_edge))
         .reindex_edges(port!(reindex_edges))
+        .next_ordinal(port!(next_ordinal))
         .ulid(ulid)
         .build()
 }
@@ -115,6 +116,32 @@ async fn transact(client: &Client, items: Vec<TransactWriteItem>) -> Result<(), 
         return Err(refusal);
     }
     Err(Refusal::Store(other(e)))
+}
+
+/// Counts one more child of the vertex at `parent` in `tree` (`ADD nxt#<tree> 1`) and
+/// returns the count, from 1. `Missing` if the vertex does not exist; nothing is written then.
+pub async fn next_ordinal(
+    client: &Client,
+    table: &str,
+    (parent, tree): (Key, String),
+) -> Result<u64, StoreError> {
+    let sent = (client.update_item().table_name(table))
+        .set_key(Some(key_item(parent.clone())))
+        .update_expression("ADD #next :one")
+        .condition_expression("attribute_exists(#pk)")
+        .expression_attribute_names("#next", format!("{NEXT}{tree}"))
+        .expression_attribute_names("#pk", PK)
+        .expression_attribute_values(":one", AttributeValue::N("1".into()))
+        .return_values(ReturnValue::UpdatedNew)
+        .send()
+        .await;
+    let out = sent.map_err(|e| match e.into_service_error() {
+        UpdateItemError::ConditionalCheckFailedException(_) => StoreError::Missing(parent),
+        e => alone(e),
+    })?;
+    let count = out.attributes().and_then(|a| a.values().next());
+    let count = count.and_then(|n| n.as_n().ok()?.parse().ok());
+    count.ok_or_else(|| StoreError::Other("ADD returned no count".into()))
 }
 
 /// One update sent alone: a transaction costs twice the write units. Refused as a transaction
@@ -201,6 +228,9 @@ fn refusal(reasons: &[CancellationReason]) -> Option<Refusal> {
 /// `#<name>` (`placeholder`), as several are DynamoDB reserved words.
 const PK: &str = "pk";
 const SK: &str = "sk";
+
+/// Per tree: the vertex's count of children ever attached, never decreased.
+const NEXT: &str = "nxt#";
 
 /// The vertex attribute holding its ancestors in a tree, root-most first, as
 /// `keys::ancestor_list` joins them; absent when it has no parent.
@@ -1353,7 +1383,7 @@ mod tests {
         for name in names.into_iter().chain([SIBLING]) {
             assert!(RESERVED.contains(&name), "{name}");
         }
-        assert!(UP.contains(SEP) && KIDS.contains(SEP));
+        assert!(UP.contains(SEP) && KIDS.contains(SEP) && NEXT.contains(SEP));
     }
 
     /// Given an item with reserved attributes, per-tree ones holding `#` and two others, then
@@ -1362,7 +1392,10 @@ mod tests {
     fn a_property_is_an_attribute_neither_reserved_nor_holding_the_separator() {
         let s = |text: &str| AttributeValue::S(text.into());
         let mut item = item("V#a");
-        for name in RESERVED.into_iter().chain(["up#org", "chldn#org", "#nxt"]) {
+        for name in RESERVED
+            .into_iter()
+            .chain(["up#org", "chldn#org", "nxt#org", "#nxt"])
+        {
             item.insert(name.into(), s("x"));
         }
         item.extend([("name".into(), s("hall")), ("PK".into(), s("k"))]);

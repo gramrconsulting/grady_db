@@ -3578,6 +3578,39 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     assert_eq!(edge_index_of(&client, &table, out("zeta")).await, indexed);
 }
 
+/// Given acme in DynamoDB
+/// When its next ordinal is taken in org twice and in loc once, and for a missing vertex
+/// Then org counts 1, 2 and loc 1 in nxt#org and nxt#loc, which read as no property of acme;
+/// the missing vertex is Missing and no item is created for it.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn the_ordinal_port_counts_children_of_an_existing_vertex() {
+    let (client, table) = plant("ordinal").await;
+    let next = |id: &str, tree: &str| {
+        dynamodb::next_ordinal(&client, &table, (vertex_key(&v(id)), tree.to_owned()))
+    };
+    let counted = [
+        next("acme", "org").await,
+        next("acme", "org").await,
+        next("acme", "loc").await,
+    ];
+    assert_eq!(counted, [Ok(1), Ok(2), Ok(1)]);
+    let acme = raw_vertex(&client, &table, "acme").await;
+    let count = |name: &str| acme.get(name).cloned();
+    assert_eq!(count("nxt#org"), Some(AttributeValue::N("2".into())));
+    assert_eq!(count("nxt#loc"), Some(AttributeValue::N("1".into())));
+    let read = db_get_vertex(&client, &table, vertex_key(&v("acme")), Read::Strong).await;
+    assert_eq!(read.unwrap().unwrap().properties, BTreeMap::new());
+
+    let ghost = vertex_key(&v("ghost"));
+    assert_eq!(next("ghost", "org").await, Err(StoreError::Missing(ghost)));
+    let get = (client.get_item().table_name(&table))
+        .key("pk", AttributeValue::S(vertex_key(&v("ghost")).pk))
+        .key("sk", AttributeValue::S(vertex_key(&v("ghost")).sk))
+        .consistent_read(true);
+    assert_eq!(get.send().await.unwrap().item, None);
+}
+
 /// Given acme over north over hall in DynamoDB, "weight" declared, and a read of hall as if
 /// under zeta and m1 at the same path, as a path repeats across roots
 /// When a weight edge hall -> m1 is added from that read, and hall's out-edges re-indexed with
