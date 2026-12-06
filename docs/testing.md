@@ -35,7 +35,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 
 ## The shared test table and namespaces
 
-- All adapter tests share one table, `grady-db-test` (`TABLE` in `tests/common/mod.rs`): string `pk` and `sk`, on demand, with the three GSIs of a path-indexed tree (`subtree`, `labels`, `children`).
+- All adapter tests share one table, `grady-db-test` (`TABLE` in `tests/common/mod.rs`): string `pk` and `sk`, on demand, with the three GSIs the declared trees share (`subtree`, `labels`, `children`).
 - `emulator/test.sh` deletes that table in the emulator before each run and waits until it is gone.
 - Each test starts with `shared_table(name)`. It creates the table if missing (`ResourceInUseException` counts as success, since tests start in parallel), waits until the table is active (`ensure_table`) and sets the test's namespace. No test deletes the table.
 - A table is `CREATING` right after `CreateTable`; `ensure_table` waits for it.
@@ -48,7 +48,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 
 ## Scale runs
 
-`examples/scale.rs` loads one seeded tree (skewed tenants, a 90-deep chain, a parent holding 5% of the vertices) as a path-indexed tree and prints requests and capacity units per load and read; every answer is checked against the tree in memory. It refuses any endpoint but a local one.
+`examples/scale.rs` loads one seeded tree (skewed tenants, a 90-deep chain, a parent holding 5% of the vertices) as a declared tree and prints requests and capacity units per load and read; every answer is checked against the tree in memory. It refuses any endpoint but a local one.
 
 - The AWS Emulator holds at most 1,000,000 items and 1 GiB a table (2 GiB in all), with no option to raise it: the closure layout (gone since every tree is indexed by path) filled that at about 95,000 vertices.
 - DynamoDB Local (`amazon/dynamodb-local`, `-inMemory`) has no such limit and its read units equal the emulator's, but it misreports the write units of transactions; the example computes table write units from the requests there. Its on-disk mode is far too slow for a load.
@@ -69,7 +69,7 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 - The snapshot comes from `emulator/export-hierarchy.sh <profile> <region>`: one read-only Scan into `data/hierarchy/table.json`. The source table is never written.
 - `HIERARCHY_COMPANY=<n>` picks company `HN2#<n>` (default 3, the richest formula set).
 - The import runs once per test-binary run (`OnceLock`, on a thread with its own runtime, since each test's runtime ends with it). It uses only `add_vertex` and `add_edge`, under one namespace per run (`hierarchy-<nanos>`) on every vertex id and property key. Each test makes its own client.
-- It declares two trees (`trees()`): `nodes` (labels with prefix `has_` except `has_formula`, parent at the source, sensors included) and `meters` (`sub_meter_of`, parent at the target). Only leaves attach, so edges go in wave by wave by their child's depth (`depths`). The import prints its storage calls, transaction operations and items written per source item, with and without membership items.
+- It declares two trees (`trees()`): `nodes` (labels with prefix `has_` except `has_formula`, parent at the source, sensors included) and `meters` (`sub_meter_of`, parent at the target). Only leaves attach, so edges go in wave by wave by their child's depth (`depths`). The import prints its storage calls, transaction operations and items written per source item, with the trees declared (membership items counted apart) and without.
 - Expected answers come from the snapshot through the source design's access patterns, or brute force where it has no index. The import walks the source's edge rows instead, so the two share only id translation.
 - Subjects are picked by structure at run time (`most`), never by name. A test whose subject needs data a company lacks prints a note and stops.
 
