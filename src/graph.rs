@@ -306,7 +306,7 @@ impl Graph {
             |k| (self.storage.get_vertex)((k, Read::Strong)),
             |w| (self.storage.update_vertex)(w),
         );
-        logic::update_vertex(&id, &changes, &self.indexes, get, update).await
+        logic::update_vertex(&id, &changes, &self.indexes, &self.path_index, get, update).await
     }
 
     /// Deletes a vertex without edges, as [`logic::delete_vertex`] with the declared indexes.
@@ -1631,6 +1631,7 @@ mod tests {
                 &v(id),
                 &named,
                 &g.indexes,
+                &PathIndexes::default(),
                 |k| (g.storage.get_vertex)((k, Read::Strong)),
                 |w| {
                     assert_eq!(w.membership, expected);
@@ -1679,6 +1680,7 @@ mod tests {
             &v("c"),
             &changes,
             &g.indexes,
+            &PathIndexes::default(),
             |k| (g.storage.get_vertex)((k, Read::Strong)),
             |w| {
                 let operations = 1 + w.membership.len() + w.delete.len() + w.put.len();
@@ -1759,6 +1761,7 @@ mod tests {
             &v("c"),
             &named,
             &g.indexes,
+            &PathIndexes::default(),
             |k| (g.storage.get_vertex)((k, Read::Strong)),
             |w| async {
                 g.add_edge("r", "has", "c", [] as [(&str, Value); 0])

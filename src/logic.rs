@@ -101,9 +101,6 @@ pub enum GraphError {
 
 /// The most operations DynamoDB allows in one transaction.
 const MAX_TRANSACTION: usize = 100;
-// shortcut: one tree a table is path-indexed, so a vertex has at most one membership item;
-// count the declared trees once every tree is.
-const MAX_MEMBERSHIPS: usize = 1;
 
 /// The most out-edges re-indexed in one transaction after an attach or detach, beside the
 /// check of their source.
@@ -167,7 +164,7 @@ where
 /// revision or creation stamp differ from the read. Only properties whose value changes get new index items.
 ///
 /// The write also carries the vertex's membership items, told by the read: its copies of the
-/// properties change with it.
+/// properties change with it. Before the read, one is counted for each of `path_indexes`.
 ///
 /// An update that changes no value writes nothing. One that would leave the vertex with more
 /// than 99 index items is refused
@@ -179,6 +176,7 @@ pub async fn update_vertex<G, GF, W, WF>(
     id: &VertexId,
     changes: &BTreeMap<PropertyKey, Option<Value>>,
     indexes: &Indexes,
+    path_indexes: &PathIndexes,
     get_vertex_fn: G,
     update_vertex_fn: W,
 ) -> Result<(), GraphError>
@@ -195,7 +193,8 @@ where
             .get(key)
             .map_or(0, |k| k.equality() as usize + k.range() as usize)
     };
-    let operations = 1 + MAX_MEMBERSHIPS + changes.keys().map(|key| 2 * kinds(key)).sum::<usize>();
+    let memberships = path_indexes.iter().count();
+    let operations = 1 + memberships + changes.keys().map(|key| 2 * kinds(key)).sum::<usize>();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
@@ -1398,6 +1397,7 @@ mod tests {
                 &v(id),
                 &changes_of(changes),
                 indexes,
+                &PathIndexes::default(),
                 |k| self.get_vertex(k),
                 |w| self.update_vertex(w),
             )
@@ -2258,17 +2258,24 @@ mod tests {
         ]);
 
         let get = |k| store.get_vertex(k);
-        update_vertex(&v("alice"), &changes, &indexes, get, |write| {
-            let name =
-                |n: &str| index_key(&key("name"), &Value::Str(n.into()), &v("alice")).unwrap();
-            assert_eq!(
-                (write.delete.clone(), write.put.clone()),
-                (vec![name("Al")], vec![name("Bo")])
-            );
-            let changed = write.changes.keys().collect::<Vec<_>>();
-            assert_eq!(changed, ["name"]);
-            store.update_vertex(write)
-        })
+        update_vertex(
+            &v("alice"),
+            &changes,
+            &indexes,
+            &PathIndexes::default(),
+            get,
+            |write| {
+                let name =
+                    |n: &str| index_key(&key("name"), &Value::Str(n.into()), &v("alice")).unwrap();
+                assert_eq!(
+                    (write.delete.clone(), write.put.clone()),
+                    (vec![name("Al")], vec![name("Bo")])
+                );
+                let changed = write.changes.keys().collect::<Vec<_>>();
+                assert_eq!(changed, ["name"]);
+                store.update_vertex(write)
+            },
+        )
         .await
         .unwrap();
         assert!(store.has_item("P#age#I#42", "V#alice"));
@@ -2285,10 +2292,17 @@ mod tests {
 
         let get = |k| store.get_vertex(k);
         let same = changes_of(&[("age", Some(Value::Int(42)))]);
-        update_vertex(&v("alice"), &same, &indexes, get, |_| {
-            writes.set(writes.get() + 1);
-            async { Ok(()) }
-        })
+        update_vertex(
+            &v("alice"),
+            &same,
+            &indexes,
+            &PathIndexes::default(),
+            get,
+            |_| {
+                writes.set(writes.get() + 1);
+                async { Ok(()) }
+            },
+        )
         .await
         .unwrap();
 
@@ -2311,6 +2325,7 @@ mod tests {
             &v("alice"),
             &mine,
             &indexes,
+            &PathIndexes::default(),
             |k| store.get_vertex(k),
             |write| async {
                 store.update("alice", &theirs, &indexes).await.unwrap();
@@ -2341,6 +2356,7 @@ mod tests {
             &v("alice"),
             &mine,
             &indexes,
+            &PathIndexes::default(),
             |k| store.get_vertex(k),
             |write| async {
                 store.delete("alice", &indexes).await.unwrap();
@@ -2380,6 +2396,7 @@ mod tests {
             &v("alice"),
             &mine,
             &indexes,
+            &PathIndexes::default(),
             |k| store.get_vertex(k),
             |write| async {
                 *before.borrow_mut() = again().await;
@@ -2446,6 +2463,7 @@ mod tests {
             &v("alice"),
             &changes,
             &Indexes::new(),
+            &PathIndexes::default(),
             |k| store.get_vertex(k),
             |write| async {
                 store.add("alice", "likes", "bob").await.unwrap();
@@ -2549,10 +2567,17 @@ mod tests {
         let writes = std::cell::Cell::new(0);
 
         let get = |k| store.get_vertex(k);
-        let got = update_vertex(&v("alice"), &set, &both, get, |_| {
-            writes.set(writes.get() + 1);
-            async { Ok(()) }
-        })
+        let got = update_vertex(
+            &v("alice"),
+            &set,
+            &both,
+            &PathIndexes::default(),
+            get,
+            |_| {
+                writes.set(writes.get() + 1);
+                async { Ok(()) }
+            },
+        )
         .await;
 
         assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
@@ -2620,9 +2645,10 @@ mod tests {
         assert!(!store.has_item("P#k0#I#1", "V#alice"));
     }
 
-    /// Given 25 both-indexed keys, when all are changed, then the update may need
-    /// 1 + 1 + 25 * 4 = 102 operations (the vertex, a membership item, the index items) and is
-    /// refused with no storage call; 49 equality-indexed keys (1 + 1 + 49 * 2 = 100) are allowed.
+    /// Given 25 both-indexed keys and one path-indexed tree, when all are changed, then the
+    /// update may need 1 + 1 + 25 * 4 = 102 operations (the vertex, a membership item, the index
+    /// items) and is refused with no storage call; 49 equality-indexed keys (1 + 1 + 49 * 2 =
+    /// 100) are allowed. Two path-indexed trees count two membership items.
     #[tokio::test]
     async fn an_update_that_may_exceed_one_transaction_is_refused() {
         let store = people();
@@ -2645,10 +2671,18 @@ mod tests {
             async { Ok(None) }
         };
 
+        let index = |tree| PathIndex {
+            tree: TreeName::parse(tree).unwrap(),
+            partition_depth: 0,
+            edge_labels: Labels::none(),
+        };
+        let one = PathIndexes::from(index("org"));
+
         let got = update_vertex(
             &v("alice"),
             &changes_of(&set(25)),
             &all(IndexKind::Both, 25),
+            &one,
             count,
             |_| async { Ok(()) },
         )
@@ -2656,11 +2690,17 @@ mod tests {
 
         assert_eq!(got, Err(GraphError::TransactionTooLarge(102)));
         assert_eq!(calls.get(), 0);
-        store
-            .update("alice", &set(49), &all(IndexKind::Equality, 49))
-            .await
-            .unwrap();
+        let (get, update) = (|k| store.get_vertex(k), |w| store.update_vertex(w));
+        let changes = changes_of(&set(49));
+        let equality = all(IndexKind::Equality, 49);
+        let allowed = update_vertex(&v("alice"), &changes, &equality, &one, get, update).await;
+        assert_eq!(allowed, Ok(()));
         assert!(store.has_item("P#k48#I#1", "V#alice"));
+        let two = PathIndexes::parse([index("org"), index("site")]).unwrap();
+        let no_write = |_| async { Ok(()) };
+        let refused = update_vertex(&v("alice"), &changes, &equality, &two, count, no_write).await;
+        assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(calls.get(), 0);
     }
 
     /// Given alice, named Al with name indexed, knows bob, when she is deleted, then it is
@@ -3647,7 +3687,12 @@ mod tests {
         assert_send(add_vertex(&vertex, &indexes, written));
         assert_send(get_vertex(&vertex.id, record));
         assert_send(update_vertex(
-            &vertex.id, &changes, &indexes, record, written,
+            &vertex.id,
+            &changes,
+            &indexes,
+            &PathIndexes::default(),
+            record,
+            written,
         ));
         assert_send(delete_vertex(&vertex.id, &indexes, record, written));
         assert_send(add_edge(

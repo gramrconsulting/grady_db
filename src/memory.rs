@@ -499,8 +499,8 @@ fn record<'a>(items: &'a mut BTreeMap<Key, Item>, key: &Key) -> &'a mut Record {
 mod tests {
     use super::*;
     use crate::domain::{
-        Edge, IndexKind, Indexes, Label, Labels, Parent, Properties, PropertyKey, Tree, TreeName,
-        Trees, Vertex, VertexId,
+        Edge, IndexKind, Indexes, Label, Labels, Parent, PathIndexes, Properties, PropertyKey,
+        Tree, TreeName, Trees, Vertex, VertexId,
     };
     use crate::logic::{
         GraphError, add_edge, add_vertex, delete_vertex, get_vertex, remove_edge, update_vertex,
@@ -676,7 +676,15 @@ mod tests {
             again().await;
             (s.update_vertex)(w).await
         };
-        let got = update_vertex(&v("a"), &changes, &none, get, update).await;
+        let got = update_vertex(
+            &v("a"),
+            &changes,
+            &none,
+            &PathIndexes::default(),
+            get,
+            update,
+        )
+        .await;
         assert_eq!(got, Err(GraphError::Conflict));
         let delete = |w| async {
             again().await;

@@ -636,7 +636,15 @@ async fn update(
     unthrottled(async || {
         let get = |k| db_get_vertex(client, table, k, Read::Strong);
         let write = |w| db_update_vertex(client, table, w);
-        update_vertex(&v(id), &changes, indexes, get, write).await
+        update_vertex(
+            &v(id),
+            &changes,
+            indexes,
+            &PathIndexes::default(),
+            get,
+            write,
+        )
+        .await
     })
     .await
 }
@@ -846,7 +854,15 @@ async fn a_write_to_a_vertex_added_again_since_the_read_is_refused() {
         again(30).await;
         db_update_vertex(&client, &table, w).await
     };
-    let got = update_vertex(&v("alice"), &changes, &indexes, get, write).await;
+    let got = update_vertex(
+        &v("alice"),
+        &changes,
+        &indexes,
+        &PathIndexes::default(),
+        get,
+        write,
+    )
+    .await;
     assert_eq!(got, Err(GraphError::Conflict));
     assert_eq!(read_v(&client, &table, "alice").await, Some(aged(30)));
     assert_eq!(found(50).await, vec![]);
@@ -895,7 +911,15 @@ async fn a_stale_write_to_a_vertex_added_again_alike_is_refused() {
         again().await;
         db_update_vertex(&client, &table, w).await
     };
-    let got = update_vertex(&v("alice"), &changes, &indexes, get, write).await;
+    let got = update_vertex(
+        &v("alice"),
+        &changes,
+        &indexes,
+        &PathIndexes::default(),
+        get,
+        write,
+    )
+    .await;
     assert_eq!(got, Err(GraphError::Conflict));
     assert_eq!(by_age(50).await, vec![]);
 
@@ -955,7 +979,15 @@ async fn a_vertex_item_of_an_earlier_layout_reads_as_malformed() {
     assert!(malformed(get_vertex(&v("old"), get).await));
     let changes = [(key("age"), Some(Value::Int(1)))].into();
     let write = |w| db_update_vertex(&client, &table, w);
-    let got = update_vertex(&v("old"), &changes, &Indexes::new(), get, write).await;
+    let got = update_vertex(
+        &v("old"),
+        &changes,
+        &Indexes::new(),
+        &PathIndexes::default(),
+        get,
+        write,
+    )
+    .await;
     assert!(malformed(got.map(|_| None)));
 }
 
@@ -2357,6 +2389,7 @@ async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
         &v("north"),
         &changes,
         &none,
+        &PathIndexes::default(),
         |k| db_get_vertex(&client, &table, k, Read::Strong),
         |w| async {
             attach_path(&client, &table, &site).await.unwrap();
