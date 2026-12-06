@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Purpose
 
-`grady_db` is an experimental Rust library: a property graph stored in one DynamoDB table (string keys `pk`, `sk`; properties as top-level attributes, grady's own attributes under short reserved names; three GSIs only if a tree is indexed by path), queried with a Gremlin-like traversal builder through a graph handle `g`. Indexes are plain items (Datomic on DynamoDB, but graph-shaped instead of Datalog). Writers are independent and use conditional writes and transactions; nothing depends on a warm cache.
+`grady_db` is an experimental Rust library: a property graph stored in one DynamoDB table (string keys `pk`, `sk`; properties as top-level attributes, grady's own attributes under short reserved names; three GSIs only if trees are declared), queried with a Gremlin-like traversal builder through a graph handle `g`. Indexes are plain items (Datomic on DynamoDB, but graph-shaped instead of Datalog). Writers are independent and use conditional writes and transactions; nothing depends on a warm cache.
 
 ## Commands
 
@@ -66,6 +66,6 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 - [docs/design.md](docs/design.md): design decisions and provisional choices.
 - [docs/storage-layout.md](docs/storage-layout.md): item kinds, keys, escaping, transaction contents.
 - [docs/traversal.md](docs/traversal.md): traversal semantics, steps, terminals, costs.
-- [docs/tree-index-proposal.md](docs/tree-index-proposal.md): why one tree a table can be indexed by path on three GSIs, with local measurements (`examples/scale.rs`).
+- [docs/tree-index-proposal.md](docs/tree-index-proposal.md): why trees are indexed by path on three GSIs, with local measurements (`examples/scale.rs`).
 - [docs/testing.md](docs/testing.md): emulator, shared table and namespaces, real DynamoDB, hierarchy test, lessons learned.
 - [reports/](reports/): research report and hierarchy import findings.
