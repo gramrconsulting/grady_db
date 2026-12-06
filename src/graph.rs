@@ -2885,6 +2885,7 @@ mod tests {
         };
         let write = |keys, edges| EdgeReindex {
             source: crate::keys::vertex_key(&v("a")),
+            tree: "org".into(),
             keys,
             edges,
         };
@@ -2930,6 +2931,7 @@ mod tests {
         );
         let strip = EdgeReindex {
             source: crate::keys::vertex_key(&v("a")),
+            tree: "org".into(),
             keys: position(&g, "a").await.keys,
             edges: vec![(out, None)],
         };

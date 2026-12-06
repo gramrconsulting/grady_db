@@ -541,7 +541,7 @@ where
     let later: Vec<EdgeReindex> = (attach.iter_mut())
         .filter_map(|a| {
             let keys = a.index.as_ref().map(|i| &i.keys);
-            (a.reindex.as_mut()).map(|r| overflow(r, &a.child, keys, room))
+            (a.reindex.as_mut()).map(|r| overflow(r, &a.child, &a.tree, keys, room))
         })
         .collect();
     let write = EdgeWrite {
@@ -628,7 +628,7 @@ where
     }
     let room = MAX_TRANSACTION - operations;
     let later: Vec<EdgeReindex> = (detach.iter_mut())
-        .filter_map(|d| (d.reindex.as_mut()).map(|r| overflow(r, &d.child, None, room)))
+        .filter_map(|d| (d.reindex.as_mut()).map(|r| overflow(r, &d.child, &d.tree, None, room)))
         .collect();
     let write = EdgeDelete {
         delete: delete.clone(),
@@ -752,6 +752,7 @@ fn indexed_edge(
     Ok(IndexedEdge {
         keys: keys.map(|k| edge_index_keys(k, edge)).transpose()?,
         source,
+        tree: index.tree.as_str().to_owned(),
         read,
     })
 }
@@ -999,6 +1000,7 @@ where
     let found = reindexing(index, vertex, &record, keys.as_ref(), None, &query_edges_fn).await?;
     let write = EdgeReindex {
         source,
+        tree: index.tree.as_str().to_owned(),
         keys,
         edges: found.map(|r| r.edges).unwrap_or_default(),
     };
@@ -1048,12 +1050,14 @@ where
 fn overflow(
     reindex: &mut Reindex,
     source: &Key,
+    tree: &str,
     keys: Option<&IndexKeys>,
     room: usize,
 ) -> EdgeReindex {
     let rest = reindex.edges.split_off(room.min(reindex.edges.len()));
     EdgeReindex {
         source: source.clone(),
+        tree: tree.to_owned(),
         keys: keys.cloned(),
         edges: rest,
     }

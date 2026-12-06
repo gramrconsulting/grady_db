@@ -283,7 +283,7 @@ impl Memory {
             }
         }
         if let Some(i) = &write.indexed
-            && record(&mut items, &i.source).position.keys != i.read
+            && place(&items, &i.source, &i.tree).path != i.read.as_ref().map(|k| k.path.clone())
         {
             return Err(StoreError::Conflict);
         }
@@ -405,12 +405,11 @@ impl Memory {
 
     fn reindex_edges(&self, write: EdgeReindex) -> Result<(), StoreError> {
         let mut items = self.items();
-        let keys = match items.get(&write.source) {
-            Some(Item::Vertex(record)) => record.position.keys.as_ref(),
+        let path = match items.get(&write.source) {
+            Some(Item::Vertex(_)) => place(&items, &write.source, &write.tree).path,
             _ => return Err(StoreError::Moved),
         };
-        let place = |k: &IndexKeys| (k.path.clone(), k.subtree.clone());
-        if keys.map(place) != write.keys.as_ref().map(place) {
+        if path.as_ref() != write.keys.as_ref().map(|k| &k.path) {
             return Err(StoreError::Moved);
         }
         let edge = |k| matches!(items.get(k), Some(Item::Edge(..)));

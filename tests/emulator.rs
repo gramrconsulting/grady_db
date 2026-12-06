@@ -3285,6 +3285,7 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     let keys = position(&client, &table, "north").await.keys;
     let write = |keys, edges| EdgeReindex {
         source: vertex_key(&v("north")),
+        tree: "org".into(),
         keys,
         edges,
     };

@@ -90,11 +90,13 @@ pub struct EdgeIndexKeys {
 }
 
 /// Part of an [`EdgeWrite`] of a label the path index declares: the vertex `source` still has
-/// the index keys it was `read` with (`None`: outside the tree), and the out-edge item carries
+/// the path of the index keys it was `read` with (`None`: outside the tree), and the out-edge item carries
 /// `keys` (`None`: its source is outside the tree).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedEdge {
     pub source: Key,
+    /// The path-indexed tree, which names the source's path attribute.
+    pub tree: String,
     pub read: Option<IndexKeys>,
     pub keys: Option<EdgeIndexKeys>,
 }
@@ -111,12 +113,14 @@ pub struct Reindex {
 }
 
 /// One atomic write after an attach or detach, for out-edges its transaction had no room for:
-/// the vertex `source` still has the path and partition of `keys` (`None`: no index keys),
+/// the vertex `source` still has the path of `keys` in `tree` (`None`: no path there),
 /// and each out-edge item in `edges` exists and gets its keys in the labels index (`Some`) or
 /// loses them (`None`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeReindex {
     pub source: Key,
+    /// The path-indexed tree, which names the source's path attribute.
+    pub tree: String,
     pub keys: Option<IndexKeys>,
     pub edges: Vec<(Key, Option<EdgeIndexKeys>)>,
 }

@@ -407,19 +407,17 @@ fn vertex_update(
         }
         names.insert(up, format!("{UP}{}", s.tree));
     }
-    // The source of an indexed edge still has the path and partition it was read with.
+    // The source of an indexed edge still has the path it was read with.
     if let Some(i) = indexed.filter(|i| i.source == *key) {
-        names.insert(placeholder(PATH), PATH.to_owned());
+        names.insert("#ep".into(), format!("{PTH}{}", i.tree));
         match &i.read {
-            None => conditions.push(format!("attribute_not_exists(#{PATH})")),
+            None => conditions.push("attribute_not_exists(#ep)".into()),
             Some(keys) => {
-                conditions.push(format!("#{PATH} = :ep AND #{SUBTREE} = :es"));
-                names.insert(placeholder(SUBTREE), SUBTREE.to_owned());
+                conditions.push("#ep = :ep".into());
                 values.insert(
                     ":ep".into(),
                     AttributeValue::S(keys.path.as_str().to_owned()),
                 );
-                values.insert(":es".into(), AttributeValue::S(keys.subtree.clone()));
             }
         }
     }
@@ -720,19 +718,15 @@ pub async fn reindex_edges(
     let check = ConditionCheck::builder()
         .table_name(table)
         .set_key(Some(key_item(write.source.clone())))
-        .expression_attribute_names(placeholder(PATH), PATH);
+        .expression_attribute_names("#path", format!("{PTH}{}", write.tree));
     // A path's equality fails on a missing item by itself; its absence does not.
     let check = match &write.keys {
         None => check
-            .condition_expression(format!(
-                "attribute_exists(#pk) AND attribute_not_exists(#{PATH})"
-            ))
+            .condition_expression("attribute_exists(#pk) AND attribute_not_exists(#path)")
             .expression_attribute_names("#pk", PK),
         Some(keys) => check
-            .condition_expression(format!("#{PATH} = :p AND #{SUBTREE} = :s"))
-            .expression_attribute_names(placeholder(SUBTREE), SUBTREE)
-            .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned()))
-            .expression_attribute_values(":s", AttributeValue::S(keys.subtree.clone())),
+            .condition_expression("#path = :p")
+            .expression_attribute_values(":p", AttributeValue::S(keys.path.as_str().to_owned())),
     };
     let check = check.build().map_err(other)?;
     let mut items = vec![TransactWriteItem::builder().condition_check(check).build()];
