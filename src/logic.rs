@@ -162,7 +162,8 @@ where
 /// and failing with `StoreError::Missing` if the vertex is gone or `StoreError::Conflict` if its
 /// revision or creation stamp differ from the read. Only properties whose value changes get new index items.
 ///
-/// An update that would leave the vertex with more than 99 index items is refused
+/// An update that changes no value writes nothing. One that would leave the vertex with more
+/// than 99 index items is refused
 /// ([`GraphError::TransactionTooLarge`]), so it can still be deleted in one transaction.
 ///
 /// Index items follow `indexes` as passed now: one that differs from the declaration the vertex
@@ -210,6 +211,10 @@ where
             put.extend(new.iter().flat_map(|v| index_items(indexes, id, k, v)));
             changed.insert(k.as_str().to_owned(), new.clone());
         }
+    }
+    // Nothing to write: a revision bump alone would only make concurrent writers conflict.
+    if changed.is_empty() {
+        return Ok(());
     }
     // The vertex must stay deletable in one transaction: itself plus its index items.
     let held: usize = (properties.iter())
@@ -2358,6 +2363,27 @@ mod tests {
         .await
         .unwrap();
         assert!(store.has_item("P#age#I#42", "V#alice"));
+    }
+
+    /// Given alice aged 42, when her age is set to 42 again, then nothing is written.
+    #[tokio::test]
+    async fn an_update_that_changes_nothing_writes_nothing() {
+        let store = Store::default();
+        let indexes = declare(&[("age", IndexKind::Equality)]);
+        let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+        let writes = std::cell::Cell::new(0);
+
+        let get = |k| store.get_vertex(k);
+        let same = changes_of(&[("age", Some(Value::Int(42)))]);
+        update_vertex(&v("alice"), &same, &indexes, get, |_| {
+            writes.set(writes.get() + 1);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(writes.get(), 0);
     }
 
     /// Given alice is read for an update, when someone else sets her age before the write,
