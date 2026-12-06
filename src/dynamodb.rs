@@ -1069,10 +1069,11 @@ fn delete_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
     Ok(TransactWriteItem::builder().delete(delete).build())
 }
 
-/// Applies a vertex update in one transaction (a plain update when no index item changes): each changed property set or removed and the
-/// revision moved on, on the vertex item (its degree untouched), index items deleted and put. Nothing is written when it is refused:
+/// Applies a vertex update in one transaction (a plain update when no index or membership item
+/// changes): each changed property set or removed and the
+/// revision moved on, on the vertex item (its degree untouched) and each membership item, index items deleted and put. Nothing is written when it is refused:
 /// `Missing` if the vertex is gone, `Conflict` if its revision or creation stamp differ from the
-/// write's.
+/// write's, `Other` if a membership item is gone.
 // shortcut: all changes go in one update expression, capped at 4 KB, as in `update_edge`.
 pub async fn update_vertex(
     client: &Client,
@@ -1080,6 +1081,7 @@ pub async fn update_vertex(
     write: VertexUpdate,
 ) -> Result<(), StoreError> {
     let number = |n: u64| AttributeValue::N(n.to_string());
+    let copy = Clauses::of(write.changes.clone());
     let mut clauses = Clauses::of(write.changes);
     clauses.set.push(format!("#{REVISION} = :next"));
     let update = Update::builder()
@@ -1098,6 +1100,9 @@ pub async fn update_vertex(
         .build()
         .map_err(other)?;
     let mut items = Vec::new();
+    for key in &write.membership {
+        items.push(membership_update(table, key, &copy)?);
+    }
     for key in write.delete {
         items.push(delete_key(table, key)?);
     }
@@ -1110,12 +1115,40 @@ pub async fn update_vertex(
         items.insert(0, TransactWriteItem::builder().update(update).build());
         transact(client, items).await
     };
-    // Only the vertex update has a condition; the item it found tells why it failed.
+    // The vertex update comes first, its membership items next; the item it found tells why
+    // the vertex update failed.
     sent.map_err(|r| match r {
-        Refusal::Condition(_, None) => StoreError::Missing(write.key),
-        Refusal::Condition(_, Some(_)) => StoreError::Conflict,
+        Refusal::Condition(0, None) => StoreError::Missing(write.key),
+        Refusal::Condition(0, Some(_)) => StoreError::Conflict,
+        Refusal::Condition(i, _) => {
+            // Not Conflict: the vertex is as read, so a retry would fail alike.
+            let missing = &write.membership[i - 1];
+            StoreError::Other(format!("membership item {missing:?} is missing"))
+        }
         Refusal::Store(e) => e,
     })
+}
+
+/// The changes of a vertex update on one of its membership items, which must still exist.
+fn membership_update(
+    table: &str,
+    key: &Key,
+    changes: &Clauses,
+) -> Result<TransactWriteItem, StoreError> {
+    let update = Update::builder()
+        .table_name(table)
+        .set_key(Some(key_item(key.clone())))
+        .update_expression(changes.expression())
+        .condition_expression("attribute_exists(#pk)")
+        .set_expression_attribute_names(Some(changes.names.clone()))
+        .expression_attribute_names("#pk", PK)
+        // DynamoDB rejects an empty values map, as a removal-only update has.
+        .set_expression_attribute_values(
+            (!changes.values.is_empty()).then(|| changes.values.clone()),
+        )
+        .build()
+        .map_err(other)?;
+    Ok(TransactWriteItem::builder().update(update).build())
 }
 
 /// Deletes a vertex item and its index items in one transaction (a plain delete when it has

@@ -14,7 +14,7 @@ Everything lives in one DynamoDB table with a string partition key `pk` and a st
 | Equality index | `P#<property key>#<S\|I\|F\|B>#<value>` | `V#<id>` | none |
 | Range index | `R#<property key>#<S\|I\|F>` | `<ordered value>\0<id>` | none |
 | Closure | `T#<tree>#<ancestor>` | `<descendant's label>#<depth, 3 digits>#<descendant>` | none |
-| Membership | `V#<id>` | `T#<tree>` | `lbl`, one per property (a copy, as read at the attach), `tpth`, `sbtr`, `lblx`, `prnt`, `chld`; while the vertex is attached in the path-indexed tree |
+| Membership | `V#<id>` | `T#<tree>` | `lbl`, one per property (a copy, kept in step by `update_vertex`), `tpth`, `sbtr`, `lblx`, `prnt`, `chld`; while the vertex is attached in the path-indexed tree |
 
 Every `<id>`, `<source>`, `<target>`, `<ancestor>` and `<descendant>` is escaped (see below).
 
@@ -95,7 +95,7 @@ The table must have three GSIs, each with string keys and projecting every attri
 
 Every write to an attached vertex item rewrites its three index entries, as every attribute is projected: a property write, and also an edge write that only moves `dgr` or `chldn#<tree>`.
 
-An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the same five attributes, so it lands in the same GSI partitions; reads still take the vertex item and filter the membership items out. Its copy of the properties is the one read at the attach: `update_vertex` does not rewrite it yet.
+An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the same five attributes, so it lands in the same GSI partitions; reads still take the vertex item and filter the membership items out. Its copy of the properties is the one read at the attach, and `update_vertex` changes it with the vertex item. The vertex's index keys tell it has one: its tree is the one its `sbtr` names.
 
 #### Edges in the labels index
 
@@ -128,7 +128,7 @@ Every write is one request, but for the follow-ups of an attach or detach with m
 |---|---|---|
 | `add_vertex` without index items | PutItem | the vertex item with a new `crtd`, condition `attribute_not_exists(pk)` |
 | `add_vertex` with index items | TransactWriteItems | Put of the vertex (same condition), Put of each equality and range item |
-| `update_vertex` | TransactWriteItems (UpdateItem alone when no index item changes; nothing when no value changes) | Update of the vertex (`SET` of each changed property and `rev`, `REMOVE` of each removed property, condition `rev = <read> AND crtd = <read>`), Delete of the old index items and Put of the new ones, for changed properties only |
+| `update_vertex` | TransactWriteItems (UpdateItem alone when no index item changes and the vertex is in no path-indexed tree; nothing when no value changes) | Update of the vertex (`SET` of each changed property and `rev`, `REMOVE` of each removed property, condition `rev = <read> AND crtd = <read>`), Update of its membership item in the path-indexed tree (the same `SET` and `REMOVE` of the properties, condition `attribute_exists(pk)`; a membership item gone while the vertex is as read is refused as a storage error), Delete of the old index items and Put of the new ones, for changed properties only |
 | `delete_vertex` | TransactWriteItems (DeleteItem alone when it has no index items) | Delete of the vertex (condition `rev = <read> AND crtd = <read> AND dgr = 0`), Delete of its index items |
 | `add_edge` | TransactWriteItems | one Update per vertex (`ADD dgr`, condition `attribute_exists(pk)`, plus the tree changes below), Put of both edge items (condition `attribute_not_exists(pk)`, each with the properties; the out-edge with `lblx` and `tpth` for a declared edge label), Put of each new closure item, Put of the child's membership item in the path-indexed tree (no condition), Update of each declared out-edge of an attached child (below) |
 | `update_edge` | TransactWriteItems | Update of both edge items: one `SET #pN` or `REMOVE #pN` per changed key, condition `attribute_exists(pk)`; no changes is a ConditionCheck of both (still checks the edge exists) |

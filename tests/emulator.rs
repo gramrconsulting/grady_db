@@ -2578,6 +2578,95 @@ async fn a_path_tree_attach_puts_the_membership_item_in_dynamodb() {
     assert_eq!(raw().await, None);
 }
 
+/// Given west (a site with 3 floors) attached under acme in DynamoDB, the org tree indexed by
+/// path
+/// When west's floors are set to 4 and a name W added, then both removed
+/// Then her membership item's copy follows each update (a removal-only update included), its
+/// label and index keys unchanged.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_update_rewrites_the_membership_item_in_dynamodb() {
+    let (client, table) = plant("path-member-update").await;
+    let west = vertex("west", "site", &[("floors", Value::Int(3))]);
+    add_v(&client, &table, &west).await.unwrap();
+    attach_path(&client, &table, &edge("acme", "has_site", "west"))
+        .await
+        .unwrap();
+    let member = membership_key(&org(), &v("west"));
+    let raw = async || {
+        let get = (client.get_item().table_name(&table))
+            .key("pk", AttributeValue::S(member.pk.clone()))
+            .key("sk", AttributeValue::S(member.sk.clone()))
+            .consistent_read(true)
+            .send();
+        get.await.unwrap().item.unwrap()
+    };
+    let attached = raw().await;
+    let (floors, name) = (
+        key("floors").as_str().to_owned(),
+        key("name").as_str().to_owned(),
+    );
+    let none = Indexes::new();
+
+    let changes = [("floors", Some(Value::Int(4))), ("name", Some("W".into()))];
+    update(&client, &table, "west", &changes, &none)
+        .await
+        .unwrap();
+    let mut expected = attached.clone();
+    expected.insert(floors.clone(), AttributeValue::N("4".into()));
+    expected.insert(name.clone(), AttributeValue::S("W".into()));
+    assert_eq!(raw().await, expected);
+    update(
+        &client,
+        &table,
+        "west",
+        &[("floors", None), ("name", None)],
+        &none,
+    )
+    .await
+    .unwrap();
+    expected.remove(&floors);
+    expected.remove(&name);
+    assert_eq!(raw().await, expected);
+}
+
+/// Given west (3 floors) attached under acme in DynamoDB, its membership item lost
+/// When west's floors are set to 4
+/// Then it is refused as a storage error, not a missing vertex; west keeps 3 floors and no
+/// membership item is made.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_vertex_update_does_not_recreate_a_lost_membership_item_in_dynamodb() {
+    let (client, table) = plant("path-member-lost").await;
+    let west = vertex("west", "site", &[("floors", Value::Int(3))]);
+    add_v(&client, &table, &west).await.unwrap();
+    attach_path(&client, &table, &edge("acme", "has_site", "west"))
+        .await
+        .unwrap();
+    let member = membership_key(&org(), &v("west"));
+    let item = || {
+        [
+            ("pk", AttributeValue::S(member.pk.clone())),
+            ("sk", AttributeValue::S(member.sk.clone())),
+        ]
+    };
+    let [(pk, p), (sk, s)] = item();
+    let delete = client
+        .delete_item()
+        .table_name(&table)
+        .key(pk, p)
+        .key(sk, s);
+    delete.send().await.unwrap();
+
+    let changes = [("floors", Some(Value::Int(4)))];
+    let got = update(&client, &table, "west", &changes, &Indexes::new()).await;
+    assert!(matches!(got, Err(GraphError::Storage(_))), "{got:?}");
+    assert_eq!(read_v(&client, &table, "west").await, Some(west));
+    let [(pk, p), (sk, s)] = item();
+    let get = client.get_item().table_name(&table).key(pk, p).key(sk, s);
+    assert_eq!(get.consistent_read(true).send().await.unwrap().item, None);
+}
+
 /// Attaches as the code before ULID components did: the child at the ordinal path `old`,
 /// written in place of the path the attach would give, and the parent's `#nxt` set to
 /// `next`, as that code counted its children.
