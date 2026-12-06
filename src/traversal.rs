@@ -368,165 +368,13 @@ macro_rules! any_steps {
         }
 
         $(#[$union])*
-        pub fn union<To>(
-            self,
-            branches: impl FnOnce(Union<At, To>) -> Union<At, To>,
-        ) -> $builder<To> {
+        pub fn union<To>(self, branches: impl FnOnce(Union<At, To>) -> Union<At, To>) -> $builder<To> {
             self.to(union(branches))
         }
 
         $(#[$simple_path])*
         pub fn simple_path(self) -> Self {
             self.then(Step::SimplePath)
-        }
-    };
-}
-
-/// The steps from vertices that `Body` and `Traversal` share; each caller gives the docs.
-macro_rules! vertex_steps {
-    (
-        $builder:ident;
-        $(#[$has_id:meta])* has_id;
-        $(#[$out:meta])* out;
-        $(#[$in_:meta])* in_;
-        $(#[$both:meta])* both;
-        $(#[$out_e:meta])* out_e;
-        $(#[$in_e:meta])* in_e;
-        $(#[$both_e:meta])* both_e;
-        $(#[$out_e_to:meta])* out_e_to;
-        $(#[$in_e_from:meta])* in_e_from;
-        $(#[$both_e_with:meta])* both_e_with;
-        $(#[$out_to:meta])* out_to;
-        $(#[$in_from:meta])* in_from;
-        $(#[$both_with:meta])* both_with;
-        $(#[$ancestors:meta])* ancestors;
-        $(#[$descendants:meta])* descendants;
-        $(#[$children:meta])* children;
-        $(#[$subtree_out_e:meta])* subtree_out_e;
-        $(#[$nearest:meta])* nearest;
-    ) => {
-        /// Moves along edges to the vertices at their other end; the path records only the vertex.
-        fn hop(self, directions: &'static [Direction], labels: Labels) -> Self {
-            let edges: $builder<OnEdge> =
-                self.to(Step::Edges(directions, labels, EdgeInPath::Skipped));
-            edges.other_v()
-        }
-
-        $(#[$has_id])*
-        pub fn has_id(self, ids: impl IntoIterator<Item = VertexId>) -> Self {
-            self.then(Step::HasId(ids.into_iter().collect()))
-        }
-
-        $(#[$out])*
-        pub fn out(self, labels: impl Into<Labels>) -> Self {
-            self.hop(OUT, labels.into())
-        }
-
-        $(#[$in_])*
-        pub fn in_(self, labels: impl Into<Labels>) -> Self {
-            self.hop(IN, labels.into())
-        }
-
-        $(#[$both])*
-        pub fn both(self, labels: impl Into<Labels>) -> Self {
-            self.hop(BOTH, labels.into())
-        }
-
-        $(#[$out_e])*
-        pub fn out_e(self, labels: impl Into<Labels>) -> $builder<OnEdge> {
-            self.to(Step::Edges(OUT, labels.into(), EdgeInPath::Added))
-        }
-
-        $(#[$in_e])*
-        pub fn in_e(self, labels: impl Into<Labels>) -> $builder<OnEdge> {
-            self.to(Step::Edges(IN, labels.into(), EdgeInPath::Added))
-        }
-
-        $(#[$both_e])*
-        pub fn both_e(self, labels: impl Into<Labels>) -> $builder<OnEdge> {
-            self.to(Step::Edges(BOTH, labels.into(), EdgeInPath::Added))
-        }
-
-        $(#[$out_e_to])*
-        pub fn out_e_to(
-            self,
-            labels: impl IntoIterator<Item = Label>,
-            targets: impl IntoIterator<Item = VertexId>,
-        ) -> $builder<OnEdge> {
-            self.to(with(OUT, labels, targets, EdgeInPath::Added))
-        }
-
-        $(#[$in_e_from])*
-        pub fn in_e_from(
-            self,
-            labels: impl IntoIterator<Item = Label>,
-            sources: impl IntoIterator<Item = VertexId>,
-        ) -> $builder<OnEdge> {
-            self.to(with(IN, labels, sources, EdgeInPath::Added))
-        }
-
-        $(#[$both_e_with])*
-        pub fn both_e_with(
-            self,
-            labels: impl IntoIterator<Item = Label>,
-            others: impl IntoIterator<Item = VertexId>,
-        ) -> $builder<OnEdge> {
-            self.to(with(BOTH, labels, others, EdgeInPath::Added))
-        }
-
-        $(#[$out_to])*
-        pub fn out_to(
-            self,
-            labels: impl IntoIterator<Item = Label>,
-            targets: impl IntoIterator<Item = VertexId>,
-        ) -> Self {
-            let edges: $builder<OnEdge> = self.to(with(OUT, labels, targets, EdgeInPath::Skipped));
-            edges.other_v()
-        }
-
-        $(#[$in_from])*
-        pub fn in_from(
-            self,
-            labels: impl IntoIterator<Item = Label>,
-            sources: impl IntoIterator<Item = VertexId>,
-        ) -> Self {
-            let edges: $builder<OnEdge> = self.to(with(IN, labels, sources, EdgeInPath::Skipped));
-            edges.other_v()
-        }
-
-        $(#[$both_with])*
-        pub fn both_with(
-            self,
-            labels: impl IntoIterator<Item = Label>,
-            others: impl IntoIterator<Item = VertexId>,
-        ) -> Self {
-            let edges: $builder<OnEdge> = self.to(with(BOTH, labels, others, EdgeInPath::Skipped));
-            edges.other_v()
-        }
-
-        $(#[$ancestors])*
-        pub fn ancestors(self, tree: TreeName) -> Self {
-            self.then(Step::Ancestors(tree))
-        }
-
-        $(#[$descendants])*
-        pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
-            self.then(Step::Descendants(tree, label))
-        }
-
-        $(#[$children])*
-        pub fn children(self, tree: TreeName, label: Option<Label>) -> Self {
-            self.then(Step::Children(tree, label))
-        }
-
-        $(#[$subtree_out_e])*
-        pub fn subtree_out_e(self, tree: TreeName, label: Label) -> $builder<OnEdge> {
-            self.to(Step::SubtreeOutE(tree, label))
-        }
-
-        $(#[$nearest])*
-        pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
-            self.then(Step::Nearest(tree, sub(Body::empty()).0))
         }
     };
 }
@@ -617,51 +465,134 @@ impl<At> Body<At> {
 }
 
 impl Body {
-    vertex_steps! {
-        Body;
-        /// Keeps the traversers whose vertex id is one of `ids` (see [`Traversal::has_id`]).
-        has_id;
-        /// Moves along outgoing edges of `labels` (see [`Labels`]).
-        out;
-        /// Moves along incoming edges of `labels` (see [`Labels`]).
-        in_;
-        /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
-        both;
-        /// Moves onto the outgoing edges of `labels` (see [`Labels`]).
-        out_e;
-        /// Moves onto the incoming edges of `labels` (see [`Labels`]).
-        in_e;
-        /// Moves onto the outgoing and incoming edges; a self-loop is reached twice.
-        both_e;
-        /// Moves onto the outgoing edges of `labels` whose target is one of `targets`, read by
-        /// key: no query, whatever the vertices' degrees (see [`Traversal::out_e_to`]).
-        out_e_to;
-        /// Moves onto the incoming edges of `labels` whose source is one of `sources`, read by key.
-        in_e_from;
-        /// Moves onto the edges of `labels` in both directions whose other end is one of `others`,
-        /// read by key; a self-loop is reached twice, once per direction.
-        both_e_with;
-        /// Moves to those of `targets` that an outgoing edge of `labels` leads to, read by key;
-        /// the path records only the vertex.
-        out_to;
-        /// Moves to those of `sources` that an incoming edge of `labels` comes from, read by key;
-        /// the path records only the vertex.
-        in_from;
-        /// Moves to those of `others` joined to the vertex by an edge of `labels` in either
-        /// direction, read by key; the path records only the vertex.
-        both_with;
-        /// Moves to each ancestor in `tree` (see [`Traversal::ancestors`]).
-        ancestors;
-        /// Moves to each descendant in `tree` (see [`Traversal::descendants`]).
-        descendants;
-        /// Moves to each child in `tree` (see [`Traversal::children`]).
-        children;
-        /// Moves onto the out-edges of `label` from the vertex and its descendants in `tree` (see
-        /// [`Traversal::subtree_out_e`]).
-        subtree_out_e;
-        /// Moves to the nearest vertex in `tree` from which `sub` yields something (see
-        /// [`Traversal::nearest`]).
-        nearest;
+    /// Keeps the traversers whose vertex id is one of `ids` (see [`Traversal::has_id`]).
+    pub fn has_id(self, ids: impl IntoIterator<Item = VertexId>) -> Self {
+        self.then(Step::HasId(ids.into_iter().collect()))
+    }
+
+    /// Moves along edges to the vertices at their other end; the path records only the vertex.
+    fn hop(self, directions: &'static [Direction], labels: Labels) -> Self {
+        let edges: Body<OnEdge> = self.to(Step::Edges(directions, labels, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves along outgoing edges of `labels` (see [`Labels`]).
+    pub fn out(self, labels: impl Into<Labels>) -> Self {
+        self.hop(OUT, labels.into())
+    }
+
+    /// Moves along incoming edges of `labels` (see [`Labels`]).
+    pub fn in_(self, labels: impl Into<Labels>) -> Self {
+        self.hop(IN, labels.into())
+    }
+
+    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice.
+    pub fn both(self, labels: impl Into<Labels>) -> Self {
+        self.hop(BOTH, labels.into())
+    }
+
+    /// Moves onto the outgoing edges of `labels` (see [`Labels`]).
+    pub fn out_e(self, labels: impl Into<Labels>) -> Body<OnEdge> {
+        self.to(Step::Edges(OUT, labels.into(), EdgeInPath::Added))
+    }
+
+    /// Moves onto the incoming edges of `labels` (see [`Labels`]).
+    pub fn in_e(self, labels: impl Into<Labels>) -> Body<OnEdge> {
+        self.to(Step::Edges(IN, labels.into(), EdgeInPath::Added))
+    }
+
+    /// Moves onto the outgoing and incoming edges; a self-loop is reached twice.
+    pub fn both_e(self, labels: impl Into<Labels>) -> Body<OnEdge> {
+        self.to(Step::Edges(BOTH, labels.into(), EdgeInPath::Added))
+    }
+
+    /// Moves onto the outgoing edges of `labels` whose target is one of `targets`, read by
+    /// key: no query, whatever the vertices' degrees (see [`Traversal::out_e_to`]).
+    pub fn out_e_to(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        targets: impl IntoIterator<Item = VertexId>,
+    ) -> Body<OnEdge> {
+        self.to(with(OUT, labels, targets, EdgeInPath::Added))
+    }
+
+    /// Moves onto the incoming edges of `labels` whose source is one of `sources`, read by key.
+    pub fn in_e_from(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        sources: impl IntoIterator<Item = VertexId>,
+    ) -> Body<OnEdge> {
+        self.to(with(IN, labels, sources, EdgeInPath::Added))
+    }
+
+    /// Moves onto the edges of `labels` in both directions whose other end is one of `others`,
+    /// read by key; a self-loop is reached twice, once per direction.
+    pub fn both_e_with(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        others: impl IntoIterator<Item = VertexId>,
+    ) -> Body<OnEdge> {
+        self.to(with(BOTH, labels, others, EdgeInPath::Added))
+    }
+
+    /// Moves to those of `targets` that an outgoing edge of `labels` leads to, read by key;
+    /// the path records only the vertex.
+    pub fn out_to(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        targets: impl IntoIterator<Item = VertexId>,
+    ) -> Self {
+        let edges: Body<OnEdge> = self.to(with(OUT, labels, targets, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves to those of `sources` that an incoming edge of `labels` comes from, read by key;
+    /// the path records only the vertex.
+    pub fn in_from(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        sources: impl IntoIterator<Item = VertexId>,
+    ) -> Self {
+        let edges: Body<OnEdge> = self.to(with(IN, labels, sources, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves to those of `others` joined to the vertex by an edge of `labels` in either
+    /// direction, read by key; the path records only the vertex.
+    pub fn both_with(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        others: impl IntoIterator<Item = VertexId>,
+    ) -> Self {
+        let edges: Body<OnEdge> = self.to(with(BOTH, labels, others, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves to each ancestor in `tree` (see [`Traversal::ancestors`]).
+    pub fn ancestors(self, tree: TreeName) -> Self {
+        self.then(Step::Ancestors(tree))
+    }
+
+    /// Moves to each descendant in `tree` (see [`Traversal::descendants`]).
+    pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Descendants(tree, label))
+    }
+
+    /// Moves to each child in `tree` (see [`Traversal::children`]).
+    pub fn children(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Children(tree, label))
+    }
+
+    /// Moves onto the out-edges of `label` from the vertex and its descendants in `tree` (see
+    /// [`Traversal::subtree_out_e`]).
+    pub fn subtree_out_e(self, tree: TreeName, label: Label) -> Body<OnEdge> {
+        self.to(Step::SubtreeOutE(tree, label))
+    }
+
+    /// Moves to the nearest vertex in `tree` from which `sub` yields something (see
+    /// [`Traversal::nearest`]).
+    pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
+        self.then(Step::Nearest(tree, sub(Body::empty()).0))
     }
 }
 
@@ -832,80 +763,11 @@ impl Traversal {
         Ok(Self::starting(Start::Range(range)))
     }
 
-    vertex_steps! {
-        Traversal;
-        /// Keeps the traversers whose vertex id is one of `ids`, as Gremlin's `hasId`. It reads
-        /// nothing, so an unchecked id of no vertex passes if listed. The negative form is
-        /// `not(|b| b.has_id(ids))`; on edges, `where_(|e| e.out_v().has_id(ids))` tests the source.
-        has_id;
-        /// Moves along outgoing edges of `labels` (see [`Labels`]):
-        /// `out_e(label).in_v()`, but its path records only the vertex reached.
-        out;
-        /// Moves along incoming edges of `labels` (see [`Labels`]):
-        /// `in_e(label).out_v()`, but its path records only the vertex reached.
-        in_;
-        /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice:
-        /// `both_e(label).other_v()`, but its path records only the vertex reached.
-        both;
-        /// Moves onto the outgoing edges of `labels` (see [`Labels`]).
-        out_e;
-        /// Moves onto the incoming edges of `labels` (see [`Labels`]).
-        in_e;
-        /// Moves onto the outgoing and incoming edges; a self-loop is reached twice, once per direction.
-        both_e;
-        /// Moves onto the outgoing edges of `labels` whose target is one of `targets`, read by
-        /// key, as Gremlin's `outE(labels).where(inV().hasId(targets))` but with no query: each
-        /// candidate edge (vertex, label, target) is one key, so n distinct vertices cost
-        /// n * labels * targets keys in batches of 100, whatever their degrees, and keys read
-        /// before in the run are not read again. `labels` is an explicit set: a prefix or all labels
-        /// cannot be enumerated. An empty set of labels or targets makes no call.
-        out_e_to;
-        /// Moves onto the incoming edges of `labels` whose source is one of `sources`, read by key.
-        in_e_from;
-        /// Moves onto the edges of `labels` in both directions whose other end is one of `others`,
-        /// read by key; a self-loop is reached twice, once per direction.
-        both_e_with;
-        /// Moves to those of `targets` that an outgoing edge of `labels` leads to, read by key;
-        /// the path records only the vertex.
-        out_to;
-        /// Moves to those of `sources` that an incoming edge of `labels` comes from, read by key;
-        /// the path records only the vertex.
-        in_from;
-        /// Moves to those of `others` joined to the vertex by an edge of `labels` in either
-        /// direction, read by key; the path records only the vertex.
-        both_with;
-        /// Moves each traverser to each of its vertex's ancestors in the declared tree `tree`, as
-        /// stored on the vertex: no edge query, only the vertex read (through the per-run cache).
-        /// A vertex with no parent there, or that does not exist, yields nothing. The path records
-        /// only the ancestor reached.
-        ancestors;
-        /// Moves each traverser to each descendant of its vertex in the declared tree `tree`, of
-        /// the vertex label `label` or of any: one query of the tree's closure items per distinct
-        /// vertex, however deep the subtree, and no vertex read. The path records only the
-        /// descendant reached.
-        descendants;
-        /// Moves each traverser to each child of its vertex in the path-indexed tree `tree`, of the
-        /// vertex label `label` or of any: one query of the children index per distinct vertex,
-        /// which brings each child's label and properties, so no vertex is read. Refused
-        /// ([`GraphError::NotPathIndexed`]) for any other tree: follow its edges with a hop there.
-        /// The path records only the child reached.
-        children;
-        /// Moves each traverser onto the out-edges of `label` from its vertex and from each of its
-        /// descendants in the path-indexed tree `tree`, which must declare the label in its
-        /// `edge_labels` ([`GraphError::NotEdgeIndexed`]; [`GraphError::NotPathIndexed`] for
-        /// another tree). Read from the `labels` index with their properties, as
-        /// [`descendants`](Self::descendants) reads vertices: for a vertex at the partition depth the
-        /// read of the starts and, beside it, one query. The edges of a root, which has no path, are
-        /// not indexed. The path records only the edge; [`edges_with_paths`] returns each source's
-        /// path.
-        subtree_out_e;
-        /// Moves each traverser to the nearest vertex from which `sub` yields something, as
-        /// [`where_`](Self::where_) decides: its own vertex first, then its ancestors in the
-        /// declared tree `tree`, nearest first (Gremlin's `until(sub).repeat(<to the parent>)`).
-        /// A traverser with no such vertex is dropped. Costs the start vertices' read (through the
-        /// per-run cache) and `sub` once per distinct candidate, all together; no walk up. The
-        /// path records the vertex reached, unless it is the traverser's own.
-        nearest;
+    /// Keeps the traversers whose vertex id is one of `ids`, as Gremlin's `hasId`. It reads
+    /// nothing, so an unchecked id of no vertex passes if listed. The negative form is
+    /// `not(|b| b.has_id(ids))`; on edges, `where_(|e| e.out_v().has_id(ids))` tests the source.
+    pub fn has_id(self, ids: impl IntoIterator<Item = VertexId>) -> Self {
+        self.then(Step::HasId(ids.into_iter().collect()))
     }
 
     /// Applies the body `times` times, each to the traversers the last round left; the result
@@ -927,6 +789,159 @@ impl Traversal {
         let body = body(Body::empty()).0;
         self.stages.push(Stage::Repeat { body, repeat });
         self
+    }
+
+    /// Moves along edges to the vertices at their other end; the path records only the vertex.
+    fn hop(self, directions: &'static [Direction], labels: Labels) -> Self {
+        let edges: Traversal<OnEdge> =
+            self.to(Step::Edges(directions, labels, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves along outgoing edges of `labels` (see [`Labels`]):
+    /// `out_e(label).in_v()`, but its path records only the vertex reached.
+    pub fn out(self, labels: impl Into<Labels>) -> Self {
+        self.hop(OUT, labels.into())
+    }
+
+    /// Moves along incoming edges of `labels` (see [`Labels`]):
+    /// `in_e(label).out_v()`, but its path records only the vertex reached.
+    pub fn in_(self, labels: impl Into<Labels>) -> Self {
+        self.hop(IN, labels.into())
+    }
+
+    /// Moves along outgoing and incoming edges; a self-loop yields its vertex twice:
+    /// `both_e(label).other_v()`, but its path records only the vertex reached.
+    pub fn both(self, labels: impl Into<Labels>) -> Self {
+        self.hop(BOTH, labels.into())
+    }
+
+    /// Moves onto the outgoing edges of `labels` (see [`Labels`]).
+    pub fn out_e(self, labels: impl Into<Labels>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(OUT, labels.into(), EdgeInPath::Added))
+    }
+
+    /// Moves onto the incoming edges of `labels` (see [`Labels`]).
+    pub fn in_e(self, labels: impl Into<Labels>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(IN, labels.into(), EdgeInPath::Added))
+    }
+
+    /// Moves onto the outgoing and incoming edges; a self-loop is reached twice, once per direction.
+    pub fn both_e(self, labels: impl Into<Labels>) -> Traversal<OnEdge> {
+        self.to(Step::Edges(BOTH, labels.into(), EdgeInPath::Added))
+    }
+
+    /// Moves onto the outgoing edges of `labels` whose target is one of `targets`, read by
+    /// key, as Gremlin's `outE(labels).where(inV().hasId(targets))` but with no query: each
+    /// candidate edge (vertex, label, target) is one key, so n distinct vertices cost
+    /// n * labels * targets keys in batches of 100, whatever their degrees, and keys read
+    /// before in the run are not read again. `labels` is an explicit set: a prefix or all labels
+    /// cannot be enumerated. An empty set of labels or targets makes no call.
+    pub fn out_e_to(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        targets: impl IntoIterator<Item = VertexId>,
+    ) -> Traversal<OnEdge> {
+        self.to(with(OUT, labels, targets, EdgeInPath::Added))
+    }
+
+    /// Moves onto the incoming edges of `labels` whose source is one of `sources`, read by key.
+    pub fn in_e_from(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        sources: impl IntoIterator<Item = VertexId>,
+    ) -> Traversal<OnEdge> {
+        self.to(with(IN, labels, sources, EdgeInPath::Added))
+    }
+
+    /// Moves onto the edges of `labels` in both directions whose other end is one of `others`,
+    /// read by key; a self-loop is reached twice, once per direction.
+    pub fn both_e_with(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        others: impl IntoIterator<Item = VertexId>,
+    ) -> Traversal<OnEdge> {
+        self.to(with(BOTH, labels, others, EdgeInPath::Added))
+    }
+
+    /// Moves to those of `targets` that an outgoing edge of `labels` leads to, read by key;
+    /// the path records only the vertex.
+    pub fn out_to(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        targets: impl IntoIterator<Item = VertexId>,
+    ) -> Self {
+        let edges: Traversal<OnEdge> = self.to(with(OUT, labels, targets, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves to those of `sources` that an incoming edge of `labels` comes from, read by key;
+    /// the path records only the vertex.
+    pub fn in_from(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        sources: impl IntoIterator<Item = VertexId>,
+    ) -> Self {
+        let edges: Traversal<OnEdge> = self.to(with(IN, labels, sources, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves to those of `others` joined to the vertex by an edge of `labels` in either
+    /// direction, read by key; the path records only the vertex.
+    pub fn both_with(
+        self,
+        labels: impl IntoIterator<Item = Label>,
+        others: impl IntoIterator<Item = VertexId>,
+    ) -> Self {
+        let edges: Traversal<OnEdge> = self.to(with(BOTH, labels, others, EdgeInPath::Skipped));
+        edges.other_v()
+    }
+
+    /// Moves each traverser to each of its vertex's ancestors in the declared tree `tree`, as
+    /// stored on the vertex: no edge query, only the vertex read (through the per-run cache).
+    /// A vertex with no parent there, or that does not exist, yields nothing. The path records
+    /// only the ancestor reached.
+    pub fn ancestors(self, tree: TreeName) -> Self {
+        self.then(Step::Ancestors(tree))
+    }
+
+    /// Moves each traverser to each descendant of its vertex in the declared tree `tree`, of
+    /// the vertex label `label` or of any: one query of the tree's closure items per distinct
+    /// vertex, however deep the subtree, and no vertex read. The path records only the
+    /// descendant reached.
+    pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Descendants(tree, label))
+    }
+
+    /// Moves each traverser to each child of its vertex in the path-indexed tree `tree`, of the
+    /// vertex label `label` or of any: one query of the children index per distinct vertex,
+    /// which brings each child's label and properties, so no vertex is read. Refused
+    /// ([`GraphError::NotPathIndexed`]) for any other tree: follow its edges with a hop there.
+    /// The path records only the child reached.
+    pub fn children(self, tree: TreeName, label: Option<Label>) -> Self {
+        self.then(Step::Children(tree, label))
+    }
+
+    /// Moves each traverser onto the out-edges of `label` from its vertex and from each of its
+    /// descendants in the path-indexed tree `tree`, which must declare the label in its
+    /// `edge_labels` ([`GraphError::NotEdgeIndexed`]; [`GraphError::NotPathIndexed`] for
+    /// another tree). Read from the `labels` index with their properties, as
+    /// [`descendants`](Self::descendants) reads vertices: for a vertex at the partition depth the
+    /// read of the starts and, beside it, one query. The edges of a root, which has no path, are
+    /// not indexed. The path records only the edge; [`edges_with_paths`] returns each source's
+    /// path.
+    pub fn subtree_out_e(self, tree: TreeName, label: Label) -> Traversal<OnEdge> {
+        self.to(Step::SubtreeOutE(tree, label))
+    }
+
+    /// Moves each traverser to the nearest vertex from which `sub` yields something, as
+    /// [`where_`](Self::where_) decides: its own vertex first, then its ancestors in the
+    /// declared tree `tree`, nearest first (Gremlin's `until(sub).repeat(<to the parent>)`).
+    /// A traverser with no such vertex is dropped. Costs the start vertices' read (through the
+    /// per-run cache) and `sub` once per distinct candidate, all together; no walk up. The
+    /// path records the vertex reached, unless it is the traverser's own.
+    pub fn nearest<To>(self, tree: TreeName, sub: impl FnOnce(Body) -> Body<To>) -> Self {
+        self.then(Step::Nearest(tree, sub(Body::empty()).0))
     }
 }
 
