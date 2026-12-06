@@ -398,7 +398,6 @@ fn under<'a>(
     (items.iter()).filter(|(k, _)| k.pk == prefix.pk && k.sk.starts_with(&prefix.sk))
 }
 
-/// Refuses what BatchGetItem refuses: no key, more than 100, or a key twice.
 /// DynamoDB refuses a transaction of more than 100 operations.
 fn transaction(operations: usize) -> Result<(), StoreError> {
     if operations > 100 {
@@ -409,6 +408,7 @@ fn transaction(operations: usize) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Refuses what BatchGetItem refuses: no key, more than 100, or a key twice.
 fn batch(keys: &[Key]) -> Result<(), StoreError> {
     let distinct: BTreeSet<&Key> = keys.iter().collect();
     if keys.is_empty() || keys.len() > 100 || distinct.len() != keys.len() {
@@ -649,8 +649,8 @@ mod tests {
         assert_eq!(get_vertex(&v("a"), get).await, Ok(Some(a)));
     }
 
-    /// Given keys for a batch read, then none, more than 100, or one key twice are refused, as
-    /// BatchGetItem refuses them.
+    /// Given a vertex write with 100 index items, then its 101 operations are refused, as
+    /// DynamoDB refuses such a transaction; with 99 it is written.
     #[tokio::test]
     async fn a_vertex_write_takes_at_most_a_hundred_operations() {
         let s = Memory::new().storage();
@@ -667,6 +667,8 @@ mod tests {
         (s.put_vertex)(write(99)).await.unwrap();
     }
 
+    /// Given keys for a batch read, then none, more than 100, or one key twice are refused, as
+    /// BatchGetItem refuses them.
     #[tokio::test]
     async fn batch_reads_take_one_to_a_hundred_distinct_keys() {
         let s = Memory::new().storage();
