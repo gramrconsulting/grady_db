@@ -463,8 +463,8 @@ where
 /// When `index` declares edge labels, an attach also gives the child's out-edges of those labels
 /// their keys: they are read with `query_edges_fn` (strongly consistent, one query per label
 /// prefix, none when the child has no edge), and the write holds only if the child's degree is
-/// as read and each of them still exists. The edges that fit go in the attach's transaction (96
-/// beside the 4 operations of the edge); the rest follow once it is done, with
+/// as read and each of them still exists. The edges that fit go in the attach's transaction (95
+/// beside its 5 operations); the rest follow once it is done, with
 /// `reindex_edges_fn`, as in [`reindex_out_edges`], and keep their old keys until then. An
 /// edge removed in between is left out, and then all the child's declared out-edges are queried
 /// and written again (one may have been added in its place before the commit); a child moved
@@ -513,9 +513,12 @@ where
         true => Some(indexed_edge(edge, &read, &attach)?),
         false => None,
     };
-    // The two edge items and two vertex updates, plus one closure item per ancestor; the
-    // child's out-edges given keys fill the rest, and those beyond it follow.
-    let operations = 4 + attach.iter().map(|a| a.closure.len()).sum::<usize>();
+    // The two edge items and two vertex updates, plus one closure item per ancestor or the
+    // membership item; the child's out-edges given keys fill the rest, and those beyond follow.
+    let operations = 4 + attach
+        .iter()
+        .map(|a| a.closure.len() + usize::from(a.index.is_some()))
+        .sum::<usize>();
     if !attach.is_empty() && operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
@@ -601,7 +604,10 @@ where
         false => detaching(edge, &roles, index, get_vertices_fn, &query_edges_fn).await?,
     };
     // As in an attach; a detach deletes no closure item beyond those the attach wrote.
-    let operations = 4 + detach.iter().map(|d| d.closure.len()).sum::<usize>();
+    let operations = 4 + detach
+        .iter()
+        .map(|d| d.closure.len() + usize::from(d.indexed))
+        .sum::<usize>();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }

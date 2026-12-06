@@ -2253,7 +2253,7 @@ mod tests {
     /// When z is attached under a, then detached
     /// Then attached, all 250 edges are found from z at z's path 0 7 (the forest took ULIDs 0 to 6)
     /// and from a beside a's, c's and e's; the attach read both ends, queried z's weight edges
-    /// once and wrote once with 96 edges, then re-indexed the other 154 in writes of 99 and 55.
+    /// once and wrote once with 95 edges, then re-indexed the other 155 in writes of 99 and 56.
     /// Detached, none is found from a or z, for the same calls; z keeps its 250 edges.
     #[tokio::test]
     async fn a_vertex_with_250_declared_edges_attaches_and_detaches() {
@@ -2270,26 +2270,26 @@ mod tests {
         ];
 
         g.add_edge("a", "has", "z", none.clone()).await.unwrap();
-        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], vec![99, 55]));
+        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], vec![99, 56]));
         assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[0, 7])));
         let mut under_a = fanned_at(250, &path(&[0, 7]));
         under_a.extend(own.clone());
         assert_eq!(weights_from(&g, "a").await, sorted(under_a));
         spent();
         g.remove_edge("a", "has", "z").await.unwrap();
-        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], vec![99, 55]));
+        assert_eq!(spent(), ([1, 1, 0, 0, 0, 0, 1], vec![99, 56]));
         assert_eq!(weights_from(&g, "a").await, own);
         assert_eq!(weights_from(&g, "z").await, []);
         assert_eq!(g.v(["z"]).out_e("weight").count().await, Ok(250));
     }
 
-    /// Given z with weight edges to 96 sensors, and in another graph to 97
+    /// Given z with weight edges to 95 sensors, and in another graph to 96
     /// When z is attached under a in each, then detached
-    /// Then with 96 every edge goes in the attach's and the detach's transaction and no
-    /// re-index write follows; with 97 one follows each, holding the last edge.
+    /// Then with 95 every edge goes in the attach's and the detach's transaction (beside its 5
+    /// operations) and no re-index write follows; with 96 one follows each, holding the last edge.
     #[tokio::test]
-    async fn the_edges_beyond_96_follow_the_transaction() {
-        for (count, follow) in [(96, vec![]), (97, vec![1])] {
+    async fn the_edges_beyond_95_follow_the_transaction() {
+        for (count, follow) in [(95, vec![]), (96, vec![1])] {
             let calls = Arc::new(Calls::default());
             let g = weighted(&calls).await;
             fanned(&g, count).await;
@@ -2313,7 +2313,7 @@ mod tests {
     /// When the follow-ups run
     /// Then the attach succeeds, its first follow-up is refused (z moved) and the rest skipped,
     /// so none of z's edges is left at the attach's path 0 7: the detach's own re-index writes
-    /// of 99 and 55 edges, then the attach's refused one of 99.
+    /// of 99 and 56 edges, then the attach's refused one of 99.
     #[tokio::test]
     async fn a_follow_up_does_not_overwrite_a_source_moved_again() {
         let calls = Arc::new(Calls::default());
@@ -2341,7 +2341,7 @@ mod tests {
         )
         .await;
         assert_eq!(attached, Ok(()));
-        assert_eq!(calls.reindexed(), [99, 55, 99]);
+        assert_eq!(calls.reindexed(), [99, 56, 99]);
         assert_eq!(position(&g, "z").await.keys, None);
         let own = [
             at("a", "m1", &path(&[0])),
@@ -2355,7 +2355,7 @@ mod tests {
     /// follow-up first lets another writer remove the first edge it carries
     /// When the follow-ups run
     /// Then the attach succeeds: the chunk of 99 refused for the missing edge is written again
-    /// with 98, then the last 55; as an edge went, z's edges are queried and all 249 written
+    /// with 98, then the last 56; as an edge went, z's edges are queried and all 249 written
     /// again (99, 99, 51), and found from z at 0 7.
     #[tokio::test]
     async fn an_edge_removed_before_its_follow_up_does_not_fail_the_attach() {
@@ -2388,7 +2388,7 @@ mod tests {
         )
         .await;
         assert_eq!(attached, Ok(()));
-        assert_eq!(calls.reindexed(), [99, 98, 55, 99, 99, 51]);
+        assert_eq!(calls.reindexed(), [99, 98, 56, 99, 99, 51]);
         let gone = gone.lock().unwrap().clone().unwrap();
         let expected: Vec<_> = (fanned_at(250, &path(&[0, 7])).into_iter())
             .filter(|(_, target, _)| *target != gone)
@@ -2401,7 +2401,7 @@ mod tests {
     /// z under a computed from reads of z and its edges
     /// When, after those reads, z's last edge in sort order is removed and one to n250 added, so
     /// z's degree is as read
-    /// Then the attach succeeds; its follow-ups find the removed edge gone (99, 55 refused, 54),
+    /// Then the attach succeeds; its follow-ups find the removed edge gone (99, 56 refused, 55),
     /// so they query z's edges again and write all 250 (99, 99, 52): n250's edge is found from z
     /// at 0 7 with the other 249, the removed one not.
     #[tokio::test]
@@ -2440,7 +2440,7 @@ mod tests {
         )
         .await;
         assert_eq!(attached, Ok(()));
-        assert_eq!(calls.reindexed(), [99, 55, 54, 99, 99, 52]);
+        assert_eq!(calls.reindexed(), [99, 56, 55, 99, 99, 52]);
         let gone = gone.lock().unwrap().clone().unwrap();
         let mut expected: Vec<_> = (fanned_at(250, &path(&[0, 7])).into_iter())
             .filter(|(_, target, _)| *target != gone)
@@ -2452,7 +2452,7 @@ mod tests {
     /// Given z with weight edges to 250 sensors, attached under a while the first re-index
     /// write after the attach is cancelled by a concurrent transaction
     /// When the follow-ups run
-    /// Then that chunk is sent again and the attach succeeds: writes of 99 and 55 reach storage,
+    /// Then that chunk is sent again and the attach succeeds: writes of 99 and 56 reach storage,
     /// and all 250 edges are found from z at 0 7.
     #[tokio::test]
     async fn a_follow_up_cancelled_by_a_concurrent_transaction_is_sent_again() {
@@ -2481,14 +2481,14 @@ mod tests {
         )
         .await;
         assert_eq!(attached, Ok(()));
-        assert_eq!(calls.reindexed(), [99, 55]);
+        assert_eq!(calls.reindexed(), [99, 56]);
         assert_eq!(weights_from(&g, "z").await, fanned_at(250, &path(&[0, 7])));
     }
 
     /// Given z with weight edges to 250 sensors, attached under a while the first re-index
     /// write after the attach is throttled
     /// When the attach returns, and z's out-edges are re-indexed
-    /// Then the attach is done but reported as ReindexIncomplete(z, Throttled), with the 96
+    /// Then the attach is done but reported as ReindexIncomplete(z, Throttled), with the 95
     /// edges of its transaction at 0 7 and the rest not; the re-index then writes all 250 in
     /// writes of 99, 99 and 52, and all are found.
     #[tokio::test]
@@ -2517,7 +2517,7 @@ mod tests {
             ))
         );
         assert_eq!(path_of(&g, "z").await, path(&[0, 7]));
-        assert_eq!(weights_from(&g, "z").await.len(), 96);
+        assert_eq!(weights_from(&g, "z").await.len(), 95);
         calls.reindexed();
         g.reindex_out_edges("z").await.unwrap();
         assert_eq!(calls.reindexed(), [99, 99, 52]);

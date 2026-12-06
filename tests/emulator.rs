@@ -3174,7 +3174,7 @@ fn sensors() -> impl Iterator<Item = String> {
 /// Given z with weight edges to 250 sensors in DynamoDB, outside the tree
 /// When z is attached under north (heading its partition), then detached
 /// Then attached, every edge item carries lblx E#north#weight and tpth z's path, one
-/// component below north's, and all 250 are found from z, the attach holding 96 and re-index writes of 99 and 55
+/// component below north's, and all 250 are found from z, the attach holding 95 and re-index writes of 99 and 56
 /// following it; detached, no edge item carries either attribute, after the same writes.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
@@ -3200,7 +3200,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
     )
     .await;
     assert_eq!(attached, Ok(()));
-    assert_eq!(writes.take(), [99, 55]);
+    assert_eq!(writes.take(), [99, 56]);
     let north = path_of(&client, &table, "north").await;
     let indexed = (
         Some(format!("E#org#{}#weight", ns("north"))),
@@ -3225,7 +3225,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
     )
     .await;
     assert_eq!(detached, Ok(()));
-    assert_eq!(writes.take(), [99, 55]);
+    assert_eq!(writes.take(), [99, 56]);
     let found = fan_index(&client, &table, sensors()).await;
     assert_eq!(found, vec![(None, None); 250]);
 }
