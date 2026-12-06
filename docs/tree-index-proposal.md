@@ -1,6 +1,6 @@
 # Tree index by path: why, and what was measured
 
-Status: built. One tree a table can be indexed by path (`PathIndex`); closure trees stay the default. The decision is recorded in `docs/design.md`, the layout in `docs/storage-layout.md`. The harness is `examples/scale.rs`; the measurements below are of the library, except the 1,000,000-vertex run, which is of the earlier two-index prototype.
+Status: built, then extended: every declared tree is indexed by path and closure trees are gone (2026-12-06). The decision is recorded in `docs/design.md`, the layout in `docs/storage-layout.md`. The harness is `examples/scale.rs`; the measurements below are of the library, except the 1,000,000-vertex run, which is of the earlier two-index prototype.
 
 ## Summary
 
