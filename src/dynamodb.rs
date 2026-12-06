@@ -363,14 +363,15 @@ fn vertex_update(
         if d.child == *key {
             names.insert(up, format!("{UP}{}", d.tree));
         }
-        if d.membership.is_some() && d.child == *key {
+        if let Some(m) = d.membership.as_ref().filter(|_| d.child == *key) {
+            let tag = format!("d{i}");
             unchanged(
                 &mut conditions,
                 &mut names,
                 &mut values,
-                &format!("d{i}"),
-                d.revision,
-                &d.born,
+                &tag,
+                m.revision,
+                &m.born,
             );
             add.push(format!("#{REVISION} :one"));
             values.insert(":one".into(), number(1));
@@ -669,7 +670,12 @@ pub async fn delete_edge(
         )?);
     }
     let closure = write.detach.iter().flat_map(|d| &d.closure);
-    for key in closure.chain(write.detach.iter().flat_map(|d| &d.membership)) {
+    for key in closure.chain(
+        write
+            .detach
+            .iter()
+            .flat_map(|d| d.membership.as_ref().map(|m| &m.key)),
+    ) {
         items.push(delete_key(table, key.clone())?);
     }
     for (key, keys) in write

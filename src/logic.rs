@@ -9,10 +9,11 @@ use crate::domain::{
 
 use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Reindex, Stay,
-    TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
-    closure_key, edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
-    label_partition, membership_key, range_key, subtree_partition, vertex_from_key, vertex_key,
+    IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Position, Record,
+    Reindex, Stay, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition,
+    children_sort, closure_key, edge_from_key, edge_key, edge_partition, edge_prefix,
+    head_of_subtree, index_key, label_partition, membership_key, range_key, subtree_partition,
+    vertex_from_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -1135,7 +1136,11 @@ where
             Some(i) => reindexing(i, child, record, None, Some(&removed), query_edges_fn).await?,
             None => None,
         };
-        let membership = path_index.map(|_| membership_key(tree, child));
+        let membership = path_index.map(|_| Membership {
+            key: membership_key(tree, child),
+            revision: record.revision,
+            born: record.born.clone(),
+        });
         detach.push(Detach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
@@ -1147,8 +1152,6 @@ where
             },
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             membership,
-            revision: record.revision,
-            born: record.born.clone(),
             reindex,
         });
     }

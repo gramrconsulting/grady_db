@@ -9,7 +9,7 @@ use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexKeys,
-    IndexQuery, Indexed, Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, Ulid,
+    IndexQuery, Indexed, Key, KeyRange, Membership, Place, Read, Record, Reindex, TreeIndex, Ulid,
     VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
@@ -356,8 +356,8 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
             let child = record(&mut items, &d.child);
-            let changed = (child.revision, &child.born) != (d.revision, &d.born);
-            if child.label != d.label || (d.membership.is_some() && changed) {
+            let changed = |m: &Membership| (child.revision, &child.born) != (m.revision, &m.born);
+            if child.label != d.label || d.membership.as_ref().is_some_and(changed) {
                 return Err(StoreError::Conflict);
             }
             if d.reindex
@@ -385,7 +385,7 @@ impl Memory {
                 let child = record(&mut items, &d.child);
                 child.position.keys = None;
                 child.revision += 1;
-                items.remove(&membership);
+                items.remove(&membership.key);
             }
             reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));
             let parent = &mut record(&mut items, &d.parent).trees;

@@ -213,13 +213,19 @@ pub struct Detach {
     pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
-    /// In the path-indexed tree: the child's membership item and index keys go too, it must
-    /// still be at `revision` and `born` as read, and its revision moves on.
-    pub membership: Option<Key>,
-    pub revision: u64,
-    pub born: String,
+    /// Set in the path-indexed tree: the child's membership item and index keys go too.
+    pub membership: Option<Membership>,
     /// Set in the path-indexed tree when its index declares edge labels.
     pub reindex: Option<Reindex>,
+}
+
+/// Part of a [`Detach`] in the path-indexed tree: the child's membership item `key` goes; the
+/// child must still be at `revision` and `born` as read, and its revision moves on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Membership {
+    pub key: Key,
+    pub revision: u64,
+    pub born: String,
 }
 
 /// Part of an edge delete: `child` was read not hanging under the edge in `tree`, so it stays
