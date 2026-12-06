@@ -932,7 +932,7 @@ pub async fn put_vertex(
                 if e.is_conditional_check_failed_exception() {
                     StoreError::AlreadyExists
                 } else {
-                    other(e)
+                    alone(e)
                 }
             });
     }
