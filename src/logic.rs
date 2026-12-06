@@ -120,7 +120,8 @@ pub(crate) fn storage(e: StoreError) -> GraphError {
 
 /// Adds `vertex`, findable afterwards by each of its properties whose key `indexes` declares.
 /// `put_vertex_fn` must apply the write atomically and fail with `StoreError::AlreadyExists`,
-/// writing nothing, if the vertex key exists.
+/// writing nothing, if the vertex key exists. More than 99 index items do not fit one
+/// transaction ([`GraphError::TransactionTooLarge`]).
 ///
 /// The index only knows vertices added with the key declared: there is no backfill.
 /// A range index covers integer, float and text values; a bool under a range-declared key gets no
@@ -138,6 +139,10 @@ where
     for (key, value) in &vertex.properties {
         check_range_text(indexes, key, value)?;
         index.extend(index_items(indexes, &vertex.id, key, value));
+    }
+    let operations = 1 + index.len();
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
     }
     let write = VertexWrite {
         key: vertex_key(&vertex.id),
@@ -2536,6 +2541,42 @@ mod tests {
             Err(GraphError::NulInRangeText(key("name")))
         );
         assert_eq!(*store.0.borrow(), before);
+    }
+
+    /// Given 50 both-indexed keys, when a vertex with all of them is added, then it needs
+    /// 1 + 50 * 2 = 101 operations and is refused with no storage call; with 49 of them and one
+    /// equality-indexed key (1 + 99 = 100 operations) it is added.
+    #[tokio::test]
+    async fn an_add_that_exceeds_one_transaction_is_refused() {
+        let store = Store::default();
+        let keys: Vec<String> = (0..50).map(|i| format!("k{i}")).collect();
+        let indexes: Indexes = (keys.iter().enumerate())
+            .map(|(i, k)| {
+                (
+                    key(k),
+                    if i < 49 {
+                        IndexKind::Both
+                    } else {
+                        IndexKind::Equality
+                    },
+                )
+            })
+            .collect();
+        let both: Indexes = keys.iter().map(|k| (key(k), IndexKind::Both)).collect();
+        let props: Vec<(&str, Value)> = keys.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+        let alice = vertex("alice", "person", &props);
+        let calls = std::cell::Cell::new(0);
+
+        let got = add_vertex(&alice, &both, |_| {
+            calls.set(calls.get() + 1);
+            async { Ok(()) }
+        })
+        .await;
+
+        assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
+        assert_eq!(calls.get(), 0);
+        store.add_declared(&alice, &indexes).await.unwrap();
+        assert!(store.has_item("P#k49#I#1", "V#alice"));
     }
 
     /// Given 25 both-indexed keys, when all are changed, then the update may need
