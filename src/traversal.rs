@@ -1920,6 +1920,66 @@ where
         })
     }
 
+    /// A repeat stage: the body applied round after round to `start`, as `repeat` says.
+    async fn looped(
+        &self,
+        body: &[Step],
+        repeat: &Repeat,
+        start: Vec<(VertexId, Path)>,
+        cache: &mut Cache,
+    ) -> Result<Vec<(VertexId, Path)>, GraphError> {
+        let mut taken = HashSet::new();
+        let mut fresh = |traversers: Vec<(VertexId, Path)>| match repeat.once {
+            true => (traversers.into_iter())
+                .filter(|(id, _)| taken.insert(id.clone()))
+                .collect(),
+            false => traversers,
+        };
+        let mut current = fresh(start);
+        let mut found = match repeat.ends {
+            Ends::EmitFirst => current.clone(),
+            _ => Vec::new(),
+        };
+        for _ in 0..repeat.rounds {
+            if current.is_empty() {
+                break;
+            }
+            let mut frontier = Frontier::Vertices(current);
+            for step in body {
+                frontier = self.apply(step, frontier, cache).await?;
+            }
+            current = fresh(frontier.vertices());
+            match &repeat.ends {
+                Ends::Last => {}
+                Ends::Emit | Ends::EmitFirst => found.extend(current.iter().cloned()),
+                Ends::Until(condition) => {
+                    // An id test needs no read.
+                    if condition.iter().any(|step| !matches!(step, Step::HasId(_))) {
+                        load(
+                            cache,
+                            current.iter().map(|(id, _)| id),
+                            self.get_vertices_fn,
+                        )
+                        .await?;
+                    }
+                    let done = |(id, _): &(VertexId, Path)| {
+                        condition.iter().all(|step| match step {
+                            Step::HasId(ids) => ids.contains(id),
+                            step => cache.vertices[id].as_ref().is_some_and(|v| holds(step, v)),
+                        })
+                    };
+                    let (done, rest) = current.into_iter().partition(done);
+                    found.extend(done);
+                    current = rest;
+                }
+            }
+        }
+        Ok(match repeat.ends {
+            Ends::Last => current,
+            Ends::Emit | Ends::EmitFirst | Ends::Until(_) => found,
+        })
+    }
+
     /// The traversers for which `sub`, started from their element, yields something (`wanted`)
     /// or nothing (not `wanted`). One sub-traverser per distinct element (an edge with the
     /// direction it was reached in), its index as the origin of its path; all of them go through
@@ -2008,85 +2068,6 @@ fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usiz
     (numbers, firsts)
 }
 
-/// A repeat stage: the body applied round after round to `start`, as `repeat` says.
-#[allow(clippy::too_many_arguments)]
-async fn looped<E, EF, G, GF, B, BF, Q, QF, X, XF>(
-    body: &[Step],
-    repeat: &Repeat,
-    start: Vec<(VertexId, Path)>,
-    query_edges_fn: &E,
-    get_vertices_fn: &G,
-    get_edges_fn: &B,
-    query_prefix_fn: &Q,
-    query_index_fn: &X,
-    cache: &mut Cache,
-) -> Result<Vec<(VertexId, Path)>, GraphError>
-where
-    E: Fn(Key) -> EF,
-    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Vec<Key>) -> GF,
-    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    B: Fn(Vec<Key>) -> BF,
-    BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
-    X: Fn(IndexQuery) -> XF,
-    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-{
-    let stores = Stores {
-        query_edges_fn,
-        get_vertices_fn,
-        get_edges_fn,
-        query_prefix_fn,
-        query_index_fn,
-    };
-    let mut taken = HashSet::new();
-    let mut fresh = |traversers: Vec<(VertexId, Path)>| match repeat.once {
-        true => (traversers.into_iter())
-            .filter(|(id, _)| taken.insert(id.clone()))
-            .collect(),
-        false => traversers,
-    };
-    let mut current = fresh(start);
-    let mut found = match repeat.ends {
-        Ends::EmitFirst => current.clone(),
-        _ => Vec::new(),
-    };
-    for _ in 0..repeat.rounds {
-        if current.is_empty() {
-            break;
-        }
-        let mut frontier = Frontier::Vertices(current);
-        for step in body {
-            frontier = stores.apply(step, frontier, cache).await?;
-        }
-        current = fresh(frontier.vertices());
-        match &repeat.ends {
-            Ends::Last => {}
-            Ends::Emit | Ends::EmitFirst => found.extend(current.iter().cloned()),
-            Ends::Until(condition) => {
-                // An id test needs no read.
-                if condition.iter().any(|step| !matches!(step, Step::HasId(_))) {
-                    load(cache, current.iter().map(|(id, _)| id), get_vertices_fn).await?;
-                }
-                let done = |(id, _): &(VertexId, Path)| {
-                    condition.iter().all(|step| match step {
-                        Step::HasId(ids) => ids.contains(id),
-                        step => cache.vertices[id].as_ref().is_some_and(|v| holds(step, v)),
-                    })
-                };
-                let (done, rest) = current.into_iter().partition(done);
-                found.extend(done);
-                current = rest;
-            }
-        }
-    }
-    Ok(match repeat.ends {
-        Ends::Last => current,
-        Ends::Emit | Ends::EmitFirst | Ends::Until(_) => found,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run<At, E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal<At>,
@@ -2157,17 +2138,7 @@ where
             }
             Stage::Repeat { body, repeat } => {
                 let start = frontier.vertices();
-                let found = looped(
-                    body,
-                    repeat,
-                    start,
-                    query_edges_fn,
-                    get_vertices_fn,
-                    get_edges_fn,
-                    query_prefix_fn,
-                    query_index_fn,
-                    cache,
-                );
+                let found = stores.looped(body, repeat, start, cache);
                 frontier = Frontier::Vertices(found.await?);
             }
         }
