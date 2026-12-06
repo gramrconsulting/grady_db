@@ -62,11 +62,11 @@ svg text{paint-order:stroke;stroke:var(--panel);stroke-width:4px;font:13px "JetB
 
 <section class="band"><div class="wrap">
 <h1>One grady graph: one table, three indexes</h1>
-<p class="lede">Every vertex and edge is an item in the table. The tree is not stored anywhere else: it is five attributes on each attached vertex, and the three GSIs are the same vertex items re-sorted by those attributes. Pick a read to see which items it touches.</p>
+<p class="lede">Every vertex and edge is an item in the table. Each vertex attached in the tree also has a membership item (<code>T#org</code>) with its label, its properties and five place attributes; the three GSIs are those membership items re-sorted by them. Vertex items are in no GSI. Pick a read to see which items it touches.</p>
 <div class="top">
   <figure style="margin:0">
     <div class="fig" id="fig"><svg id="tree" role="img" aria-label="Example org chart: acme has department eng, eng has teams web and data, ann is in web, bob is in data; bob follows ann"></svg></div>
-    <figcaption class="note">Example: an org chart as tree <code>org</code> over <code>has_*</code> edges, <code>partition_depth: 1</code> (one partition per department), <code>edge_labels: [follows]</code>. <code>acme</code> is the root: in the tree but without a parent, so in no index. <code>eve</code> is in the graph but in no tree: her <code>follows</code> edge is a plain edge, not indexed. Each path component is <code>q</code> plus a 26-character ULID, cut here to its first characters and <code>…</code>.</figcaption>
+    <figcaption class="note">Example: an org chart as tree <code>org</code> over <code>has_*</code> edges, <code>partition_depth: 1</code> (one partition per department), <code>edge_labels: [follows]</code>. <code>acme</code> is the root: in the tree but without a parent, so it has no membership item and is in no index. <code>eve</code> is in the graph but in no tree: her <code>follows</code> edge is a plain edge, not indexed. Each path component is <code>q</code> plus a 26-character ULID, cut here to its first characters and <code>…</code>.</figcaption>
   </figure>
   <div>
     <h2>Reads</h2>
@@ -84,12 +84,12 @@ svg text{paint-order:stroke;stroke:var(--panel);stroke-width:4px;font:13px "JetB
 <section class="band" style="padding-top:0"><div class="wrap">
 <h2>What each word names</h2>
 <div class="words">
-  <div><h3>Graph</h3><p>The whole table: vertex items (<code>V</code>) and edge items, each edge stored twice (<code>O#</code> at its source, <code>I#</code> at its target).</p></div>
-  <div><h3>Tree</h3><p>A declaration, not a structure: edges whose label is in it (<code>has_*</code>) make their target a child. Attaching one sets the child's place attributes.</p></div>
-  <div><h3>Path index</h3><p>The three GSIs. Only vertices with a parent carry the keys, so the root and every vertex outside the tree are in none of them.</p></div>
+  <div><h3>Graph</h3><p>The whole table: vertex items (<code>V</code>), edge items, each edge stored twice (<code>O#</code> at its source, <code>I#</code> at its target), and membership items (<code>T#org</code>).</p></div>
+  <div><h3>Tree</h3><p>A declaration, not a structure: edges whose label is in it (<code>has_*</code>) make their target a child. Attaching one gives the child a membership item with its place attributes.</p></div>
+  <div><h3>Path index</h3><p>The three GSIs, shared by every declared tree, whose name their keys carry. Only membership items and indexed out-edges are in them: no vertex item, no root, nothing outside the tree.</p></div>
   <div><h3>Partition head</h3><p>The vertex <code>partition_depth</code> levels below a root (<code>eng</code> here). Everything under it shares one <code>sbtr</code> partition.</p></div>
-  <div><h3>Edge index</h3><p>Out-edges of a declared label copy their source's head and path, so they land in <code>labels</code> beside the vertices, under <code>E#</code> instead of <code>L#</code>.</p></div>
-  <div><h3>Not used here</h3><p>A graph may also declare value indexes (<code>P#</code>, <code>R#</code> items) and closure trees (<code>T#</code> items). This one declares neither, so the table holds only <code>V#</code> partitions.</p></div>
+  <div><h3>Edge index</h3><p>Out-edges of a declared label copy their source's head and path, so they land in <code>labels</code> beside the membership items, under <code>E#</code> instead of <code>L#</code>.</p></div>
+  <div><h3>Not used here</h3><p>A graph may also declare value indexes (<code>P#</code>, <code>R#</code> items) and more trees, each with its own membership items in the same GSIs. This one declares neither, so the table holds only <code>V#</code> partitions.</p></div>
 </div>
 </div></section>
 
@@ -100,26 +100,30 @@ const tree=Object.entries(V).filter(([,v])=>v.p).map(([id,v])=>({s:v.p,t:id,lab:
 const edges=[...tree,{s:'bob',t:'ann',lab:'follows',w:1},{s:'eve',t:'ann',lab:'follows',w:1}];
 const rows=[];
 for(const [id,v] of Object.entries(V)){
-  const a=['lbl '+v.l];
-  if(v.p)a.push('tpth '+v.path,'sbtr S#'+v.head,'lblx L#'+v.head+'#'+v.l,'prnt K#'+v.p,'chld '+v.l+'#'+id);
-  rows.push({id:'v:'+id,pk:'V#'+id,sk:'V',a:a.join(' · ')+(v.p?'':v.out?' · outside the tree: no index keys':' · root: in the tree, no parent, no index keys'),v:id});
-  for(const e of edges.filter(e=>e.s===id))rows.push({id:'o:'+e.s+e.t,pk:'V#'+id,sk:'O#'+e.lab+'#'+e.t,a:e.w?(V[e.s].p?'lblx E#'+V[e.s].head+'#'+e.lab+' · tpth '+V[e.s].path+' · since 2024':'source outside the tree: not indexed · since 2025'):'edge properties',v:id,e:e.s+e.t});
+  const a=['lbl '+v.l],up=[],kids=tree.filter(e=>e.s===id).length;
+  for(let x=v.p;x;x=V[x].p)up.unshift(x);
+  if(v.p)a.push('up#org '+up.join('#'));
+  if(kids)a.push('chldn#org '+kids);
+  if(v.p)a.push('pth#org '+v.path);
+  rows.push({id:'v:'+id,pk:'V#'+id,sk:'V',a:a.join(' · ')+(v.p?'':v.out?' · outside the tree: no membership item':' · root: in the tree, no parent, no membership item'),v:id});
+  if(v.p)rows.push({id:'m:'+id,pk:'V#'+id,sk:'T#org',a:['lbl '+v.l,'tpth '+v.path,'sbtr S#org#'+v.head,'lblx L#org#'+v.head+'#'+v.l,'prnt K#org#'+v.p,'chld '+v.l+'#'+id].join(' · '),v:id});
+  for(const e of edges.filter(e=>e.s===id))rows.push({id:'o:'+e.s+e.t,pk:'V#'+id,sk:'O#'+e.lab+'#'+e.t,a:e.w?(V[e.s].p?'lblx E#org#'+V[e.s].head+'#'+e.lab+' · tpth '+V[e.s].path+' · since 2024':'source outside the tree: not indexed · since 2025'):'edge properties',v:id,e:e.s+e.t});
   for(const e of edges.filter(e=>e.t===id))rows.push({id:'i:'+e.s+e.t,pk:'V#'+id,sk:'I#'+e.lab+'#'+e.s,a:'copy of the properties, never indexed',v:id,e:e.s+e.t});
 }
 const att=Object.entries(V).filter(([,v])=>v.p);
 const G=[
- {n:'subtree',pk:'sbtr',sk:'tpth',rows:att.map(([id,v])=>({id:'sub:'+id,part:'S#'+v.head,sk:v.path,v:id,a:id+' ('+v.l+')'}))},
- {n:'labels',pk:'lblx',sk:'tpth',rows:[...att.map(([id,v])=>({id:'lab:'+id,part:'L#'+v.head+'#'+v.l,sk:v.path,v:id,a:id+' ('+v.l+')'})),{id:'lab:w',part:'E#eng#follows',sk:V.bob.path,v:'bob',a:'edge bob → ann (follows)'}]},
- {n:'children',pk:'prnt',sk:'chld',rows:att.map(([id,v])=>({id:'kid:'+id,part:'K#'+v.p,sk:v.l+'#'+id,v:id,a:id}))}
+ {n:'subtree',pk:'sbtr',sk:'tpth',rows:att.map(([id,v])=>({id:'sub:'+id,part:'S#org#'+v.head,sk:v.path,v:id,a:id+' ('+v.l+')'}))},
+ {n:'labels',pk:'lblx',sk:'tpth',rows:[...att.map(([id,v])=>({id:'lab:'+id,part:'L#org#'+v.head+'#'+v.l,sk:v.path,v:id,a:id+' ('+v.l+')'})),{id:'lab:w',part:'E#org#eng#follows',sk:V.bob.path,v:'bob',a:'edge bob → ann (follows)'}]},
+ {n:'children',pk:'prnt',sk:'chld',rows:att.map(([id,v])=>({id:'kid:'+id,part:'K#org#'+v.p,sk:v.l+'#'+id,v:id,a:id}))}
 ];
 for(const g of G)g.rows.sort((x,y)=>x.part<y.part?-1:x.part>y.part?1:x.sk<y.sk?-1:1);
 const R=[
- {t:'Everyone in team web',g:"g.v([\"web\"]).descendants(\"org\", None).vertices()",q:'subtree: sbtr = S#eng AND begins_with(tpth, "q01jf8a…q01jf8c…")',lit:['sub:web','sub:ann'],why:'web is below its head eng, so the query is a prefix of eng\'s partition. The query reads web too; descendants drops the start vertex, so grady returns ann.'},
- {t:'All people in eng',g:"g.v([\"eng\"]).descendants(\"org\", \"person\").vertices()",q:'labels: lblx = L#eng#person',lit:['lab:ann','lab:bob'],why:'eng heads the partition, so the whole label partition is the answer, properties included (ALL projection).'},
- {t:'Teams of eng',g:"g.v([\"eng\"]).children(\"org\", None).vertices()",q:'children: prnt = K#eng',lit:['kid:web','kid:data'],why:'One partition per parent, sorted label first, so begins_with(chld, "team#") narrows it to one label.'},
- {t:'Who follows whom inside eng',g:"g.v([\"eng\"]).subtree_out_e(\"org\", \"follows\").edges_with_paths()",q:'labels: lblx = E#eng#follows',lit:['lab:w'],why:'The edge index: the out-edge item copied its source\'s head and path, so the edges of a subtree are one query.'},
+ {t:'Everyone in team web',g:"g.v([\"web\"]).descendants(\"org\", None).vertices()",q:'subtree: sbtr = S#org#eng AND begins_with(tpth, "q01jf8a…q01jf8c…")',lit:['sub:web','sub:ann'],why:'web is below its head eng, so the query is a prefix of eng\'s partition. The query reads web too; descendants drops the start vertex, so grady returns ann.'},
+ {t:'All people in eng',g:"g.v([\"eng\"]).descendants(\"org\", \"person\").vertices()",q:'labels: lblx = L#org#eng#person',lit:['lab:ann','lab:bob'],why:'eng heads the partition, so the whole label partition is the answer, properties included (ALL projection).'},
+ {t:'Teams of eng',g:"g.v([\"eng\"]).children(\"org\", None).vertices()",q:'children: prnt = K#org#eng',lit:['kid:web','kid:data'],why:'One partition per parent, sorted label first, so begins_with(chld, "team#") narrows it to one label.'},
+ {t:'Who follows whom inside eng',g:"g.v([\"eng\"]).subtree_out_e(\"org\", \"follows\").edges_with_paths()",q:'labels: lblx = E#org#eng#follows',lit:['lab:w'],why:'The edge index: the out-edge item copied its source\'s head and path, so the edges of a subtree are one query.'},
  {t:'Get bob and his edges',g:"g.get_vertex(\"bob\"); g.v([\"bob\"]).both_e(Labels::all()).edges()",q:'table: GetItem V#bob / V, Query pk = V#bob',lit:['v:bob','o:bobann','i:databob'],why:'A vertex and its edges share one table partition. This read can be strongly consistent; the GSI reads above cannot.'},
- {t:'Add ann to team web',g:"g.add_edge(\"web\", \"has_person\", \"ann\", Properties::new())",q:'transaction: 2 edge items + 2 vertex updates',lit:['v:ann','v:web','o:webann','i:webann','sub:ann','lab:ann','kid:ann','sub:web','lab:web','kid:web'],why:'ann gets five place attributes, web gets chldn#org and dgr +1. DynamoDB then rewrites both vertices\' GSI entries: the write cost of ALL.'}
+ {t:'Add ann to team web',g:"g.add_edge(\"web\", \"has_person\", \"ann\", Properties::new())",q:'transaction: 2 edge items + 2 vertex updates + 1 membership item',lit:['v:ann','m:ann','v:web','o:webann','i:webann','sub:ann','lab:ann','kid:ann'],why:'5 operations at any depth. ann gets her ancestors and path, and a membership item with five place attributes, her label and properties, which DynamoDB copies into the three GSIs. web gets chldn#org and dgr +1, which reach no GSI.'}
 ];
 const esc=s=>String(s).replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const row=r=>'<div class="row" data-id="'+esc(r.id)+'"><span>'+esc(r.sk)+'</span><span class="a">'+esc(r.a)+'</span></div>';
@@ -137,11 +141,11 @@ const show=i=>{cur=i;const lit=new Set(R[i].lit);
 rb.addEventListener('click',e=>{const b=e.target.closest('button');if(b)show(+b.id.slice(4))});
 const s=document.getElementById('tree');
 const draw=()=>{const W=s.clientWidth,H=s.clientHeight;if(!W)return;
- const litV=new Set(R[cur].lit.filter(x=>/^(v|sub|lab|kid):/.test(x)&&x!=='lab:w').map(x=>x.split(':')[1]));
+ const litV=new Set(R[cur].lit.filter(x=>/^(v|m|sub|lab|kid):/.test(x)&&x!=='lab:w').map(x=>x.split(':')[1]));
  const lvl={acme:0,eng:1,web:2,data:2,ann:3,bob:3,eve:0},xs={acme:.5,eng:.5,web:.28,data:.72,ann:.28,bob:.72,eve:.88};
  const P=id=>[24+(W-48)*xs[id],34+(H-80)*lvl[id]/3];
  let o='<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>';
- o+='<rect x="12" y="'+(34+(H-80)/3-26)+'" width="'+(W-24)+'" height="'+((H-80)*2/3+52)+'" fill="none" stroke="var(--mute)" stroke-dasharray="4 4"/><text x="'+(W-18)+'" y="'+(34+(H-80)/3-10)+'" text-anchor="end" style="fill:var(--mute)">sbtr partition S#eng</text>';
+ o+='<rect x="12" y="'+(34+(H-80)/3-26)+'" width="'+(W-24)+'" height="'+((H-80)*2/3+52)+'" fill="none" stroke="var(--mute)" stroke-dasharray="4 4"/><text x="'+(W-18)+'" y="'+(34+(H-80)/3-10)+'" text-anchor="end" style="fill:var(--mute)">sbtr partition S#org#eng</text>';
  for(const e of edges){const [x1,y1]=P(e.s),[x2,y2]=P(e.t);const d=Math.hypot(x2-x1,y2-y1),k=22/d;
   const c=e.w?'var(--acc)':'var(--ink)';
   o+='<line x1="'+(x1+(x2-x1)*k)+'" y1="'+(y1+(y2-y1)*k)+'" x2="'+(x2-(x2-x1)*k)+'" y2="'+(y2-(y2-y1)*k)+'" stroke="'+c+'" style="color:'+c+'" stroke-width="1.5" '+(e.w?'stroke-dasharray="5 4" ':'')+'marker-end="url(#ar)"/>';
