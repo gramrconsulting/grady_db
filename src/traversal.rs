@@ -2602,7 +2602,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::domain::{Edge, IndexKind};
-    use crate::keys::{Place, closure_key, edge_key, vertex_key};
+    use crate::keys::{Place, edge_key, vertex_key};
 
     /// The fixture graph, counting storage calls.
     ///
@@ -2616,7 +2616,7 @@ mod tests {
     /// and hasx lou (sites without properties, edges without properties).
     struct Store {
         items: BTreeMap<Key, Item>,
-        /// Prefix queries, for edges and for the value index alike.
+        /// Prefix queries, for edges, the value index and the tree indexes alike.
         queries: Cell<usize>,
         /// Vertices read, one per key of a batch.
         gets: Cell<usize>,
@@ -2633,7 +2633,12 @@ mod tests {
         Vertex(Record),
         Edge(BTreeMap<String, Value>),
         Index,
-        Closure,
+        /// A vertex's membership item in org, as the path index reads it.
+        Member {
+            label: String,
+            properties: BTreeMap<String, Value>,
+            keys: crate::keys::IndexKeys,
+        },
     }
 
     fn v(id: &str) -> VertexId {
@@ -2733,6 +2738,66 @@ mod tests {
             Ok(self.under(&prefix).map(|(k, _)| k.clone()).collect())
         }
 
+        /// Reads the membership items as the GSIs hold them.
+        async fn query_index(&self, query: IndexQuery) -> Result<Vec<IndexItem>, StoreError> {
+            self.queries.set(self.queries.get() + 1);
+            let member = |(key, item): (&Key, &Item)| {
+                let Item::Member {
+                    label,
+                    properties,
+                    keys,
+                } = item
+                else {
+                    return None;
+                };
+                let (partition, sort) = match query.index {
+                    TreeIndex::Subtree => (&keys.subtree, keys.path.as_str()),
+                    TreeIndex::Labels => (&keys.labels, keys.path.as_str()),
+                    TreeIndex::Children => (&keys.children, keys.sibling.as_str()),
+                    TreeIndex::Edges => return None,
+                };
+                let within = *partition == query.partition && sort.starts_with(&query.prefix);
+                within.then(|| IndexItem {
+                    key: key.clone(),
+                    label: Some(label.clone()),
+                    properties: properties.clone(),
+                    path: keys.path.clone(),
+                })
+            };
+            Ok(self.items.iter().filter_map(member).collect())
+        }
+
+        /// Puts `id`'s membership item in org at `path` under `ancestors` (root first), as an
+        /// attach writes it with one index partition per root, and returns the path.
+        fn place_member(
+            &mut self,
+            id: &str,
+            kind: &str,
+            ancestors: &[&str],
+            path: String,
+            properties: &BTreeMap<String, Value>,
+        ) -> Option<crate::keys::TreePath> {
+            let (Some(root), Some(parent)) = (ancestors.first(), ancestors.last()) else {
+                return None;
+            };
+            let path = crate::keys::TreePath::parse(&path).unwrap();
+            let keys = crate::keys::IndexKeys {
+                path: path.clone(),
+                subtree: crate::keys::subtree_partition(&org(), &v(root)),
+                labels: crate::keys::label_partition(&org(), &v(root), &label(kind)),
+                children: crate::keys::children_partition(&org(), &v(parent)),
+                sibling: crate::keys::children_sort(&label(kind), &v(id)),
+            };
+            let item = Item::Member {
+                label: kind.into(),
+                properties: properties.clone(),
+                keys,
+            };
+            self.items
+                .insert(crate::keys::membership_key(&org(), &v(id)), item);
+            Some(path)
+        }
+
         async fn query_edges(&self, prefix: Key) -> Result<Vec<EdgeItem>, StoreError> {
             self.queries.set(self.queries.get() + 1);
             let edge = |(key, item): (&Key, &Item)| match item {
@@ -2797,12 +2862,12 @@ mod tests {
         /// The ids the traversal ends on, as returned: for traversals that end in order.
         async fn ordered_ids(&self, traversal: Traversal) -> Vec<String> {
             let found = ids(
-                &traversal,
+                &traversal.indexed(&org_indexed()),
                 |k| self.query_edges(k),
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
-                no_tree_index,
+                |q| self.query_index(q),
                 |r| self.range(r),
             )
             .await
@@ -2820,12 +2885,12 @@ mod tests {
         /// The edges the traversal ends on, as returned: for traversals that end in order.
         async fn ordered_edges(&self, traversal: Traversal<OnEdge>) -> Vec<EdgeWithProperties> {
             let found = edges(
-                &traversal,
+                &traversal.indexed(&org_indexed()),
                 |k| self.query_edges(k),
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
-                no_tree_index,
+                |q| self.query_index(q),
                 |r| self.range(r),
             )
             .await;
@@ -2849,12 +2914,12 @@ mod tests {
         /// The paths of the traversers, as "alice > alice knows bob > bob", sorted.
         async fn paths<At>(&self, traversal: Traversal<At>) -> Vec<String> {
             let found = paths(
-                &traversal,
+                &traversal.indexed(&org_indexed()),
                 |k| self.query_edges(k),
                 |keys| self.get(keys),
                 |keys| self.get_edges(keys),
                 |k| self.query(k),
-                no_tree_index,
+                |q| self.query_index(q),
                 |r| self.range(r),
             )
             .await
@@ -5697,12 +5762,23 @@ mod tests {
         TreeName::parse("org").unwrap()
     }
 
+    /// The tree org over `has_` edges, parent at the source, one index partition per root.
+    fn org_indexed() -> PathIndexes {
+        let tree = crate::domain::Tree {
+            edges: Labels::prefix(label("has_")),
+            parent: crate::domain::Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
+        };
+        PathIndexes::from(&crate::domain::Trees::parse([(org(), tree)]).unwrap())
+    }
+
     impl Store {
         /// The fixture plus a plant in the tree org (its `has_` edges, parent at the source):
         /// company acme has_site north and south; north has_building hall; hall has_sensor m1
         /// and m2; south has_sensor m3. m1 and m3 are active (`active` true). Each vertex holds
-        /// its ancestors and child count, and there is a closure item per ancestor and
-        /// descendant, as `logic::add_edge` writes them.
+        /// its ancestors, child count and path, and each child a membership item, as an attach
+        /// writes them; each vertex's path component is its place in this list.
         fn with_tree() -> Self {
             let mut store = Store::new();
             let vertices = [
@@ -5715,25 +5791,28 @@ mod tests {
                 ("m3", "sensor", Some("south"), 0),
             ];
             let parent = |id: &str| vertices.iter().find(|v| v.0 == id).and_then(|v| v.2);
+            let component =
+                |id: &str| format!("1{}", vertices.iter().position(|v| v.0 == id).unwrap());
             for (id, kind, up, children) in vertices {
                 let mut ancestors: Vec<&str> = std::iter::successors(up, |a| parent(a)).collect();
                 ancestors.reverse();
-                let depth = ancestors.len();
-                for (i, ancestor) in ancestors.iter().enumerate() {
-                    let item = closure_key(&org(), &v(ancestor), &label(kind), depth - i, &v(id));
-                    store.items.insert(item, Item::Closure);
-                }
                 let active = ["m1", "m3"].contains(&id);
+                let properties: BTreeMap<String, Value> = (active
+                    .then(|| ("active".to_owned(), Value::Bool(true))))
+                .into_iter()
+                .collect();
+                let path = (ancestors.iter().skip(1).chain([&id]))
+                    .map(|a| component(a))
+                    .collect();
+                let path = store.place_member(id, kind, &ancestors, path, &properties);
                 let place = Place {
                     ancestors: ancestors.iter().map(|a| a.to_string()).collect(),
                     children,
-                    path: None,
+                    path,
                 };
                 let record = Record {
                     label: kind.into(),
-                    properties: (active.then(|| ("active".to_owned(), Value::Bool(true))))
-                        .into_iter()
-                        .collect(),
+                    properties,
                     degree: 0,
                     revision: 0,
                     born: String::new(),
@@ -5770,15 +5849,12 @@ mod tests {
                 ("V", "person", None, Some(50), 0),
             ];
             let parent = |id: &str| vertices.iter().find(|v| v.0 == id).and_then(|v| v.2);
+            let component =
+                |id: &str| format!("1{}", vertices.iter().position(|v| v.0 == id).unwrap());
             let mut edges = vec![("V", "knows".to_owned(), "a#b")];
             for (id, kind, up, years, children) in vertices {
                 let mut ancestors: Vec<&str> = std::iter::successors(up, |a| parent(a)).collect();
                 ancestors.reverse();
-                let depth = ancestors.len();
-                for (i, ancestor) in ancestors.iter().enumerate() {
-                    let item = closure_key(&org(), &v(ancestor), &label(kind), depth - i, &v(id));
-                    store.items.insert(item, Item::Closure);
-                }
                 let mut properties = BTreeMap::new();
                 if let Some(years) = years {
                     let value = Value::Int(years);
@@ -5788,10 +5864,14 @@ mod tests {
                     store.items.insert(range, Item::Index);
                     properties.insert("age".to_owned(), value);
                 }
+                let path = (ancestors.iter().skip(1).chain([&id]))
+                    .map(|a| component(a))
+                    .collect();
+                let path = store.place_member(id, kind, &ancestors, path, &properties);
                 let place = Place {
                     ancestors: ancestors.iter().map(|a| a.to_string()).collect(),
                     children,
-                    path: None,
+                    path,
                 };
                 let record = Record {
                     label: kind.into(),
@@ -6152,10 +6232,12 @@ mod tests {
     }
 
     /// Given the plant, when acme, acme again and north move to their descendants in org, then
-    /// acme reaches all six vertices below it twice and north hall, m1 and m2: one query per
-    /// distinct start and no vertex read. A leaf, a missing vertex or another tree yields nothing.
+    /// acme reaches all six vertices below it twice and north hall, m1 and m2: one batch reads
+    /// both distinct starts beside one query of the partition each would head, and north, below
+    /// the partition depth, adds one query of its part of acme's. A leaf, a missing vertex or
+    /// another tree yields nothing.
     #[tokio::test]
-    async fn descendants_are_one_query_per_distinct_start() {
+    async fn descendants_are_read_per_distinct_start() {
         let store = Store::with_tree();
         let below = ["hall", "m1", "m2", "m3", "north", "south"];
         let mut expected: Vec<&str> = [&below[..], &below[..], &["hall", "m1", "m2"]].concat();
@@ -6164,7 +6246,7 @@ mod tests {
             .ids(unchecked(&["acme", "acme", "north"]).descendants(org(), None))
             .await;
         assert_eq!(found, expected);
-        assert_eq!((store.queries.get(), store.gets.get()), (2, 0));
+        assert_eq!((store.queries.get(), store.gets.get()), (3, 2));
 
         let store = Store::with_tree();
         let nothing = unchecked(&["m1", "ghost"]).descendants(org(), None);
@@ -6179,7 +6261,7 @@ mod tests {
     }
 
     /// Given the plant, when acme's descendants are restricted to sensors and to sites, then
-    /// they are m1, m2 and m3, and north and south: one query each.
+    /// they are m1, m2 and m3, and north and south: one query of acme's label partition each.
     #[tokio::test]
     async fn descendants_of_one_label_are_one_prefix_query() {
         let store = Store::with_tree();
