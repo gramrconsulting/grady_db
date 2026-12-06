@@ -1486,6 +1486,40 @@ mod tests {
         assert_eq!(names(children.unwrap()), ["b", "c"]);
     }
 
+    /// Given p and c, and an attach of c under p computed from a read of both
+    /// When p is deleted before the attach runs
+    /// Then the attach is VertexMissing(p): p's count is refused, and no item for p is made.
+    #[tokio::test]
+    async fn an_attach_under_a_parent_deleted_since_the_read_is_refused() {
+        let memory = Memory::new();
+        let g = pathed_over(&memory, 0);
+        for id in ["p", "c"] {
+            g.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        let p = crate::keys::vertex_key(&v("p"));
+        let keys = vec![p.clone(), crate::keys::vertex_key(&v("c"))];
+        let stale = (g.storage.get_vertices)((keys, Read::Strong))
+            .await
+            .unwrap();
+        g.delete_vertex("p").await.unwrap();
+
+        let late = logic::add_edge_indexed(
+            &edge("p", "has", "c").unwrap(),
+            &Properties::new(),
+            &g.trees,
+            |_| std::future::ready(Ok(stale)),
+            |k| (g.storage.query_edges)((k, Read::Strong)),
+            |w| (g.storage.put_edge)(w),
+            |w| (g.storage.reindex_edges)(w),
+            |k| (g.storage.next_ordinal)(k),
+        )
+        .await;
+        assert_eq!(late, Err(GraphError::VertexMissing(v("p"))));
+        assert!(!memory.items().contains_key(&p));
+    }
+
     /// Given p under r, and an attach of c under p computed from a read
     /// When p is detached and attached under r again after that read (same ancestors, a new path)
     /// Then the attach of c conflicts: its path would start with the path p no longer has.

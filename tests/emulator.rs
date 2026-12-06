@@ -3583,6 +3583,117 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     assert_eq!(edge_index_of(&client, &table, out("zeta")).await, indexed);
 }
 
+/// Given acme, north and hall in DynamoDB, and attaches of north and of hall under acme, each
+/// computed from a read taken before either is written
+/// When both are written, one after the other
+/// Then both succeed with acme's ordinals 1 and 2 as their paths (11, 12): siblings take no
+/// condition on a count, and acme has 2 children.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn siblings_attached_from_stale_reads_get_their_own_paths_in_dynamodb() {
+    let (client, table) = plant("siblings").await;
+    let read = async |child: &str| {
+        let keys = vec![vertex_key(&v("acme")), vertex_key(&v(child))];
+        get_vertices(&client, &table, keys, Read::Strong)
+            .await
+            .unwrap()
+    };
+    let (north, hall) = (read("north").await, read("hall").await);
+    for (e, stale) in [
+        (edge("acme", "has_site", "north"), north),
+        (edge("acme", "has_building", "hall"), hall),
+    ] {
+        let added = add_edge_indexed(
+            &e,
+            &Properties::new(),
+            &org_indexed(&org_index()),
+            |_| std::future::ready(Ok(stale)),
+            |k| query_edges(&client, &table, k, Read::Strong),
+            |w| put_edge(&client, &table, w),
+            |w| reindex_edges(&client, &table, w),
+            |k| dynamodb::next_ordinal(&client, &table, k),
+        )
+        .await;
+        assert_eq!(added, Ok(()));
+    }
+    assert_eq!(path_of(&client, &table, "north").await, "11");
+    assert_eq!(path_of(&client, &table, "hall").await, "12");
+    assert_eq!(place(&client, &table, "acme").await.children, 2);
+}
+
+/// Given zeta and m1 in DynamoDB, and an attach of m1 under zeta computed from a read of both
+/// When zeta is deleted before the attach runs
+/// Then the attach is VertexMissing(zeta), and zeta's counter creates no item.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn an_attach_under_a_parent_deleted_since_the_read_is_refused_in_dynamodb() {
+    let (client, table) = plant("parent-gone").await;
+    let keys = vec![vertex_key(&v("zeta")), vertex_key(&v("m1"))];
+    let stale = get_vertices(&client, &table, keys, Read::Strong)
+        .await
+        .unwrap();
+    let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+    let delete = |w| db_delete_vertex(&client, &table, w);
+    delete_vertex(&v("zeta"), &Indexes::new(), get, delete)
+        .await
+        .unwrap();
+
+    let added = add_edge_indexed(
+        &edge("zeta", "has_sensor", "m1"),
+        &Properties::new(),
+        &org_indexed(&org_index()),
+        |_| std::future::ready(Ok(stale)),
+        |k| query_edges(&client, &table, k, Read::Strong),
+        |w| put_edge(&client, &table, w),
+        |w| reindex_edges(&client, &table, w),
+        |k| dynamodb::next_ordinal(&client, &table, k),
+    )
+    .await;
+    assert_eq!(added, Err(GraphError::VertexMissing(v("zeta"))));
+    let zeta = vertex_key(&v("zeta"));
+    let get = (client.get_item().table_name(&table))
+        .key("pk", AttributeValue::S(zeta.pk))
+        .key("sk", AttributeValue::S(zeta.sk))
+        .consistent_read(true);
+    assert_eq!(get.send().await.unwrap().item, None);
+}
+
+/// Given a chain of 101 vertices c0..c100 in DynamoDB, each the first child of the one before
+/// When it is attached level by level
+/// Then c100's path is 100 components of 2 bytes (11), and c0 has 100 descendants.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_chain_of_100_levels_attaches_in_dynamodb() {
+    let (client, table) = shared_table("deep-chain").await;
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(org_indexed(&org_index()))
+        .build();
+    let none = [] as [(&str, Value); 0];
+    let id = |i: usize| ns(&format!("c{i}"));
+    for i in 0..=100 {
+        unthrottled(async || g.add_vertex(id(i), "node", none.clone()).await)
+            .await
+            .unwrap();
+    }
+    for i in 1..=100 {
+        unthrottled(async || {
+            g.add_edge(id(i - 1), "has_level", id(i), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(path_of(&client, &table, "c100").await, "11".repeat(100));
+    let below = async || {
+        g.v_unchecked([id(0)])
+            .descendants("org", None)
+            .count()
+            .await
+    };
+    assert_eventually(below, Ok(100)).await;
+}
+
 /// Given acme in DynamoDB
 /// When its next ordinal is taken in org twice and in loc once, and for a missing vertex
 /// Then org counts 1, 2 and loc 1 in nxt#org and nxt#loc, which read as no property of acme;
