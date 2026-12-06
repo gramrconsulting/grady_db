@@ -264,7 +264,7 @@ use grady_db::memory::Memory;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let has = Labels::prefix(Label::parse("has_")?); // has_meter, has_sensor, ...
     let tree = Tree { edges: has, parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
-    let trees = Trees::from([(TreeName::parse("nodes")?, tree)]);
+    let trees = Trees::parse([(TreeName::parse("nodes")?, tree)])?;
     let g = Graph::builder().storage(Memory::new().storage()).trees(trees).build();
     for (id, label) in [("site", "site"), ("meter", "meter"), ("sensor", "sensor")] {
         g.add_vertex(id, label, Properties::new()).await?;
@@ -306,7 +306,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
     let g = Graph::builder()
         .storage(Memory::new().storage())
-        .trees(Trees::from([(nodes.clone(), tree)]))
+        .trees(Trees::parse([(nodes.clone(), tree)])?)
         // One index partition per child of a root; 0 is one per root.
         .path_index(PathIndex { tree: nodes, partition_depth: 1, edge_labels: Labels::none() })
         .build();
@@ -350,7 +350,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
     let g = Graph::builder()
         .storage(Memory::new().storage())
-        .trees(Trees::from([(nodes.clone(), tree)]))
+        .trees(Trees::parse([(nodes.clone(), tree)])?)
         .path_index(PathIndex {
             tree: nodes,
             partition_depth: 0,

@@ -2032,7 +2032,7 @@ fn org() -> TreeName {
 /// The org tree: every `has_` edge, parent at the source.
 fn org_tree() -> Trees {
     let edges = Labels::prefix(Label::parse("has_").unwrap());
-    Trees::from([(
+    Trees::parse([(
         org(),
         Tree {
             edges,
@@ -2041,6 +2041,7 @@ fn org_tree() -> Trees {
             edge_labels: Labels::none(),
         },
     )])
+    .unwrap()
 }
 
 async fn attach(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
@@ -2464,16 +2465,19 @@ fn two_trees(client: &Client, table: &str, org_edge: &str) -> Graph {
     };
     Graph::builder()
         .storage(dynamodb::storage(client.clone(), table))
-        .trees(Trees::from([
-            (
-                TreeName::parse("org").unwrap(),
-                tree_of(org_edge, org_parent),
-            ),
-            (
-                TreeName::parse("site").unwrap(),
-                tree_of("in", Parent::Target),
-            ),
-        ]))
+        .trees(
+            Trees::parse([
+                (
+                    TreeName::parse("org").unwrap(),
+                    tree_of(org_edge, org_parent),
+                ),
+                (
+                    TreeName::parse("site").unwrap(),
+                    tree_of("in", Parent::Target),
+                ),
+            ])
+            .unwrap(),
+        )
         .path_index(PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap())
         .build()
 }
@@ -3373,7 +3377,7 @@ async fn a_tree_edge_from_its_child_is_indexed_in_dynamodb() {
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client.clone(), &table))
-        .trees(Trees::from([(part.clone(), tree)]))
+        .trees(Trees::parse([(part.clone(), tree)]).unwrap())
         .path_index(PathIndex {
             tree: part,
             partition_depth: 0,
@@ -3435,7 +3439,7 @@ async fn re_adding_a_declared_edge_added_before_its_tree_is_refused_in_dynamodb(
     let before = Graph::builder().storage(storage()).build();
     let g = Graph::builder()
         .storage(storage())
-        .trees(Trees::from([(part.clone(), tree)]))
+        .trees(Trees::parse([(part.clone(), tree)]).unwrap())
         .path_index(PathIndex {
             tree: part,
             partition_depth: 0,
@@ -4471,15 +4475,18 @@ async fn the_graph_handle_runs_over_the_table() {
             (key("name"), IndexKind::Equality),
             (key("level"), IndexKind::Range),
         ]))
-        .trees(Trees::from([(
-            org,
-            Tree {
-                edges: has,
-                parent: Parent::Source,
-                partition_depth: 0,
-                edge_labels: Labels::none(),
-            },
-        )]))
+        .trees(
+            Trees::parse([(
+                org,
+                Tree {
+                    edges: has,
+                    parent: Parent::Source,
+                    partition_depth: 0,
+                    edge_labels: Labels::none(),
+                },
+            )])
+            .unwrap(),
+        )
         .build();
     let things = [
         ("hub", "node", "Hub", 1),
@@ -4564,7 +4571,7 @@ async fn queries_run_in_spawned_tasks_over_the_table() {
     };
     let g = Graph::builder()
         .storage(dynamodb::storage(client, table))
-        .trees(Trees::from([(org, tree)]))
+        .trees(Trees::parse([(org, tree)]).unwrap())
         .build();
     let none: [(PropertyKey, Value); 0] = [];
     for id in ["hub", "room", "s1", "s2"] {

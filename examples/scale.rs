@@ -341,7 +341,7 @@ fn graph(client: &Client, table: &str, layout: &str) -> Graph {
     let name = || TreeName::parse(TREE).unwrap();
     let graph = Graph::builder()
         .storage(grady_db::dynamodb::storage(client.clone(), table))
-        .trees(Trees::from([(name(), tree)]));
+        .trees(Trees::parse([(name(), tree)]).unwrap());
     match layout {
         "path" => graph
             .path_index(PathIndex {

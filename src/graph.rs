@@ -1218,15 +1218,18 @@ mod tests {
         let g = Graph::builder()
             .storage(Memory::new().storage())
             .indexes(Indexes::from([(key("name"), IndexKind::Equality)]))
-            .trees(Trees::from([(
-                org.clone(),
-                Tree {
-                    edges: has,
-                    parent: Parent::Source,
-                    partition_depth: 0,
-                    edge_labels: Labels::none(),
-                },
-            )]))
+            .trees(
+                Trees::parse([(
+                    org.clone(),
+                    Tree {
+                        edges: has,
+                        parent: Parent::Source,
+                        partition_depth: 0,
+                        edge_labels: Labels::none(),
+                    },
+                )])
+                .unwrap(),
+            )
             .build();
         for (id, name) in [("hub", "Hub"), ("s1", "S1"), ("s2", "S2")] {
             g.add_vertex(id, "node", [("name", name.into())])
@@ -1288,7 +1291,7 @@ mod tests {
         };
         Graph::builder()
             .storage(memory.storage())
-            .trees(Trees::from([(TreeName::parse("org").unwrap(), org)]))
+            .trees(Trees::parse([(TreeName::parse("org").unwrap(), org)]).unwrap())
             .path_index(PathIndex {
                 tree: TreeName::parse("org").unwrap(),
                 partition_depth,
@@ -2010,7 +2013,7 @@ mod tests {
         };
         let g = Graph::builder()
             .storage(counted(&Memory::new(), &calls))
-            .trees(Trees::from([(tree("org"), org)]))
+            .trees(Trees::parse([(tree("org"), org)]).unwrap())
             .path_index(PathIndex {
                 tree: tree("org"),
                 partition_depth: 1,
@@ -2071,10 +2074,13 @@ mod tests {
         let indexes = PathIndexes::parse([index("org", "weight"), index("site", "feeds")]);
         let g = Graph::builder()
             .storage(memory.storage())
-            .trees(Trees::from([
-                (tree("org"), tree_of("has", Parent::Source)),
-                (tree("site"), tree_of("in", Parent::Target)),
-            ]))
+            .trees(
+                Trees::parse([
+                    (tree("org"), tree_of("has", Parent::Source)),
+                    (tree("site"), tree_of("in", Parent::Target)),
+                ])
+                .unwrap(),
+            )
             .path_index(indexes.unwrap())
             .build();
         for (id, label) in [("r", "node"), ("a", "node"), ("b", "node"), ("m", "meter")] {
@@ -2190,10 +2196,13 @@ mod tests {
         };
         let g = Graph::builder()
             .storage(Memory::new().storage())
-            .trees(Trees::from([
-                (tree("org"), tree_of("has", Parent::Source)),
-                (tree("site"), tree_of("in", Parent::Target)),
-            ]))
+            .trees(
+                Trees::parse([
+                    (tree("org"), tree_of("has", Parent::Source)),
+                    (tree("site"), tree_of("in", Parent::Target)),
+                ])
+                .unwrap(),
+            )
             .path_index(PathIndexes::parse([index("org", "in"), index("site", "feeds")]).unwrap())
             .build();
         let none = [] as [(&str, Value); 0];
@@ -2335,10 +2344,7 @@ mod tests {
         };
         let g = Graph::builder()
             .storage(memory.storage())
-            .trees(Trees::from([
-                (tree("org"), in_edges()),
-                (tree("site"), in_edges()),
-            ]))
+            .trees(Trees::parse([(tree("org"), in_edges()), (tree("site"), in_edges())]).unwrap())
             .path_index(
                 PathIndexes::parse([index("org", "weight"), index("site", "feeds")]).unwrap(),
             )
@@ -2469,7 +2475,7 @@ mod tests {
         };
         let g = Graph::builder()
             .storage(counted(memory, calls))
-            .trees(Trees::from([(tree("org"), org)]))
+            .trees(Trees::parse([(tree("org"), org)]).unwrap())
             .path_index(PathIndex {
                 tree: tree("org"),
                 partition_depth: 1,
@@ -3141,7 +3147,7 @@ mod tests {
         };
         let g = Graph::builder()
             .storage(Memory::new().storage())
-            .trees(Trees::from([(tree("part"), part)]))
+            .trees(Trees::parse([(tree("part"), part)]).unwrap())
             .path_index(PathIndex {
                 tree: tree("part"),
                 partition_depth: 0,
@@ -3184,7 +3190,7 @@ mod tests {
         let before = Graph::builder().storage(memory.storage()).build();
         let g = Graph::builder()
             .storage(memory.storage())
-            .trees(Trees::from([(tree("part"), part)]))
+            .trees(Trees::parse([(tree("part"), part)]).unwrap())
             .path_index(PathIndex {
                 tree: tree("part"),
                 partition_depth: 0,
@@ -3435,7 +3441,7 @@ mod tests {
         let org = TreeName::parse("org").unwrap();
         Graph::builder()
             .storage(storage)
-            .trees(Trees::from([(org, tree)]))
+            .trees(Trees::parse([(org, tree)]).unwrap())
             .build()
     }
 
@@ -3741,15 +3747,18 @@ mod tests {
                 (key("name"), IndexKind::Equality),
                 (key("age"), IndexKind::Range),
             ]))
-            .trees(Trees::from([(
-                tree("org"),
-                Tree {
-                    edges: has,
-                    parent: Parent::Source,
-                    partition_depth: 0,
-                    edge_labels: Labels::none(),
-                },
-            )]))
+            .trees(
+                Trees::parse([(
+                    tree("org"),
+                    Tree {
+                        edges: has,
+                        parent: Parent::Source,
+                        partition_depth: 0,
+                        edge_labels: Labels::none(),
+                    },
+                )])
+                .unwrap(),
+            )
             .build();
         let people = [
             ("alice", "Alice", 42),

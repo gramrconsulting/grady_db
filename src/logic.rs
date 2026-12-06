@@ -3110,7 +3110,7 @@ mod tests {
 
     fn trees() -> Trees {
         let tree = |name: &str| TreeName::parse(name).unwrap();
-        Trees::from([
+        Trees::parse([
             (
                 tree("org"),
                 Tree {
@@ -3130,6 +3130,7 @@ mod tests {
                 },
             ),
         ])
+        .unwrap()
     }
 
     fn org() -> TreeName {

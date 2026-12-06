@@ -135,7 +135,7 @@ fn meters() -> TreeName {
 
 fn trees() -> Trees {
     let has = Labels::prefix(label("has_")).except([label("has_formula")]);
-    Trees::from([
+    Trees::parse([
         (
             nodes(),
             Tree {
@@ -155,6 +155,7 @@ fn trees() -> Trees {
             },
         ),
     ])
+    .unwrap()
 }
 
 /// `name` for lookups by equality, `level` for level ranges.
@@ -425,9 +426,9 @@ fn imported() -> &'static Imported {
 /// 0 for an edge of no tree. A child is attached only as a leaf, so the import goes by depth.
 fn depths(edges: &[(Edge, Properties)]) -> Vec<usize> {
     let tree_of = |e: &Edge| {
-        trees()
-            .into_iter()
-            .find(|(_, t)| t.edges.contains(&e.label))
+        let trees = trees();
+        let found = trees.iter().find(|(_, t)| t.edges.contains(&e.label));
+        found.map(|(name, tree)| (name.clone(), tree.clone()))
     };
     let mut parent: HashMap<(TreeName, VertexId), VertexId> = HashMap::new();
     for (e, _) in edges {

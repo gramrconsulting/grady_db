@@ -22,6 +22,8 @@ pub enum ParseError {
     Reserved(String),
     #[error("a float must be finite, not {0}")]
     NotFinite(String),
+    #[error("tree {0:?} is declared twice")]
+    TreeTwice(TreeName),
     #[error("tree {0:?} is indexed by path twice")]
     PathIndexedTwice(TreeName),
     #[error("trees {0:?} and {1:?} both index an edge label; an out-edge item holds one")]
@@ -382,8 +384,42 @@ pub struct Tree {
     pub edge_labels: Labels,
 }
 
-/// The caller's tree declaration: a plain value passed to each call, never stored.
-pub type Trees = BTreeMap<TreeName, Tree>;
+/// The caller's tree declaration: a plain value passed to each call, never stored. Each tree is
+/// named once, and an edge label is in the `edge_labels` of one tree at most, as an out-edge
+/// item holds one place in the labels index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trees(BTreeMap<TreeName, Tree>);
+
+impl Trees {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Refuses a tree named twice ([`ParseError::TreeTwice`]) and two trees sharing an edge
+    /// label in their `edge_labels` ([`ParseError::EdgeLabelsOverlap`]).
+    pub fn parse(trees: impl IntoIterator<Item = (TreeName, Tree)>) -> Result<Self, ParseError> {
+        let mut parsed = BTreeMap::new();
+        for (name, tree) in trees {
+            if parsed.contains_key(&name) {
+                return Err(ParseError::TreeTwice(name));
+            }
+            let overlap = |(_, o): &(&TreeName, &Tree)| o.edge_labels.overlaps(&tree.edge_labels);
+            if let Some((other, _)) = parsed.iter().find(overlap) {
+                return Err(ParseError::EdgeLabelsOverlap(other.clone(), name));
+            }
+            parsed.insert(name, tree);
+        }
+        Ok(Self(parsed))
+    }
+
+    pub fn get(&self, tree: &TreeName) -> Option<&Tree> {
+        self.0.get(tree)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&TreeName, &Tree)> {
+        self.0.iter()
+    }
+}
 
 /// A declared tree indexed by path instead of closure items (several: [`PathIndexes`]): its
 /// descendants and children are read from three GSIs the table must have, shared by all (see
@@ -555,6 +591,71 @@ mod tests {
             (Labels::none(), Labels::all()),
         ] {
             assert!(PathIndexes::parse([indexed("org", a), indexed("sites", b)]).is_ok());
+        }
+    }
+
+    fn declared(tree: &str, labels: Labels) -> (TreeName, Tree) {
+        let tree_of = Tree {
+            edges: Labels::none(),
+            parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: labels,
+        };
+        (TreeName::parse(tree).unwrap(), tree_of)
+    }
+
+    /// Given trees org and sites declaring the edge labels weight and feeds apart, then both
+    /// parse and each is found by its name.
+    #[test]
+    fn trees_of_distinct_edge_labels_parse() {
+        let parsed = Trees::parse([
+            declared("org", named(&["weight"])),
+            declared("sites", named(&["feeds"])),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            parsed.get(&TreeName::parse("sites").unwrap()),
+            Some(&declared("sites", named(&["feeds"])).1)
+        );
+        assert_eq!(parsed.iter().count(), 2);
+    }
+
+    /// Given a tree declared twice, or two trees declaring a shared edge label (listed, all, or
+    /// prefixes one of which extends the other), then the declaration is refused; disjoint edge
+    /// label sets parse.
+    #[test]
+    fn a_tree_declared_twice_or_a_shared_edge_label_is_refused() {
+        let tree = |t| TreeName::parse(t).unwrap();
+        let twice = Trees::parse([
+            declared("org", Labels::none()),
+            declared("org", Labels::none()),
+        ]);
+        assert_eq!(twice, Err(ParseError::TreeTwice(tree("org"))));
+        let prefix = |p| Labels::prefix(Label::parse(p).unwrap());
+        for (a, b) in [
+            (named(&["weight", "feeds"]), named(&["weight"])),
+            (Labels::all(), named(&["weight"])),
+            (Labels::all().except(named_list(&["feeds"])), Labels::all()),
+            (prefix("we"), prefix("weight")),
+            (Labels::all().only(named_list(&["weight"])), prefix("w")),
+        ] {
+            let refused = Trees::parse([declared("org", a), declared("sites", b)]);
+            assert_eq!(
+                refused,
+                Err(ParseError::EdgeLabelsOverlap(tree("org"), tree("sites")))
+            );
+        }
+        for (a, b) in [
+            (
+                Labels::all().except(named_list(&["weight"])),
+                named(&["weight"]),
+            ),
+            (prefix("weight"), prefix("feeds")),
+            (Labels::all().only(named_list(&["feeds"])), prefix("w")),
+            (Labels::none(), Labels::all()),
+        ] {
+            assert!(Trees::parse([declared("org", a), declared("sites", b)]).is_ok());
         }
     }
 

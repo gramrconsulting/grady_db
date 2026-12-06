@@ -613,7 +613,7 @@ mod tests {
         let s = Memory::new().storage();
         let tree = TreeName::parse("t").unwrap();
         let down = Labels::from(Label::parse("down").unwrap());
-        let trees = Trees::from([(
+        let trees = Trees::parse([(
             tree.clone(),
             Tree {
                 edges: down,
@@ -621,7 +621,8 @@ mod tests {
                 partition_depth: 0,
                 edge_labels: Labels::none(),
             },
-        )]);
+        )])
+        .unwrap();
         for id in ["root", "mid", "leaf"] {
             let put = |w| (s.put_vertex)(w);
             add_vertex(&vertex(id, Properties::new()), &Indexes::new(), put)
