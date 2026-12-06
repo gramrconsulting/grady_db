@@ -2162,6 +2162,55 @@ mod tests {
         assert_eq!(refused, Err(GraphError::NotEdgeIndexed(label("weight"))));
     }
 
+    /// Given org (has edges) declaring in edges, and site made of in edges, both path-indexed
+    /// When m, attached in org under r, is attached in site by the edge m in h
+    /// Then that edge is indexed by m's place in org, the tree that declares its label, not
+    /// by the place the edge gives m in site.
+    #[tokio::test]
+    async fn an_attaching_edge_is_indexed_in_the_tree_declaring_its_label() {
+        let index = |name, label| PathIndex {
+            tree: tree(name),
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse(label).unwrap()),
+        };
+        let tree_of = |label, parent| Tree {
+            edges: Labels::from(Label::parse(label).unwrap()),
+            parent,
+        };
+        let g = Graph::builder()
+            .storage(Memory::new().storage())
+            .trees(Trees::from([
+                (tree("org"), tree_of("has", Parent::Source)),
+                (tree("site"), tree_of("in", Parent::Target)),
+            ]))
+            .path_index(PathIndexes::parse([index("org", "in"), index("site", "feeds")]).unwrap())
+            .build();
+        let none = [] as [(&str, Value); 0];
+        for id in ["r", "m", "h"] {
+            g.add_vertex(id, "node", none.clone()).await.unwrap();
+        }
+        g.add_edge("r", "has", "m", none.clone()).await.unwrap();
+
+        g.add_edge("m", "in", "h", none).await.unwrap();
+
+        let found = g
+            .v_unchecked(["r"])
+            .subtree_out_e("org", "in")
+            .edges_with_paths();
+        let m_in_org = path_in(&g, "org", "m").await.unwrap();
+        assert_eq!(sourced(found.await.unwrap()), [at("m", "h", &m_in_org)]);
+        assert_eq!(
+            names(
+                g.v_unchecked(["h"])
+                    .children("site", None)
+                    .ids()
+                    .await
+                    .unwrap()
+            ),
+            ["m"]
+        );
+    }
+
     /// The name m's membership item in `tree` holds, if it has one.
     fn member_name(memory: &Memory, tree: &str, id: &str) -> Option<Value> {
         use crate::memory::Item;

@@ -745,7 +745,8 @@ fn indexed_edge(
 ) -> Result<IndexedEdge, GraphError> {
     let source = vertex_key(&edge.source);
     let record = (read.get(&source)).ok_or(GraphError::VertexMissing(edge.source.clone()))?;
-    let placed = (attach.iter().filter(|a| a.child == source)).find_map(|a| a.index.as_ref());
+    let placing = |a: &&Attach| a.child == source && a.tree == index.tree.as_str();
+    let placed = attach.iter().filter(placing).find_map(|a| a.index.as_ref());
     let read = index_keys(index, &edge.source, record)?;
     let keys = placed.map(|i| &i.keys).or(read.as_ref());
     Ok(IndexedEdge {
