@@ -96,7 +96,7 @@ The table must have three GSIs, each with string keys and projecting every attri
 
 Every write to an attached vertex item rewrites its three index entries, as every attribute is projected: a property write, and also an edge write that only moves `dgr` or `chldn#<tree>`.
 
-An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the same five attributes, so it lands in the same GSI partitions; reads take the membership item, which holds the vertex's label and properties, and filter the vertex items out. Its copy of the properties is the one read at the attach, and `update_vertex` changes it with the vertex item. The vertex's index keys tell it has one: its tree is the one its `sbtr` names.
+An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the same five attributes, so it lands in the same GSI partitions; reads take the membership item, which holds the vertex's label and properties, and filter the vertex items out. Its copy of the properties is the one read at the attach, and `update_vertex` changes it with the vertex item. The vertex's `pth#<tree>` tells it has one in that tree.
 
 #### Edges in the labels index
 

@@ -209,14 +209,11 @@ where
         return Err(GraphError::VertexMissing(id.clone()));
     };
     let (revision, born) = (record.revision, record.born.clone());
-    let membership = match &record.position.keys {
-        None => Vec::new(),
-        Some(keys) => {
-            let (tree, _) = head_of_subtree(&keys.subtree)
-                .ok_or_else(|| GraphError::CorruptVertex(id.clone()))?;
-            vec![membership_key(&tree, id)]
-        }
-    };
+    let corrupt = |_| GraphError::CorruptVertex(id.clone());
+    let membership = (record.trees.iter())
+        .filter(|(_, place)| place.path.is_some())
+        .map(|(tree, _)| Ok(membership_key(&TreeName::parse(tree).map_err(corrupt)?, id)))
+        .collect::<Result<_, GraphError>>()?;
     let properties = parse_vertex(id, record)?.properties;
     let (mut delete, mut put, mut changed) = (Vec::new(), Vec::new(), BTreeMap::new());
     for (k, new) in changes {
@@ -365,7 +362,9 @@ where
                 ancestry.insert(tree, ancestors);
             }
         }
-        let path = record.position.keys.as_ref().map(|k| k.path.clone());
+        // shortcut: one tree a table is path-indexed, so a vertex has one path; key the paths
+        // by tree once every tree is.
+        let path = record.trees.values().find_map(|p| p.path.clone());
         Ok(Placed {
             vertex: parse_vertex(id, record)?,
             ancestry,
@@ -525,9 +524,9 @@ where
         true => Vec::new(),
         false => attaching(edge, &roles, index, &read, &query_edges_fn, &ulid_fn).await?,
     };
-    let indexed = match declared {
-        true => Some(indexed_edge(edge, &read, &attach)?),
-        false => None,
+    let indexed = match index.filter(|_| declared) {
+        Some(index) => Some(indexed_edge(index, edge, &read, &attach)?),
+        None => None,
     };
     // The two edge items and two vertex updates, plus one closure item per ancestor or the
     // membership item; the child's out-edges given keys fill the rest, and those beyond follow.
@@ -740,6 +739,7 @@ where
 /// The index part of a write of `edge`, whose label the path index declares: its source's keys
 /// as `read`, and the edge's keys from them, or from an `attach` that places the source now.
 fn indexed_edge(
+    index: &PathIndex,
     edge: &Edge,
     read: &HashMap<Key, Record>,
     attach: &[Attach],
@@ -747,12 +747,52 @@ fn indexed_edge(
     let source = vertex_key(&edge.source);
     let record = (read.get(&source)).ok_or(GraphError::VertexMissing(edge.source.clone()))?;
     let placed = (attach.iter().filter(|a| a.child == source)).find_map(|a| a.index.as_ref());
-    let keys = placed.map(|i| &i.keys).or(record.position.keys.as_ref());
+    let read = index_keys(index, &edge.source, record)?;
+    let keys = placed.map(|i| &i.keys).or(read.as_ref());
     Ok(IndexedEdge {
         keys: keys.map(|k| edge_index_keys(k, edge)).transpose()?,
         source,
-        read: record.position.keys.clone(),
+        read,
     })
+}
+
+/// `id`'s keys in the tree indexes, from its place in `index`'s tree as `record`ed; `None`
+/// while it has no parent there.
+fn index_keys(
+    index: &PathIndex,
+    id: &VertexId,
+    record: &Record,
+) -> Result<Option<IndexKeys>, GraphError> {
+    let place = record.trees.get(index.tree.as_str());
+    let Some(path) = place.and_then(|p| p.path.clone()) else {
+        return Ok(None);
+    };
+    let corrupt = || GraphError::CorruptVertex(id.clone());
+    let ancestors = ancestors_in(id, record, &index.tree)?;
+    let label = Label::parse(&record.label).map_err(|_| corrupt())?;
+    // A vertex with a path has a parent.
+    ancestors.last().ok_or_else(corrupt)?;
+    Ok(Some(keys_at(index, &ancestors, &label, id, path)))
+}
+
+/// The keys of `child`, labelled `label`, at `path` under `ancestors` (its parent last).
+fn keys_at(
+    index: &PathIndex,
+    ancestors: &[VertexId],
+    label: &Label,
+    child: &VertexId,
+    path: TreePath,
+) -> IndexKeys {
+    // The ancestor at the partition depth heads the child's partition; at or above that depth
+    // the child heads its own.
+    let head = ancestors.get(index.partition_depth).unwrap_or(child);
+    IndexKeys {
+        path,
+        subtree: subtree_partition(&index.tree, head),
+        labels: label_partition(&index.tree, head, label),
+        children: children_partition(&index.tree, &ancestors[ancestors.len() - 1]),
+        sibling: children_sort(label, child),
+    }
 }
 
 /// `edge`'s keys in the labels index, its source having `keys`.
@@ -855,28 +895,19 @@ fn indexed(
     child: &VertexId,
     ulid: Ulid,
 ) -> Result<Indexed, GraphError> {
-    let above = &ancestors[ancestors.len() - 1];
-    let parent_path = parent.position.keys.as_ref().map(|k| &k.path);
+    let parent_place = parent.trees.get(index.tree.as_str());
+    let parent_path = parent_place.and_then(|p| p.path.as_ref());
     let path = TreePath::below(parent_path, ulid);
     if path.as_str().len() > MAX_PATH {
         return Err(GraphError::PathTooLong(path.as_str().len()));
     }
-    // The ancestor at the partition depth heads the child's partition; at or above that depth
-    // the child heads its own.
-    let head = ancestors.get(index.partition_depth).unwrap_or(child);
     Ok(Indexed {
         revision: child_record.revision,
         born: child_record.born.clone(),
         membership: membership_key(&index.tree, child),
         properties: child_record.properties.clone(),
         above: parent_path.cloned(),
-        keys: IndexKeys {
-            path,
-            subtree: subtree_partition(&index.tree, head),
-            labels: label_partition(&index.tree, head, label),
-            children: children_partition(&index.tree, above),
-            sibling: children_sort(label, child),
-        },
+        keys: keys_at(index, ancestors, label, child, path),
     })
 }
 
@@ -964,11 +995,11 @@ where
     let source = vertex_key(vertex);
     let record = get_vertex_fn(source.clone()).await.map_err(storage)?;
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
-    let keys = record.position.keys.as_ref();
-    let found = reindexing(index, vertex, &record, keys, None, &query_edges_fn).await?;
+    let keys = index_keys(index, vertex, &record)?;
+    let found = reindexing(index, vertex, &record, keys.as_ref(), None, &query_edges_fn).await?;
     let write = EdgeReindex {
         source,
-        keys: keys.cloned(),
+        keys,
         edges: found.map(|r| r.edges).unwrap_or_default(),
     };
     in_chunks(&write, &reindex_edges_fn)
