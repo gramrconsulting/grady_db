@@ -605,7 +605,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | Operation | Requests |
 |---|---|
 | `add_vertex` | 1 write (a transaction if the vertex has index items) |
-| `update_vertex`, `delete_vertex` | 1 strongly consistent read + 1 transaction |
+| `update_vertex`, `delete_vertex` | 1 strongly consistent read + 1 write (a transaction if index items change; none if no value changes) |
 | `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label the path index declares; an attach or detach in the path-indexed tree adds one strongly consistent edge query per declared edge label prefix when the child has edges |
 | `update_edge` | 1 transaction, no read |
 | `logic::edges` | 1 query (all pages) |
@@ -634,7 +634,7 @@ Write amplification:
 
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
 - **Tree depth.** A closure tree holds a vertex at most 96 levels below its root (one transaction of at most 100 operations). A path-indexed tree is limited by its 1,024-byte path instead (`PathTooLong`): 27 bytes a level (a ULID led by its length), so about 37 levels; levels attached before ULIDs took 2 to 14 bytes and leave more room below them.
-- **Transaction size.** One `update_vertex` with many indexed keys can exceed 100 operations (`TransactionTooLarge`), and there are no cascading deletes: a vertex with edges cannot be deleted until they are removed.
+- **Transaction size.** A vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. There are no cascading deletes: a vertex with edges cannot be deleted until they are removed.
 - **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one ancestor (closure tree) or of one partition head (path index), and all children of one parent are each one partition. A popular value or a big hub can throttle: attaching 1,200 leaves under one hub throttled a new table.
