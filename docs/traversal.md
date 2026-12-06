@@ -19,7 +19,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
   - `query_edges_fn` (`Fn(Key)`): every hop. Adapter: `dynamodb::query_edges`.
   - `get_vertices_fn` (`Fn(Vec<Key>)`): batch vertex reads, at most 100 keys. Adapter: `dynamodb::get_vertices` with `Read::Eventual` (every adapter read takes a `Read`; the handle's queries read eventually).
   - `get_edges_fn` (`Fn(Vec<Key>)`): batch edge item reads for hops by key, at most 100 distinct keys, returning the items that exist. Adapter: `dynamodb::get_edges`.
-  - `query_prefix_fn` (`Fn(Key)`): the equality-index start and each `descendants` query. Adapter: `dynamodb::query_prefix`.
+  - `query_prefix_fn` (`Fn(Key)`): the equality-index start. Adapter: `dynamodb::query_prefix`.
   - `query_range_fn` (`FnOnce(KeyRange)`): the range-index start only. Adapter: `dynamodb::query_range`.
 - A hop queries each distinct vertex once per direction (and per label for `Labels::any_of`), however many traversers sit there. A query follows all pages.
 - Vertices are read through a per-run cache: each vertex at most once per run, in batches of up to 100 distinct ids, never an empty batch.
@@ -67,7 +67,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 | `limit(n)` | both | the first n traversers | none |
 | `order(key, Order::Asc \| Order::Desc)` | both, not in a body | stable sort by the property; traversers lacking it dropped | vertex: batch read; edge: none |
 | `ancestors(tree)` | vertex | each ancestor in a declared tree | the start vertices' batch read only |
-| `descendants(tree, label)` | vertex | each descendant, of one vertex label or any | closure tree: one closure query per distinct vertex, however deep; no vertex read. Path-indexed tree: the starts' batch read and, beside it, one index query per distinct vertex, which is the answer for a vertex at the partition depth; below that depth one more query, above it one per level down to that depth and one per partition. The vertices found come with label and properties |
+| `descendants(tree, label)` | vertex | each descendant, of one vertex label or any | the starts' batch read and, beside it, one index query per distinct vertex, which is the answer for a vertex at the partition depth; below that depth one more query, above it one per level down to that depth and one per partition. The vertices found come with label and properties |
 | `children(tree, label)` | vertex | each child in the path-indexed tree, of one vertex label or any; `NotPathIndexed` for another tree | one index query per distinct vertex; the children come with label and properties |
 | `subtree_out_e(tree, label)` | vertex -> edge | the out-edges of `label` from the vertex and each of its descendants in the path-indexed tree, with their properties; `label` must be in its `edge_labels` (`NotEdgeIndexed`), the tree indexed by path (`NotPathIndexed`). A root's own edges are not indexed | as `descendants` in the path-indexed tree, on the `labels` GSI: for a vertex at the partition depth the starts' batch read and, beside it, one query; below it one more query; above it one query per level down to it and one per partition |
 | `nearest(tree, sub)` | vertex | the vertex itself if `sub` yields something from it, else its nearest ancestor that does; dropped if none | the starts' batch read, then `sub` once over all distinct candidates |
@@ -111,7 +111,7 @@ Every repeat has a bound, so there is no unbounded walk. `repeat(body)` returns 
 
 ### Tree steps
 
-`ancestors`, `descendants`, `children`, `subtree_out_e` and `nearest` need a tree declared when the edges were written (see the README). In the tree the handle's `path_index` names, `descendants` and `children` read its GSIs: eventually consistent, and a vertex they find is not read again for its label or properties, only for its ancestors if `ancestors` or `nearest` follows. With the core, call `Traversal::indexed` with the same `PathIndex` before a terminal; without it `descendants` reads closure items, which that tree has none of. They take a tree name; an undeclared or misspelled name finds nothing. They jump, so paths record only the vertex reached (`nearest` adds nothing when it stays on the traverser's own vertex). Each traverser gets its own nearest.
+`ancestors`, `descendants`, `children`, `subtree_out_e` and `nearest` need a tree declared when the edges were written (see the README). In a declared tree `descendants` and `children` read its GSIs: eventually consistent, and a vertex they find is not read again for its label or properties, only for its ancestors if `ancestors` or `nearest` follows. With the core, call `Traversal::indexed` with the same `Trees` before a terminal; without it `descendants` finds nothing and `children` is refused. They take a tree name; an undeclared or misspelled name finds nothing. They jump, so paths record only the vertex reached (`nearest` adds nothing when it stays on the traverser's own vertex). Each traverser gets its own nearest.
 
 ## Terminals
 
