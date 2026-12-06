@@ -1763,34 +1763,8 @@ where
                 }
                 joined(found)
             }
-            (Step::Where(sub), frontier) => {
-                sifted(
-                    sub,
-                    true,
-                    frontier,
-                    query_edges_fn,
-                    get_vertices_fn,
-                    get_edges_fn,
-                    query_prefix_fn,
-                    query_index_fn,
-                    cache,
-                )
-                .await?
-            }
-            (Step::Not(sub), frontier) => {
-                sifted(
-                    sub,
-                    false,
-                    frontier,
-                    query_edges_fn,
-                    get_vertices_fn,
-                    get_edges_fn,
-                    query_prefix_fn,
-                    query_index_fn,
-                    cache,
-                )
-                .await?
-            }
+            (Step::Where(sub), frontier) => self.sifted(sub, true, frontier, cache).await?,
+            (Step::Not(sub), frontier) => self.sifted(sub, false, frontier, cache).await?,
             (Step::Order(key, order), Vertices(ids)) => {
                 load(cache, ids.iter().map(|(id, _)| id), get_vertices_fn).await?;
                 let value = |(id, _): &(VertexId, Path)| {
@@ -1824,17 +1798,7 @@ where
                     .collect();
                 let candidates = distinct(chains.iter().flatten()).into_iter();
                 let candidates = Vertices(candidates.map(|id| (id.clone(), None)).collect());
-                let passed = sifted(
-                    sub,
-                    true,
-                    candidates,
-                    query_edges_fn,
-                    get_vertices_fn,
-                    get_edges_fn,
-                    query_prefix_fn,
-                    query_index_fn,
-                    cache,
-                );
+                let passed = self.sifted(sub, true, candidates, cache);
                 let passed: HashSet<VertexId> = (Box::pin(passed).await?.vertices().into_iter())
                     .map(|(id, _)| id)
                     .collect();
@@ -1955,6 +1919,64 @@ where
             (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
         })
     }
+
+    /// The traversers for which `sub`, started from their element, yields something (`wanted`)
+    /// or nothing (not `wanted`). One sub-traverser per distinct element (an edge with the
+    /// direction it was reached in), its index as the origin of its path; all of them go through
+    /// `sub` step by step, so an element whose sub-traversers are gone is decided and costs no
+    /// further call.
+    async fn sifted(
+        &self,
+        sub: &[Step],
+        wanted: bool,
+        frontier: Frontier,
+        cache: &mut Cache,
+    ) -> Result<Frontier, GraphError> {
+        let (origins, firsts) = match &frontier {
+            Frontier::Vertices(ids) => numbered(ids.iter().map(|(id, _)| id)),
+            Frontier::Edges(edges) => {
+                numbered(edges.iter().map(|((e, from), _)| (&e.edge, *from as usize)))
+            }
+        };
+        let heads = match &frontier {
+            Frontier::Vertices(ids) => Frontier::Vertices(
+                (firsts.iter().enumerate())
+                    .map(|(i, &at)| {
+                        (
+                            ids[at].0.clone(),
+                            rooted(Element::Vertex(ids[at].0.clone()), i),
+                        )
+                    })
+                    .collect(),
+            ),
+            Frontier::Edges(edges) => Frontier::Edges(
+                (firsts.iter().enumerate())
+                    .map(|(i, &at)| {
+                        let edge = edges[at].0.clone();
+                        let path = rooted(Element::Edge(edge.0.edge.clone()), i);
+                        (edge, path)
+                    })
+                    .collect(),
+            ),
+        };
+        let mut reached = heads;
+        for step in sub {
+            if reached.is_empty() {
+                break;
+            }
+            reached = Box::pin(self.apply(step, reached, cache)).await?;
+        }
+        let reached: HashSet<usize> = reached.origins();
+        let mut keep = origins.into_iter().map(|o| reached.contains(&o) == wanted);
+        Ok(match frontier {
+            Frontier::Vertices(ids) => {
+                Frontier::Vertices(ids.into_iter().filter(|_| keep.next().unwrap()).collect())
+            }
+            Frontier::Edges(edges) => {
+                Frontier::Edges(edges.into_iter().filter(|_| keep.next().unwrap()).collect())
+            }
+        })
+    }
 }
 
 /// The traversers of all `parts`, which are of one kind unless empty.
@@ -1984,88 +2006,6 @@ fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usiz
         })
         .collect();
     (numbers, firsts)
-}
-
-/// The traversers for which `sub`, started from their element, yields something (`wanted`)
-/// or nothing (not `wanted`). One sub-traverser per distinct element (an edge with the
-/// direction it was reached in), its index as the origin of its path; all of them go through
-/// `sub` step by step, so an element whose sub-traversers are gone is decided and costs no
-/// further call.
-#[allow(clippy::too_many_arguments)]
-async fn sifted<E, EF, G, GF, B, BF, Q, QF, X, XF>(
-    sub: &[Step],
-    wanted: bool,
-    frontier: Frontier,
-    query_edges_fn: &E,
-    get_vertices_fn: &G,
-    get_edges_fn: &B,
-    query_prefix_fn: &Q,
-    query_index_fn: &X,
-    cache: &mut Cache,
-) -> Result<Frontier, GraphError>
-where
-    E: Fn(Key) -> EF,
-    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    G: Fn(Vec<Key>) -> GF,
-    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
-    B: Fn(Vec<Key>) -> BF,
-    BF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
-    Q: Fn(Key) -> QF,
-    QF: Future<Output = Result<Vec<Key>, StoreError>>,
-    X: Fn(IndexQuery) -> XF,
-    XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-{
-    let stores = Stores {
-        query_edges_fn,
-        get_vertices_fn,
-        get_edges_fn,
-        query_prefix_fn,
-        query_index_fn,
-    };
-    let (origins, firsts) = match &frontier {
-        Frontier::Vertices(ids) => numbered(ids.iter().map(|(id, _)| id)),
-        Frontier::Edges(edges) => {
-            numbered(edges.iter().map(|((e, from), _)| (&e.edge, *from as usize)))
-        }
-    };
-    let heads = match &frontier {
-        Frontier::Vertices(ids) => Frontier::Vertices(
-            (firsts.iter().enumerate())
-                .map(|(i, &at)| {
-                    (
-                        ids[at].0.clone(),
-                        rooted(Element::Vertex(ids[at].0.clone()), i),
-                    )
-                })
-                .collect(),
-        ),
-        Frontier::Edges(edges) => Frontier::Edges(
-            (firsts.iter().enumerate())
-                .map(|(i, &at)| {
-                    let edge = edges[at].0.clone();
-                    let path = rooted(Element::Edge(edge.0.edge.clone()), i);
-                    (edge, path)
-                })
-                .collect(),
-        ),
-    };
-    let mut reached = heads;
-    for step in sub {
-        if reached.is_empty() {
-            break;
-        }
-        reached = Box::pin(stores.apply(step, reached, cache)).await?;
-    }
-    let reached: HashSet<usize> = reached.origins();
-    let mut keep = origins.into_iter().map(|o| reached.contains(&o) == wanted);
-    Ok(match frontier {
-        Frontier::Vertices(ids) => {
-            Frontier::Vertices(ids.into_iter().filter(|_| keep.next().unwrap()).collect())
-        }
-        Frontier::Edges(edges) => {
-            Frontier::Edges(edges.into_iter().filter(|_| keep.next().unwrap()).collect())
-        }
-    })
 }
 
 /// A repeat stage: the body applied round after round to `start`, as `repeat` says.
