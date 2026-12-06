@@ -108,7 +108,7 @@ enum Step {
     /// [`Step::Descendants`] in the path-indexed tree, with its partition depth.
     PathDescendants(usize, TreeName, Option<Label>),
     /// [`Step::Children`] in the path-indexed tree.
-    PathChildren(Option<Label>),
+    PathChildren(TreeName, Option<Label>),
     /// From each vertex to the out-edges of the label from it and from its descendants in the
     /// tree. Only the path-indexed tree answers it, as [`Step::PathOutE`].
     SubtreeOutE(TreeName, Label),
@@ -125,7 +125,7 @@ fn steps_indexed(steps: Vec<Step>, index: &PathIndex) -> Vec<Step> {
             Step::Descendants(tree, label) if tree == index.tree => {
                 Step::PathDescendants(index.partition_depth, tree, label)
             }
-            Step::Children(tree, label) if tree == index.tree => Step::PathChildren(label),
+            Step::Children(tree, label) if tree == index.tree => Step::PathChildren(tree, label),
             Step::SubtreeOutE(tree, label) if tree == index.tree => {
                 let declared = index.edge_labels.contains(&label);
                 Step::PathOutE(index.partition_depth, tree, label, declared)
@@ -1184,11 +1184,16 @@ where
     Ok(())
 }
 
-/// The query of the whole partition `head` heads, of `label` or any, under `prefix`.
-fn partition_query(head: &VertexId, label: Option<&Label>, prefix: &str) -> IndexQuery {
+/// The query of the whole partition `head` heads in `tree`, of `label` or any, under `prefix`.
+fn partition_query(
+    tree: &TreeName,
+    head: &VertexId,
+    label: Option<&Label>,
+    prefix: &str,
+) -> IndexQuery {
     let (index, partition) = match label {
-        Some(l) => (TreeIndex::Labels, label_partition(head, l)),
-        None => (TreeIndex::Subtree, subtree_partition(head)),
+        Some(l) => (TreeIndex::Labels, label_partition(tree, head, l)),
+        None => (TreeIndex::Subtree, subtree_partition(tree, head)),
     };
     IndexQuery {
         index,
@@ -1200,6 +1205,7 @@ fn partition_query(head: &VertexId, label: Option<&Label>, prefix: &str) -> Inde
 /// The vertices the children index holds down to `levels` levels below `start`, a level at a
 /// time: each level's vertices with their ids.
 async fn levels_below<X, XF>(
+    tree: &TreeName,
     start: &VertexId,
     levels: usize,
     query_index_fn: &X,
@@ -1214,7 +1220,7 @@ where
         let children = bounded(level, |parent| async move {
             let query = IndexQuery {
                 index: TreeIndex::Children,
-                partition: children_partition(&parent),
+                partition: children_partition(tree, &parent),
                 prefix: String::new(),
             };
             query_index_fn(query).await.map_err(storage)
@@ -1232,6 +1238,7 @@ where
 /// the children index is followed down `levels` levels, and the partition each vertex there
 /// heads is read whole.
 async fn below<X, XF>(
+    tree: &TreeName,
     start: &VertexId,
     levels: usize,
     label: Option<&Label>,
@@ -1241,7 +1248,7 @@ where
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
-    let mut levels = levels_below(start, levels, query_index_fn).await?;
+    let mut levels = levels_below(tree, start, levels, query_index_fn).await?;
     // Each vertex of the last level heads a partition, which holds it too.
     let heads = levels
         .pop()
@@ -1249,7 +1256,7 @@ where
         .into_iter()
         .map(|(id, _)| id);
     let whole = bounded(heads.collect(), |head| async move {
-        let query = partition_query(&head, label, "");
+        let query = partition_query(tree, &head, label, "");
         query_index_fn(query).await.map_err(storage)
     });
     let wanted = |c: &IndexItem| label.is_none_or(|l| Some(l.as_str()) == c.label.as_deref());
@@ -1277,11 +1284,11 @@ fn places<'a>(
         .collect()
 }
 
-/// The query of the out-edges of `label` in the partition `head` heads, under `prefix`.
-fn edge_query(head: &VertexId, label: &Label, prefix: &str) -> IndexQuery {
+/// The query of the out-edges of `label` in the partition `head` heads in `tree`, under `prefix`.
+fn edge_query(tree: &TreeName, head: &VertexId, label: &Label, prefix: &str) -> IndexQuery {
     IndexQuery {
         index: TreeIndex::Edges,
-        partition: edge_partition(head, label),
+        partition: edge_partition(tree, head, label),
         prefix: prefix.to_owned(),
     }
 }
@@ -1309,7 +1316,7 @@ where
     let query = async |query| query_index_fn(query).await.map_err(storage);
     let starts = distinct(frontier.iter().map(|(id, _)| id));
     let guessed = bounded(starts, |start| async move {
-        Ok::<_, GraphError>((start, query(edge_query(start, label, "")).await?))
+        Ok::<_, GraphError>((start, query(edge_query(tree, start, label, "")).await?))
     });
     let placed = load_placed(cache, frontier.iter().map(|(id, _)| id), get_vertices_fn);
     let (guessed, ()) = futures_util::future::try_join(guessed, placed).await?;
@@ -1327,14 +1334,14 @@ where
             // Below the partition depth: the part of its head's partition under its path.
             std::cmp::Ordering::Greater => {
                 let path = (path.as_ref()).ok_or(GraphError::CorruptVertex(start.clone()))?;
-                found = query(edge_query(&above[depth], label, path.as_str())).await?;
+                found = query(edge_query(tree, &above[depth], label, path.as_str())).await?;
             }
             // Above it: each vertex down to the depth heads a partition of its own.
             std::cmp::Ordering::Less => {
-                let levels = levels_below(start, depth - above.len(), query_index_fn).await?;
+                let levels = levels_below(tree, start, depth - above.len(), query_index_fn).await?;
                 let heads = levels.into_iter().flatten().map(|(id, _)| id).collect();
                 let more = bounded(heads, |head| async move {
-                    query(edge_query(&head, label, "")).await
+                    query(edge_query(tree, &head, label, "")).await
                 });
                 found.extend(more.await?.into_iter().flatten());
             }
@@ -1809,7 +1816,7 @@ where
                 // read of the starts, which tells whether it was the right guess.
                 let starts = distinct(ids.iter().map(|(id, _)| id));
                 let guessed = bounded(starts, |start| async move {
-                    let query = partition_query(start, label, "");
+                    let query = partition_query(tree, start, label, "");
                     let found = query_index_fn(query).await.map_err(storage)?;
                     Ok::<_, GraphError>((start, found))
                 });
@@ -1830,11 +1837,11 @@ where
                             let path = path
                                 .as_ref()
                                 .ok_or(GraphError::CorruptVertex(start.clone()))?;
-                            let query = partition_query(&above[depth], label, path.as_str());
+                            let query = partition_query(tree, &above[depth], label, path.as_str());
                             query_index_fn(query).await.map_err(storage)?
                         }
                         std::cmp::Ordering::Less => {
-                            below(start, depth - above.len(), label, query_index_fn).await?
+                            below(tree, start, depth - above.len(), label, query_index_fn).await?
                         }
                     };
                     found.retain(|item| Some(&item.path) != path.as_ref());
@@ -1842,12 +1849,12 @@ where
                 });
                 Vertices(found.await?)
             }
-            (Step::PathChildren(label), Vertices(ids)) => {
+            (Step::PathChildren(tree, label), Vertices(ids)) => {
                 let label = label.as_ref();
                 let found = from_index(&ids, cache, |parent| async move {
                     let query = IndexQuery {
                         index: TreeIndex::Children,
-                        partition: children_partition(parent),
+                        partition: children_partition(tree, parent),
                         prefix: children_prefix(label),
                     };
                     query_index_fn(query).await.map_err(storage)

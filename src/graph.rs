@@ -1350,11 +1350,23 @@ mod tests {
             .map(str::to_owned)
         };
         assert_eq!(a.keys, None);
-        assert_eq!(keys(&b), [&path(&[0]), "S#b", "L#b#node", "K#a", "node#b"]);
-        assert_eq!(keys(&c), [&path(&[1]), "S#c", "L#c#node", "K#a", "node#c"]);
+        assert_eq!(
+            keys(&b),
+            [&path(&[0]), "S#org#b", "L#org#b#node", "K#org#a", "node#b"]
+        );
+        assert_eq!(
+            keys(&c),
+            [&path(&[1]), "S#org#c", "L#org#c#node", "K#org#a", "node#c"]
+        );
         assert_eq!(
             keys(&d),
-            [&path(&[0, 2]), "S#b", "L#b#node", "K#b", "node#d"]
+            [
+                &path(&[0, 2]),
+                "S#org#b",
+                "L#org#b#node",
+                "K#org#b",
+                "node#d"
+            ]
         );
         let closure = crate::keys::closure_prefix(&TreeName::parse("org").unwrap(), &v("a"), None);
         assert_eq!((g.storage.query_prefix)(closure).await, Ok(Vec::new()));
@@ -1375,10 +1387,13 @@ mod tests {
             (x.path.as_str(), y.path.as_str()),
             (&path(&[0])[..], &path(&[1])[..])
         );
-        assert_eq!((x.subtree.as_str(), y.subtree.as_str()), ("S#r1", "S#r2"));
+        assert_eq!(
+            (x.subtree.as_str(), y.subtree.as_str()),
+            ("S#org#r1", "S#org#r2")
+        );
         assert_eq!(
             (x.labels.as_str(), y.labels.as_str()),
-            ("L#r1#node", "L#r2#node")
+            ("L#org#r1#node", "L#org#r2#node")
         );
     }
 
@@ -2581,7 +2596,7 @@ mod tests {
         assert_eq!(removed.await, Ok(()));
         assert_eq!(from_a().await, all[1..]);
         let set = EdgeIndexKeys {
-            labels: "E#a#weight".to_owned(),
+            labels: "E#org#a#weight".to_owned(),
             path: TreePath::parse(&path(&[0])).unwrap(),
         };
         let back = (g.storage.reindex_edges)(write(keys, vec![(out("m1"), Some(set))]));

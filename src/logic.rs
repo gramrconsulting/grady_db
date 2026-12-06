@@ -734,9 +734,9 @@ fn indexed_edge(
 /// `edge`'s keys in the labels index, its source having `keys`.
 fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, GraphError> {
     let corrupt = || GraphError::CorruptVertex(edge.source.clone());
-    let head = head_of_subtree(&keys.subtree).ok_or_else(corrupt)?;
+    let (tree, head) = head_of_subtree(&keys.subtree).ok_or_else(corrupt)?;
     Ok(EdgeIndexKeys {
-        labels: edge_partition(&head, &edge.label),
+        labels: edge_partition(&tree, &head, &edge.label),
         path: keys.path.clone(),
     })
 }
@@ -834,9 +834,9 @@ fn indexed(
         above: parent_path.cloned(),
         keys: IndexKeys {
             path,
-            subtree: subtree_partition(head),
-            labels: label_partition(head, label),
-            children: children_partition(above),
+            subtree: subtree_partition(&index.tree, head),
+            labels: label_partition(&index.tree, head, label),
+            children: children_partition(&index.tree, above),
             sibling: children_sort(label, child),
         },
     })

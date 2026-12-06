@@ -75,14 +75,14 @@ One declared tree of a table may be indexed by path (`PathIndex`) instead of clo
 | Attribute | Value | Present |
 |---|---|---|
 | `tpth` | one component per level below the root: a ULID given at the attach, its 26 lower-case Crockford digits led by their count in base 36, `q` (27 bytes) | while it has a parent |
-| `sbtr` | `S#<head>`: the id of its ancestor `partition_depth` levels below the root, or its own id at or above that depth | while it has a parent |
-| `lblx` | `L#<head>#<label>` | while it has a parent |
-| `prnt` | `K#<parent>` | while it has a parent |
+| `sbtr` | `S#<tree>#<head>`: the id of its ancestor `partition_depth` levels below the root, or its own id at or above that depth | while it has a parent |
+| `lblx` | `L#<tree>#<head>#<label>` | while it has a parent |
+| `prnt` | `K#<tree>#<parent>` | while it has a parent |
 | `chld` | `<label>#<id>` | while it has a parent |
 
 - Each component is led by its length, so no component is a prefix of another and a path starts with exactly its ancestors' paths. A ULID is unique, so a path never names two vertices, a detached child's included.
 - Paths written before ULIDs have ordinal components (the child's ordinal in base 36 led by its digit count: `0` is `10`) and stay valid: new children under them get ULID components, and an old component never equals a new one (2 to 14 bytes against 27). Such parents may still carry a `#nxt` (N) counter; it is ignored and left as it is.
-- A vertex `partition_depth` levels below a root heads a partition: it and everything under it share `sbtr` (and `lblx` per label). A vertex above that depth has a partition of its own. The key holds the head's id, so a read from a head needs no path, and two roots never share a partition.
+- A vertex `partition_depth` levels below a root heads a partition: it and everything under it share `sbtr` (and `lblx` per label). A vertex above that depth has a partition of its own. The key holds the tree name (which holds no `#`) and the head's escaped id, so a read from a head needs no path, and neither two roots nor two trees share a partition.
 
 The table must have three GSIs, each with string keys and projecting every attribute (`ALL`), as each property is an attribute of its own:
 
@@ -100,7 +100,7 @@ Every write to an attached vertex item rewrites its three index entries, as ever
 
 | Attribute | Value |
 |---|---|
-| `lblx` | `E#<head>#<edge label>`: the source's partition head (the id in its `sbtr`), escaped |
+| `lblx` | `E#<tree>#<head>#<edge label>`: the source's tree and partition head (as in its `sbtr`), the head escaped |
 | `tpth` | the source's `tpth` |
 
 - The item lands in the `labels` GSI, sorted by its source's path: the edges of one label from a partition are one query, from a vertex below the head `begins_with(tpth, <its path>)`, which includes the vertex's own. A vertex's `lblx` starts with `L`, an edge's with `E`, so the two never share a partition.
@@ -162,7 +162,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 | a range index start | Query `pk = R#...` with `BETWEEN`, `>=` or `<=` on `sk`, all pages |
 | a tree's descendants | Query `pk = T#<tree>#<ancestor>`, with `begins_with(sk, <label>#)` for one label, all pages |
 | descendants and children in the path-indexed tree | Query on the `subtree`, `labels` or `children` GSI, all pages; eventually consistent only (a GSI has no consistent read) |
-| declared out-edges of a subtree (`subtree_out_e`) | Query on the `labels` GSI, `lblx = E#<head>#<label>`, with `begins_with(tpth, ...)` below the head, all pages; eventually consistent only |
+| declared out-edges of a subtree (`subtree_out_e`) | Query on the `labels` GSI, `lblx = E#<tree>#<head>#<label>`, with `begins_with(tpth, ...)` below the head, all pages; eventually consistent only |
 | a child's declared out-edges before its attach or detach, or a vertex's in `reindex_out_edges` | Query `pk = V#<child> AND begins_with(sk, O#<label>#)`, strongly consistent, all pages |
 
 Every adapter read takes a `keys::Read`: `Strong` sets `ConsistentRead` and costs twice the read units of `Eventual`. The handle reads strongly only where a write is computed from the read.

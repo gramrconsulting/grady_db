@@ -657,31 +657,41 @@ impl TreePath {
     }
 }
 
-/// The partition of the subtree index that `head` heads: a vertex at the partition depth below
-/// its root with everything under it, or a vertex above that depth alone.
-pub fn subtree_partition(head: &VertexId) -> String {
-    format!("S{SEP}{}", escape(head.as_str()))
+// A tree name holds no separator and the vertex id is escaped, so the pair is recoverable.
+fn tree_partition(kind: char, tree: &TreeName, vertex: &VertexId) -> String {
+    format!(
+        "{kind}{SEP}{}{SEP}{}",
+        tree.as_str(),
+        escape(vertex.as_str())
+    )
+}
+
+/// The partition of the subtree index of `tree` that `head` heads: a vertex at the partition
+/// depth below its root with everything under it, or a vertex above that depth alone.
+pub fn subtree_partition(tree: &TreeName, head: &VertexId) -> String {
+    tree_partition('S', tree, head)
 }
 
 /// The partition of the label index: the subtree partition's vertices of one label.
-pub fn label_partition(head: &VertexId, label: &Label) -> String {
-    format!("L{SEP}{}{SEP}{}", escape(head.as_str()), label.as_str())
+pub fn label_partition(tree: &TreeName, head: &VertexId, label: &Label) -> String {
+    format!("{}{SEP}{}", tree_partition('L', tree, head), label.as_str())
 }
 
 /// The partition of the label index holding the out-edges of `label` from the vertices of the
 /// subtree partition `head` heads. Its `E` cannot meet a vertex's `L` partition.
-pub fn edge_partition(head: &VertexId, label: &Label) -> String {
-    format!("E{SEP}{}{SEP}{}", escape(head.as_str()), label.as_str())
+pub fn edge_partition(tree: &TreeName, head: &VertexId, label: &Label) -> String {
+    format!("{}{SEP}{}", tree_partition('E', tree, head), label.as_str())
 }
 
-/// The head of a subtree partition: its key less `S#`; `None` if it is not one.
-pub fn head_of_subtree(partition: &str) -> Option<VertexId> {
-    id_of(partition.strip_prefix("S#")?)
+/// The tree and head of a subtree partition; `None` if it is not one.
+pub fn head_of_subtree(partition: &str) -> Option<(TreeName, VertexId)> {
+    let (tree, head) = partition.strip_prefix("S#")?.split_once(SEP)?;
+    Some((TreeName::parse(tree).ok()?, id_of(head)?))
 }
 
-/// The partition of the children index holding `parent`'s children.
-pub fn children_partition(parent: &VertexId) -> String {
-    format!("K{SEP}{}", escape(parent.as_str()))
+/// The partition of the children index of `tree` holding `parent`'s children.
+pub fn children_partition(tree: &TreeName, parent: &VertexId) -> String {
+    tree_partition('K', tree, parent)
 }
 
 /// A child's sort key in the children index; the trailing separator of a label prefix stops
@@ -1145,20 +1155,63 @@ mod tests {
     }
 
     /// Given two heads, one with a separator in its id
-    /// Then each has its own subtree partition and one per label.
+    /// Then each has its own subtree partition and one per label, named by the tree.
     #[test]
-    fn tree_index_partitions_are_keyed_by_their_head() {
+    fn tree_index_partitions_are_keyed_by_their_tree_and_head() {
         let v = |id| VertexId::parse(id).unwrap();
         let (a, b) = (v("acme"), v("HN0#root"));
-        let label = Label::parse("site").unwrap();
-        assert_eq!(subtree_partition(&a), "S#acme");
-        assert_eq!(subtree_partition(&b), "S#HN0%23root");
-        assert_eq!(label_partition(&a, &label), "L#acme#site");
-        assert_eq!(children_partition(&b), "K#HN0%23root");
+        let (tree, label) = (
+            TreeName::parse("loc").unwrap(),
+            Label::parse("site").unwrap(),
+        );
+        assert_eq!(subtree_partition(&tree, &a), "S#loc#acme");
+        assert_eq!(subtree_partition(&tree, &b), "S#loc#HN0%23root");
+        assert_eq!(label_partition(&tree, &a, &label), "L#loc#acme#site");
+        assert_eq!(children_partition(&tree, &b), "K#loc#HN0%23root");
         assert_eq!(children_sort(&label, &b), "site#HN0%23root");
-        assert_eq!(edge_partition(&b, &label), "E#HN0%23root#site");
-        assert_eq!(head_of_subtree(&subtree_partition(&b)), Some(b));
-        assert_eq!(head_of_subtree("L#acme#site"), None);
+        assert_eq!(edge_partition(&tree, &b, &label), "E#loc#HN0%23root#site");
+        assert_eq!(
+            head_of_subtree(&subtree_partition(&tree, &b)),
+            Some((tree, b))
+        );
+        assert_eq!(head_of_subtree("L#loc#acme#site"), None);
+        assert_eq!(head_of_subtree("S#acme"), None);
+    }
+
+    /// Given a tree `a` with head `b#c` and a tree `a#b` with head `c` (refused, as a tree
+    /// name holds no separator)
+    /// Then no two (tree, head) pairs share a partition, as the head's separator is escaped.
+    #[test]
+    fn tree_index_partitions_of_different_trees_and_heads_differ() {
+        let (t, v) = (
+            |s| TreeName::parse(s).unwrap(),
+            |s| VertexId::parse(s).unwrap(),
+        );
+        assert!(TreeName::parse("a#b").is_err());
+        let pairs = [
+            (t("a"), v("b#c")),
+            (t("a"), v("b")),
+            (t("ab"), v("c")),
+            (t("a"), v("bc")),
+        ];
+        let label = Label::parse("x").unwrap();
+        let mut keys: Vec<String> = (pairs.iter())
+            .flat_map(|(tree, head)| {
+                [
+                    subtree_partition(tree, head),
+                    label_partition(tree, head, &label),
+                    edge_partition(tree, head, &label),
+                    children_partition(tree, head),
+                ]
+            })
+            .collect();
+        for (tree, head) in &pairs {
+            let parsed = head_of_subtree(&subtree_partition(tree, head));
+            assert_eq!(parsed, Some((tree.clone(), head.clone())));
+        }
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 4 * pairs.len());
     }
 
     /// Given descendants of one label at depths 96, 10, 2 and 1, with ids running against

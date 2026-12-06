@@ -2362,9 +2362,9 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         keys(position(&client, &table, "north").await),
         [
             north.clone(),
-            format!("S#{}", id("north")),
-            format!("L#{}#site", id("north")),
-            format!("K#{acme}"),
+            format!("S#org#{}", id("north")),
+            format!("L#org#{}#site", id("north")),
+            format!("K#org#{acme}"),
             format!("site#{}", id("north"))
         ]
     );
@@ -2372,9 +2372,9 @@ async fn a_path_tree_keeps_its_index_keys_on_the_vertex_items() {
         keys(position(&client, &table, "hall").await),
         [
             hall,
-            format!("S#{}", id("north")),
-            format!("L#{}#building", id("north")),
-            format!("K#{}", id("north")),
+            format!("S#org#{}", id("north")),
+            format!("L#org#{}#building", id("north")),
+            format!("K#org#{}", id("north")),
             format!("building#{}", id("hall"))
         ]
     );
@@ -2635,7 +2635,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     );
     let feeds = IndexQuery {
         index: TreeIndex::Edges,
-        partition: edge_partition(&v("north"), &Label::parse("feeds").unwrap()),
+        partition: edge_partition(&org(), &v("north"), &Label::parse("feeds").unwrap()),
         prefix: String::new(),
     };
     assert_eq!(query_index(&client, &table, feeds).await, Ok(Vec::new()));
@@ -3002,7 +3002,7 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
     };
     let north = path_under(&client, &table, "north", "").await;
     let indexed = (
-        Some(format!("E#{}#weight", ns("north"))),
+        Some(format!("E#org#{}#weight", ns("north"))),
         Some(north.clone()),
     );
     let reindex = async |w: EdgeReindex| loop {
@@ -3030,7 +3030,7 @@ async fn the_edge_reindex_port_writes_only_for_an_unmoved_source_in_dynamodb() {
         (None, None)
     );
     let set = EdgeIndexKeys {
-        labels: format!("E#{}#weight", ns("north")),
+        labels: format!("E#org#{}#weight", ns("north")),
         path: TreePath::parse(&north).unwrap(),
     };
     let back = reindex(write(keys, vec![(out("zeta"), Some(set))])).await;
@@ -3128,7 +3128,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
     assert_eq!(writes.take(), [99, 55]);
     let north = path_of(&client, &table, "north").await;
     let indexed = (
-        Some(format!("E#{}#weight", ns("north"))),
+        Some(format!("E#org#{}#weight", ns("north"))),
         Some(path_under(&client, &table, "z", &north).await),
     );
     let found = fan_index(&client, &table, sensors()).await;
@@ -3197,7 +3197,7 @@ async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
     let left = || sensors().filter(|s| ns(s) != gone);
     let at = |path: &str| {
         (
-            Some(format!("E#{}#weight", ns("north"))),
+            Some(format!("E#org#{}#weight", ns("north"))),
             Some(path.to_owned()),
         )
     };
