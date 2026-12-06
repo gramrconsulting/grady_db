@@ -244,7 +244,7 @@ When some edges form a hierarchy (site, building, meter, sensor), declare them a
 | Descendants | one query for the ids, then the vertices in batches of 100 | one query with the vertices' labels and properties |
 | Children | a hop over the tree edges, then the vertices | `children`: one query with labels and properties |
 | Consistency of those reads | can be strongly consistent | eventually consistent only (GSIs) |
-| Attach | 4 + depth operations, at most 96 levels | 4 operations at any depth |
+| Attach | 4 + depth operations, at most 96 levels | 4 operations at any depth, at most about 37 levels (the 1,024-byte path) |
 | Load cost, 100,000 vertices* | 23.9 write units a vertex | 12.0 write units a vertex |
 | Subtree of 30,000 vertices* | 15,155 read units, 303 requests | 431 read units, 17 requests |
 | A property write | 2 write units | 5 (the three index entries) |
