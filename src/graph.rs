@@ -9,8 +9,8 @@ use futures_util::future::BoxFuture;
 use typed_builder::TypedBuilder;
 
 use crate::domain::{
-    Edge, EdgeWithProperties, Float, Indexes, Label, Labels, Order, ParseError, PathIndexes,
-    Predicate, Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
+    Edge, EdgeWithProperties, Float, Indexes, Label, Labels, Order, ParseError, Predicate,
+    Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange,
@@ -226,9 +226,6 @@ pub struct Graph {
     indexes: Indexes,
     #[builder(default)]
     trees: Trees,
-    // shortcut: every declared tree as a PathIndex, until logic takes the trees alone.
-    #[builder(setter(skip), default = PathIndexes::from(&trees))]
-    path_index: PathIndexes,
 }
 
 impl Graph {
@@ -305,7 +302,7 @@ impl Graph {
             |k| (self.storage.get_vertex)((k, Read::Strong)),
             |w| (self.storage.update_vertex)(w),
         );
-        logic::update_vertex(&id, &changes, &self.indexes, &self.path_index, get, update).await
+        logic::update_vertex(&id, &changes, &self.indexes, &self.trees, get, update).await
     }
 
     /// Deletes a vertex without edges, as [`logic::delete_vertex`] with the declared indexes.
@@ -335,19 +332,8 @@ impl Graph {
             |w| (self.storage.put_edge)(w),
             |w| (self.storage.reindex_edges)(w),
         );
-        let (trees, index, ulid) = (&self.trees, &self.path_index, &self.storage.ulid);
-        logic::add_edge_indexed(
-            &edge,
-            &properties,
-            trees,
-            index,
-            get,
-            edges,
-            put,
-            reindex,
-            ulid,
-        )
-        .await
+        let (trees, ulid) = (&self.trees, &self.storage.ulid);
+        logic::add_edge_indexed(&edge, &properties, trees, get, edges, put, reindex, ulid).await
     }
 
     /// Sets (`Some`) or removes (`None`) edge properties, as [`logic::update_edge`].
@@ -378,23 +364,22 @@ impl Graph {
             |w| (self.storage.delete_edge)(w),
             |w| (self.storage.reindex_edges)(w),
         );
-        let (trees, index) = (&self.trees, &self.path_index);
-        logic::remove_edge_indexed(&edge, trees, index, get, edges, delete, reindex).await
+        logic::remove_edge_indexed(&edge, &self.trees, get, edges, delete, reindex).await
     }
 
     /// Re-indexes a vertex's declared out-edges from its current place, as
     /// [`logic::reindex_out_edges`]: the repair after [`GraphError::ReindexIncomplete`].
-    /// Each path index in turn: their chunks check one vertex item, so at once they would
-    /// cancel each other. Without a path index nothing is indexed, so there is nothing to do.
+    /// Each declared tree in turn: their chunks check one vertex item, so at once they would
+    /// cancel each other. Without a tree nothing is indexed, so there is nothing to do.
     pub async fn reindex_out_edges(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
         let id = id.arg().map_err(GraphError::Invalid)?;
-        for index in self.path_index.iter() {
+        for (tree, declared) in self.trees.iter() {
             let (get, edges, reindex) = (
                 |k| (self.storage.get_vertex)((k, Read::Strong)),
                 |k| (self.storage.query_edges)((k, Read::Strong)),
                 |w| (self.storage.reindex_edges)(w),
             );
-            logic::reindex_out_edges(&id, index, get, edges, reindex).await?;
+            logic::reindex_out_edges(&id, tree, declared, get, edges, reindex).await?;
         }
         Ok(())
     }
@@ -999,7 +984,7 @@ impl<'g> Query<'g> {
 macro_rules! run {
     ($terminal:path, $query:expr $(, $key:expr)?) => {{
         let query = $query;
-        let (s, index) = (&query.graph.storage, &query.graph.path_index);
+        let (s, index) = (&query.graph.storage, &query.graph.trees);
         let traversal = query.traversal?.indexed(index);
         $terminal(
             &traversal,
@@ -1192,7 +1177,7 @@ mod tests {
     async fn core_ids(g: &Graph, traversal: &Traversal) -> Vec<VertexId> {
         let s = &g.storage;
         let mut found = traversal::ids(
-            &traversal.clone().indexed(&g.path_index),
+            &traversal.clone().indexed(&g.trees),
             |k| (s.query_edges)((k, Read::Eventual)),
             |keys| (s.get_vertices)((keys, Read::Eventual)),
             |keys| (s.get_edges)(keys),
@@ -1489,7 +1474,6 @@ mod tests {
             &edge,
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -1531,7 +1515,6 @@ mod tests {
             &edge("p", "has", "c").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -1632,7 +1615,7 @@ mod tests {
                 &v(id),
                 &named,
                 &g.indexes,
-                &PathIndexes::default(),
+                &Trees::new(),
                 |k| (g.storage.get_vertex)((k, Read::Strong)),
                 |w| {
                     assert_eq!(w.membership, expected);
@@ -1681,7 +1664,7 @@ mod tests {
             &v("c"),
             &changes,
             &g.indexes,
-            &PathIndexes::default(),
+            &Trees::new(),
             |k| (g.storage.get_vertex)((k, Read::Strong)),
             |w| {
                 let operations = 1 + w.membership.len() + w.delete.len() + w.put.len();
@@ -1762,7 +1745,7 @@ mod tests {
             &v("c"),
             &named,
             &g.indexes,
-            &PathIndexes::default(),
+            &Trees::new(),
             |k| (g.storage.get_vertex)((k, Read::Strong)),
             |w| async {
                 g.add_edge("r", "has", "c", [] as [(&str, Value); 0])
@@ -1805,13 +1788,12 @@ mod tests {
             rename("C").await;
             (g.storage.put_edge)(w).await
         };
-        let (trees, index) = (&g.trees, &g.path_index);
+        let trees = &g.trees;
         let props = Properties::new();
         let late = logic::add_edge_indexed(
             &has,
             &props,
             trees,
-            index,
             get,
             edges,
             put,
@@ -1828,7 +1810,7 @@ mod tests {
             rename("D").await;
             (g.storage.delete_edge)(w).await
         };
-        let late = logic::remove_edge_indexed(&has, trees, index, get, edges, delete, reindex);
+        let late = logic::remove_edge_indexed(&has, trees, get, edges, delete, reindex);
         assert_eq!(late.await, Err(GraphError::Conflict));
         assert_eq!(path_of(&g, "c").await, path(&[1]));
     }
@@ -1870,7 +1852,6 @@ mod tests {
             &edge(parent, "has", child).unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |k| (g.storage.get_vertices)((k, Read::Strong)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             put,
@@ -2294,7 +2275,6 @@ mod tests {
             &edge("m", "in", "h").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |k| (g.storage.get_vertices)((k, Read::Strong)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -2687,7 +2667,6 @@ mod tests {
             &edge,
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -2788,7 +2767,6 @@ mod tests {
             &edge("a", "has", "x").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -2914,7 +2892,6 @@ mod tests {
             &edge("a", "has", "z").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |k| (g.storage.get_vertices)((k, Read::Strong)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -2961,7 +2938,6 @@ mod tests {
             &edge("a", "has", "z").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |k| (g.storage.get_vertices)((k, Read::Strong)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -3013,7 +2989,6 @@ mod tests {
             &edge("a", "has", "z").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |k| (g.storage.get_vertices)((k, Read::Strong)),
             query,
             |w| (g.storage.put_edge)(w),
@@ -3054,7 +3029,6 @@ mod tests {
             &edge("a", "has", "z").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |k| (g.storage.get_vertices)((k, Read::Strong)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -3083,7 +3057,6 @@ mod tests {
             &edge("a", "has", "z").unwrap(),
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |k| (g.storage.get_vertices)((k, Read::Strong)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.put_edge)(w),
@@ -3212,7 +3185,6 @@ mod tests {
             &has,
             &Properties::new(),
             &g.trees,
-            &g.path_index,
             |_| std::future::ready(Ok(read)),
             |_| std::future::ready(Ok(edges.clone())),
             |w| (g.storage.put_edge)(w),
@@ -3230,7 +3202,6 @@ mod tests {
         let late = logic::remove_edge_indexed(
             &has,
             &g.trees,
-            &g.path_index,
             |_| std::future::ready(Ok(read)),
             |_| std::future::ready(Ok(edges.clone())),
             |w| (g.storage.delete_edge)(w),
@@ -3363,7 +3334,8 @@ mod tests {
 
         let late = logic::reindex_out_edges(
             &v("x"),
-            g.path_index.iter().next().unwrap(),
+            &tree("org"),
+            g.trees.get(&tree("org")).unwrap(),
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.reindex_edges)(w),
@@ -3663,7 +3635,7 @@ mod tests {
     macro_rules! core {
         ($terminal:path, $g:expr, $traversal:expr $(, $key:expr)?) => {
             async {
-                let (traversal, s) = ($traversal.indexed(&$g.path_index), &$g.storage);
+                let (traversal, s) = ($traversal.indexed(&$g.trees), &$g.storage);
                 $terminal(
                     &traversal,
                     $($key,)?

@@ -21,7 +21,7 @@ use futures_util::stream::FuturesUnordered;
 pub use crate::domain::Labels;
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Order, PathIndexes, Predicate, Properties,
-    PropertyKey, Select, TreeName, Value, Vertex, VertexId,
+    PropertyKey, Select, TreeName, Trees, Value, Vertex, VertexId,
 };
 use crate::keys::{
     EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
@@ -666,10 +666,12 @@ impl<At> Traversal<At> {
 }
 
 impl<At> Traversal<At> {
-    /// This traversal with the tree steps of each tree `indexes` names set to read its
-    /// indexes. In any other tree `descendants` reads closure items, which a path-indexed tree
-    /// has none of, and `children` and `subtree_out_e` are refused.
-    pub fn indexed(mut self, indexes: &PathIndexes) -> Self {
+    /// This traversal with the tree steps of each tree `trees` declares set to read its
+    /// indexes. In any other tree `descendants` reads closure items, of which a declared tree
+    /// has none, and `children` and `subtree_out_e` are refused.
+    pub fn indexed(mut self, trees: &Trees) -> Self {
+        // shortcut: the trees as PathIndexes, until the internals take the trees alone.
+        let indexes = &PathIndexes::from(trees);
         let stage = |stage| match stage {
             Stage::Step(step) => {
                 let mut steps = steps_indexed(vec![step], indexes);
@@ -5763,14 +5765,14 @@ mod tests {
     }
 
     /// The tree org over `has_` edges, parent at the source, one index partition per root.
-    fn org_indexed() -> PathIndexes {
+    fn org_indexed() -> crate::domain::Trees {
         let tree = crate::domain::Tree {
             edges: Labels::prefix(label("has_")),
             parent: crate::domain::Parent::Source,
             partition_depth: 0,
             edge_labels: Labels::none(),
         };
-        PathIndexes::from(&crate::domain::Trees::parse([(org(), tree)]).unwrap())
+        crate::domain::Trees::parse([(org(), tree)]).unwrap()
     }
 
     impl Store {

@@ -13,8 +13,7 @@ use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
 use grady_db::domain::{
     Direction, Edge, EdgeWithProperties, Float, IndexKind, Indexes, Label, Order, Parent,
-    PathIndex, PathIndexes, Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value,
-    Vertex, VertexId,
+    PathIndex, Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
 };
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
@@ -162,12 +161,7 @@ async fn add_with(
     e: &Edge,
     properties: &Properties,
 ) -> Result<(), GraphError> {
-    unthrottled(async || {
-        let read = |keys| get_vertices(client, table, keys, Read::Strong);
-        let write = |w| put_edge(client, table, w);
-        add_edge(e, properties, &Trees::new(), read, write).await
-    })
-    .await
+    unthrottled(async || add_edge(e, properties, |w| put_edge(client, table, w)).await).await
 }
 
 /// A vertex's edges, sorted: result order is unspecified.
@@ -215,7 +209,7 @@ async fn run_ids(client: &Client, table: &str, traversal: &Traversal) -> Vec<Ver
     let range = |r| query_range(client, table, r, Read::Strong);
     let edge_items = |keys| get_edges(client, table, keys, Read::Strong);
     let index = |q| query_index(client, table, q);
-    let traversal = traversal.clone().indexed(&PathIndexes::from(&org_tree()));
+    let traversal = traversal.clone().indexed(&org_tree());
     let mut found = ids(&traversal, edges, get, edge_items, query, index, range)
         .await
         .unwrap();
@@ -587,10 +581,7 @@ async fn a_removed_edge_is_gone_from_both_ends() {
     let (client, table) = people("remove-edge").await;
     let knows = edge("alice", "knows", "bob");
     let selfie = edge("alice", "knows", "alice");
-    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    let remove = async |e: &Edge| {
-        remove_edge(e, &Trees::new(), get, |w| delete_edge(&client, &table, w)).await
-    };
+    let remove = async |e: &Edge| remove_edge(e, |w| delete_edge(&client, &table, w)).await;
     for e in [&knows, &selfie] {
         add(&client, &table, e).await.unwrap();
     }
@@ -629,15 +620,7 @@ async fn update(
     unthrottled(async || {
         let get = |k| db_get_vertex(client, table, k, Read::Strong);
         let write = |w| db_update_vertex(client, table, w);
-        update_vertex(
-            &v(id),
-            &changes,
-            indexes,
-            &PathIndexes::default(),
-            get,
-            write,
-        )
-        .await
+        update_vertex(&v(id), &changes, indexes, &Trees::new(), get, write).await
     })
     .await
 }
@@ -847,15 +830,7 @@ async fn a_write_to_a_vertex_added_again_since_the_read_is_refused() {
         again(30).await;
         db_update_vertex(&client, &table, w).await
     };
-    let got = update_vertex(
-        &v("alice"),
-        &changes,
-        &indexes,
-        &PathIndexes::default(),
-        get,
-        write,
-    )
-    .await;
+    let got = update_vertex(&v("alice"), &changes, &indexes, &Trees::new(), get, write).await;
     assert_eq!(got, Err(GraphError::Conflict));
     assert_eq!(read_v(&client, &table, "alice").await, Some(aged(30)));
     assert_eq!(found(50).await, vec![]);
@@ -904,15 +879,7 @@ async fn a_stale_write_to_a_vertex_added_again_alike_is_refused() {
         again().await;
         db_update_vertex(&client, &table, w).await
     };
-    let got = update_vertex(
-        &v("alice"),
-        &changes,
-        &indexes,
-        &PathIndexes::default(),
-        get,
-        write,
-    )
-    .await;
+    let got = update_vertex(&v("alice"), &changes, &indexes, &Trees::new(), get, write).await;
     assert_eq!(got, Err(GraphError::Conflict));
     assert_eq!(by_age(50).await, vec![]);
 
@@ -976,7 +943,7 @@ async fn a_vertex_item_of_an_earlier_layout_reads_as_malformed() {
         &v("old"),
         &changes,
         &Indexes::new(),
-        &PathIndexes::default(),
+        &Trees::new(),
         get,
         write,
     )
@@ -1003,12 +970,9 @@ async fn a_plain_delete_is_refused_like_a_transaction() {
         delete("alice").await,
         Err(GraphError::VertexHasEdges(v("alice")))
     );
-    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    remove_edge(&knows, &Trees::new(), get, |w| {
-        delete_edge(&client, &table, w)
-    })
-    .await
-    .unwrap();
+    remove_edge(&knows, |w| delete_edge(&client, &table, w))
+        .await
+        .unwrap();
     delete("alice").await.unwrap();
     assert_eq!(read_v(&client, &table, "alice").await, None);
     let missing = VertexDelete {
@@ -1073,12 +1037,9 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
         Err(StoreError::Conflict)
     );
 
-    let get = |keys| get_vertices(&client, &table, keys, Read::Strong);
-    remove_edge(&knows, &Trees::new(), get, |w| {
-        delete_edge(&client, &table, w)
-    })
-    .await
-    .unwrap();
+    remove_edge(&knows, |w| delete_edge(&client, &table, w))
+        .await
+        .unwrap();
     delete().await.unwrap();
 
     assert_eq!(read_v(&client, &table, "alice").await, None);
@@ -2065,11 +2026,7 @@ where
     let edges = |k| query_edges(client, table, k, Read::Strong);
     let reindex = |w| reindex_edges(client, table, w);
     let props = Properties::new();
-    let indexes = PathIndexes::from(&trees);
-    add_edge_indexed(
-        e, &props, &trees, &indexes, read, edges, write, reindex, ulid,
-    )
-    .await
+    add_edge_indexed(e, &props, &trees, read, edges, write, reindex, ulid).await
 }
 
 /// Removes `e` as [`attach_planned`] adds one.
@@ -2089,8 +2046,7 @@ where
     let trees = org_tree();
     let edges = |k| query_edges(client, table, k, Read::Strong);
     let reindex = |w| reindex_edges(client, table, w);
-    let indexes = PathIndexes::from(&trees);
-    remove_edge_indexed(e, &trees, &indexes, read, edges, write, reindex).await
+    remove_edge_indexed(e, &trees, read, edges, write, reindex).await
 }
 
 /// The shared table, holding this test's company acme and zeta, site north, building hall
@@ -2326,12 +2282,11 @@ async fn attach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
         let read = |keys| get_vertices(client, table, keys, Read::Strong);
         let edges = |k| query_edges(client, table, k, Read::Strong);
         let write = |w| put_edge(client, table, w);
-        let (trees, index) = (org_tree(), org_index());
+        let trees = org_indexed(&org_index());
         add_edge_indexed(
             e,
             &Properties::new(),
             &trees,
-            &index.clone().into(),
             read,
             edges,
             write,
@@ -2348,8 +2303,8 @@ async fn detach_path(client: &Client, table: &str, e: &Edge) -> Result<(), Graph
         let read = |keys| get_vertices(client, table, keys, Read::Strong);
         let edges = |k| query_edges(client, table, k, Read::Strong);
         let write = |w| delete_edge(client, table, w);
-        let (trees, index) = (org_tree(), org_index());
-        remove_edge_indexed(e, &trees, &index.clone().into(), read, edges, write, |w| {
+        let trees = org_indexed(&org_index());
+        remove_edge_indexed(e, &trees, read, edges, write, |w| {
             reindex_edges(client, table, w)
         })
         .await
@@ -2403,14 +2358,14 @@ async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
     let get = |k| get_vertices(&client, &table, k, Read::Strong);
     let edges = |k| query_edges(&client, &table, k, Read::Strong);
     let reindex = |w| reindex_edges(&client, &table, w);
-    let (trees, index) = (org_tree(), org_index());
+    let trees = org_indexed(&org_index());
 
     let changes: BTreeMap<_, _> = [(key("name"), Some(Value::Str("N".into())))].into();
     let late = update_vertex(
         &v("north"),
         &changes,
         &none,
-        &PathIndexes::default(),
+        &Trees::new(),
         |k| db_get_vertex(&client, &table, k, Read::Strong),
         |w| async {
             attach_path(&client, &table, &site).await.unwrap();
@@ -2425,8 +2380,7 @@ async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
         rename("S").await;
         delete_edge(&client, &table, w).await
     };
-    let indexes = PathIndexes::from(index.clone());
-    let late = remove_edge_indexed(&site, &trees, &indexes, get, edges, delete, reindex);
+    let late = remove_edge_indexed(&site, &trees, get, edges, delete, reindex);
     assert_eq!(late.await, Err(GraphError::Conflict));
     assert_eq!(revision().await, 2);
     detach_path(&client, &table, &site).await.unwrap();
@@ -2437,9 +2391,7 @@ async fn path_tree_moves_and_updates_planned_before_each_other_conflict() {
         put_edge(&client, &table, w).await
     };
     let props = Properties::new();
-    let late = add_edge_indexed(
-        &site, &props, &trees, &indexes, get, edges, put, reindex, ulid,
-    );
+    let late = add_edge_indexed(&site, &props, &trees, get, edges, put, reindex, ulid);
     assert_eq!(late.await, Err(GraphError::Conflict));
     assert_eq!(position(&client, &table, "north").await, None);
     assert_eq!(revision().await, 4);
@@ -2804,8 +2756,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_membership_items() {
     let late = add_edge_indexed(
         &edge("acme", "has_company", "zeta"),
         &Properties::new(),
-        &org_tree(),
-        &org_index().into(),
+        &org_indexed(&org_index()),
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
@@ -2828,8 +2779,7 @@ async fn a_path_tree_keeps_its_index_keys_on_the_membership_items() {
     let late = add_edge_indexed(
         &edge("m1", "has_company", "zeta"),
         &Properties::new(),
-        &org_tree(),
-        &org_index().into(),
+        &org_indexed(&org_index()),
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
@@ -3080,8 +3030,7 @@ async fn attach_at_ordinal(client: &Client, table: &str, e: &Edge, old: &str, ne
     add_edge_indexed(
         e,
         &Properties::new(),
-        &org_tree(),
-        &org_index().into(),
+        &org_indexed(&org_index()),
         |keys| get_vertices(client, table, keys, Read::Strong),
         |k| query_edges(client, table, k, Read::Strong),
         put,
@@ -3267,8 +3216,7 @@ async fn declared_edges_are_read_by_subtree_from_the_labels_gsi() {
     let late = add_edge_indexed(
         &edge("zeta", "weight", "m1"),
         &Properties::new(),
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
@@ -3353,8 +3301,7 @@ async fn declared_edges_follow_their_source_in_dynamodb() {
     let late = add_edge_indexed(
         &edge("north", "has_building", "hall"),
         &Properties::new(),
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |_| std::future::ready(Ok(stale)),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
@@ -3511,8 +3458,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     let late = add_edge_indexed(
         &building,
         &Properties::new(),
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |_| std::future::ready(Ok(read)),
         |_| std::future::ready(Ok(edges.clone())),
         |w| put_edge(&client, &table, w),
@@ -3529,8 +3475,7 @@ async fn a_reindex_of_an_edge_gone_since_the_read_conflicts_in_dynamodb() {
     add("hall", "weight", "zeta").await.unwrap();
     let late = remove_edge_indexed(
         &building,
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |_| std::future::ready(Ok(read)),
         |_| std::future::ready(Ok(edges.clone())),
         |w| delete_edge(&client, &table, w),
@@ -3714,8 +3659,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
     let attached = add_edge_indexed(
         &has,
         &Properties::new(),
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |k| get_vertices(&client, &table, k, Read::Strong),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
@@ -3740,8 +3684,7 @@ async fn a_vertex_with_250_declared_edges_attaches_and_detaches_in_dynamodb() {
 
     let detached = remove_edge_indexed(
         &has,
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |k| get_vertices(&client, &table, k, Read::Strong),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| delete_edge(&client, &table, w),
@@ -3782,8 +3725,7 @@ async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
     let attached = add_edge_indexed(
         &has,
         &Properties::new(),
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |k| get_vertices(&client, &table, k, Read::Strong),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| put_edge(&client, &table, w),
@@ -3819,8 +3761,7 @@ async fn follow_ups_skip_a_removed_edge_and_a_moved_source_in_dynamodb() {
     };
     let detached = remove_edge_indexed(
         &has,
-        &org_tree(),
-        &weighted.clone().into(),
+        &org_indexed(&weighted),
         |k| get_vertices(&client, &table, k, Read::Strong),
         |k| query_edges(&client, &table, k, Read::Strong),
         |w| delete_edge(&client, &table, w),

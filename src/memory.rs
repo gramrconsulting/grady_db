@@ -517,8 +517,8 @@ fn record<'a>(items: &'a mut BTreeMap<Key, Item>, key: &Key) -> &'a mut Record {
 mod tests {
     use super::*;
     use crate::domain::{
-        Edge, IndexKind, Indexes, Label, Labels, Parent, PathIndexes, Properties, PropertyKey,
-        Tree, TreeName, Trees, Vertex, VertexId,
+        Edge, IndexKind, Indexes, Label, Labels, Parent, Properties, PropertyKey, Tree, TreeName,
+        Trees, Vertex, VertexId,
     };
     use crate::logic::{
         GraphError, add_edge_indexed, add_vertex, delete_vertex, get_vertex, remove_edge_indexed,
@@ -635,7 +635,6 @@ mod tests {
             label: Label::parse("down").unwrap(),
             target: v(target),
         };
-        let paths = PathIndexes::from(&trees);
         let edges = |k| (s.query_edges)((k, Read::Strong));
         let reindex = |w| (s.reindex_edges)(w);
         for (source, target) in [("root", "mid"), ("mid", "leaf")] {
@@ -646,7 +645,6 @@ mod tests {
                 &e,
                 &Properties::new(),
                 &trees,
-                &paths,
                 get,
                 edges,
                 put,
@@ -659,7 +657,7 @@ mod tests {
 
         let below = Traversal::v([v("root")])
             .descendants(tree, None)
-            .indexed(&paths);
+            .indexed(&trees);
         assert_eq!(found(&s, below).await, [v("leaf"), v("mid")]);
         let (get, delete) = (
             |k| (s.get_vertex)((k, Read::Strong)),
@@ -671,16 +669,8 @@ mod tests {
             |k| (s.get_vertices)((k, Read::Strong)),
             |w| (s.delete_edge)(w),
         );
-        let parent = remove_edge_indexed(
-            &edge("root", "mid"),
-            &trees,
-            &paths,
-            get,
-            edges,
-            delete,
-            reindex,
-        )
-        .await;
+        let parent =
+            remove_edge_indexed(&edge("root", "mid"), &trees, get, edges, delete, reindex).await;
         assert_eq!(
             parent,
             Err(GraphError::TreeHasChildren(
@@ -688,17 +678,9 @@ mod tests {
                 v("mid")
             ))
         );
-        remove_edge_indexed(
-            &edge("mid", "leaf"),
-            &trees,
-            &paths,
-            get,
-            edges,
-            delete,
-            reindex,
-        )
-        .await
-        .unwrap();
+        remove_edge_indexed(&edge("mid", "leaf"), &trees, get, edges, delete, reindex)
+            .await
+            .unwrap();
         let (get, delete) = (
             |k| (s.get_vertex)((k, Read::Strong)),
             |w| (s.delete_vertex)(w),
@@ -732,15 +714,7 @@ mod tests {
             again().await;
             (s.update_vertex)(w).await
         };
-        let got = update_vertex(
-            &v("a"),
-            &changes,
-            &none,
-            &PathIndexes::default(),
-            get,
-            update,
-        )
-        .await;
+        let got = update_vertex(&v("a"), &changes, &none, &Trees::new(), get, update).await;
         assert_eq!(got, Err(GraphError::Conflict));
         let delete = |w| async {
             again().await;

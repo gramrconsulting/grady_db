@@ -18,8 +18,8 @@ use aws_smithy_types::Document;
 use futures_util::{StreamExt, stream};
 use grady_db::domain::Order;
 use grady_db::domain::{
-    Edge, Float, IndexKind, Indexes, Label, Parent, PathIndexes, Properties, PropertyKey, Tree,
-    TreeName, Trees, Value, Vertex, VertexId,
+    Edge, Float, IndexKind, Indexes, Label, Parent, Properties, PropertyKey, Tree, TreeName, Trees,
+    Value, Vertex, VertexId,
 };
 use grady_db::dynamodb::{
     self, get_vertices, put_edge, put_vertex, query_edges, reindex_edges, ulid,
@@ -477,7 +477,6 @@ async fn import() -> Imported {
     let graph = mapped(items(), &COMPANY);
     let (writes, conflicts, indexes) = (&Writes::default(), &Cell::new(0), &indexes());
     let trees = &trees();
-    let paths = &PathIndexes::from(trees);
     let added: Vec<_> = stream::iter(&graph.vertices)
         .map(|vertex| async move {
             bump(&writes.calls);
@@ -515,9 +514,8 @@ async fn import() -> Imported {
                     };
                     let edges = |k| query_edges(client, TABLE, k, keys::Read::Strong);
                     let reindex = |w| reindex_edges(client, TABLE, w);
-                    let added = add_edge_indexed(
-                        edge, props, trees, paths, read, edges, write, reindex, ulid,
-                    );
+                    let added =
+                        add_edge_indexed(edge, props, trees, read, edges, write, reindex, ulid);
                     match added.await {
                         Err(GraphError::Conflict) => bump(conflicts),
                         Err(e) => return Err(e),

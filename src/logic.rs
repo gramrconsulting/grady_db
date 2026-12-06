@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Parent, ParseError, PathIndex,
-    PathIndexes, Predicate, Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
+    PathIndexes, Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex,
+    VertexId,
 };
 
 use crate::keys::{
@@ -166,7 +167,7 @@ where
 /// revision or creation stamp differ from the read. Only properties whose value changes get new index items.
 ///
 /// The write also carries the vertex's membership items, told by the read: its copies of the
-/// properties change with it. Before the read, one is counted for each of `path_indexes`.
+/// properties change with it. Before the read, one is counted for each of `trees`.
 ///
 /// An update that changes no value writes nothing. One that would leave the vertex with more
 /// than 99 index items is refused
@@ -178,7 +179,7 @@ pub async fn update_vertex<G, GF, W, WF>(
     id: &VertexId,
     changes: &BTreeMap<PropertyKey, Option<Value>>,
     indexes: &Indexes,
-    path_indexes: &PathIndexes,
+    trees: &Trees,
     get_vertex_fn: G,
     update_vertex_fn: W,
 ) -> Result<(), GraphError>
@@ -195,7 +196,7 @@ where
             .get(key)
             .map_or(0, |k| k.equality() as usize + k.range() as usize)
     };
-    let memberships = path_indexes.iter().count();
+    let memberships = trees.iter().count();
     let operations = 1 + memberships + changes.keys().map(|key| 2 * kinds(key)).sum::<usize>();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
@@ -418,43 +419,30 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
     Ok(())
 }
 
-/// Adds `edge` with `properties` between two existing vertices, counting it in their degrees.
-/// Both edge items carry the properties. `put_edge_fn` must apply the write atomically:
-/// `StoreError::Missing` if a `degree` key is absent, else `StoreError::Conflict` if an
-/// `attach` or `indexed` no longer holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing
-/// is written in any case.
-///
-/// An edge of a tree that `trees` declares attaches its child end under its parent end there,
-/// in the same transaction: first both vertices are read with `get_vertices_fn` (only then),
-/// strongly consistent: a stale read refuses what it does not see yet.
-/// The child must have no parent ([`GraphError::TreeParentExists`]) and no children
-/// ([`GraphError::TreeHasChildren`]) in that tree, and differ from the parent
-/// ([`GraphError::TreeLoop`], refused before any storage call). The write holds only if what
-/// was read still holds, else [`GraphError::Conflict`]: read again and retry. A vertex may be at
-/// most 96 levels below its root ([`GraphError::TransactionTooLarge`], refused after the read).
-/// There is no backfill: an edge added without its tree declared is not in the tree.
-pub async fn add_edge<G, GF, F, Fut>(
+/// Adds `edge` with `properties` between two existing vertices, counting it in their degrees,
+/// with no tree declared ([`add_edge_indexed`] declares them). Both edge items carry the
+/// properties. `put_edge_fn` must apply the write atomically: `StoreError::Missing` if a
+/// `degree` key is absent, else `StoreError::Conflict` if an `attach` or `indexed` no longer
+/// holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing is written in any case.
+pub async fn add_edge<F, Fut>(
     edge: &Edge,
     properties: &Properties,
-    trees: &Trees,
-    get_vertices_fn: G,
     put_edge_fn: F,
 ) -> Result<(), GraphError>
 where
-    G: FnOnce(Vec<Key>) -> GF,
-    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     F: FnOnce(EdgeWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
+    let no_read = |_| std::future::ready(Ok(Vec::new()));
     let no_edges = |_| std::future::ready(Ok(Vec::new()));
     let no_reindex = |_| std::future::ready(Ok(()));
-    let no_ulid = || unreachable!("only an attach in the path-indexed tree takes a ULID");
+    let no_ulid = || unreachable!("only an attach in a declared tree takes a ULID");
+    let none = &Trees::new();
     add_edge_indexed(
         edge,
         properties,
-        trees,
-        &PathIndexes::default(),
-        get_vertices_fn,
+        none,
+        no_read,
         no_edges,
         put_edge_fn,
         no_reindex,
@@ -463,19 +451,27 @@ where
     .await
 }
 
-/// [`add_edge`] where the trees `indexes` name are indexed by path: an attach there writes no
-/// closure item but the child's membership item, so it is 5 operations at any depth. The child's path is the parent's as read
+/// [`add_edge`] with `trees` declared, each indexed by path. An edge of a declared tree
+/// attaches its child end under its parent end there, in the same transaction: first both
+/// vertices are read with `get_vertices_fn` (only then), strongly consistent: a stale read
+/// refuses what it does not see yet. The child must have no parent
+/// ([`GraphError::TreeParentExists`]) and no children ([`GraphError::TreeHasChildren`]) in that
+/// tree, and differ from the parent ([`GraphError::TreeLoop`], refused before any storage call).
+/// The write holds only if what was read still holds, else [`GraphError::Conflict`]: read again
+/// and retry. There is no backfill: an edge added without its tree declared is not in the tree.
+///
+/// The attach writes the child's membership item, so it is 5 operations at any depth. The child's path is the parent's as read
 /// plus a ULID from `ulid_fn`, so siblings attached at once do not conflict; a parent moved
 /// since the read is a [`GraphError::Conflict`], as is a child whose revision moved since: the
 /// attach copies its properties, and moves its revision on. A path over 1,024 bytes is refused
 /// ([`GraphError::PathTooLong`], after the read).
 ///
-/// An edge of a label an index declares in its `edge_labels` reads its source first, strongly
-/// consistent, and its out-edge item carries the source's place in that index's tree (none
+/// An edge of a label a tree declares in its `edge_labels` reads its source first, strongly
+/// consistent, and its out-edge item carries the source's place in that tree (none
 /// for a source outside it, a root included); the write holds only if the source is still where
 /// it was read, else [`GraphError::Conflict`].
 ///
-/// When the index declares edge labels, an attach there also gives the child's out-edges of those labels
+/// When the tree declares edge labels, an attach there also gives the child's out-edges of those labels
 /// their keys: they are read with `query_edges_fn` (strongly consistent, one query per label
 /// prefix, none when the child has no edge), and the write holds only if the child's degree is
 /// as read and each of them still exists. The edges that fit go in the attach's transaction (95
@@ -490,7 +486,6 @@ pub async fn add_edge_indexed<G, GF, E, EF, F, Fut, R, RF, U>(
     edge: &Edge,
     properties: &Properties,
     trees: &Trees,
-    indexes: &PathIndexes,
     get_vertices_fn: G,
     query_edges_fn: E,
     put_edge_fn: F,
@@ -509,6 +504,8 @@ where
     // Fn: one ULID per path-indexed tree the edge attaches its child in.
     U: Fn() -> Ulid,
 {
+    // shortcut: the trees as PathIndexes, until the internals take the trees alone.
+    let indexes = &PathIndexes::from(trees);
     let source = vertex_key(&edge.source);
     let roles = tree_roles(edge, trees);
     if let Some((tree, ..)) = roles.first().filter(|_| edge.source == edge.target) {
@@ -564,44 +561,35 @@ where
     followed(edge, indexes, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
-/// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
-/// write atomically: `StoreError::Missing` if a `delete` key is absent, else
-/// `StoreError::Conflict` if a `detach` no longer holds, writing nothing.
-///
-/// An edge of a tree that `trees` declares, through which its child end hangs under its parent
-/// end there, detaches the child in the same transaction: first the child is read with
-/// `get_vertices_fn` (only then), strongly consistent: a stale read that does not show the
-/// child attached yet is refused as a conflict. Only a leaf is detached ([`GraphError::TreeHasChildren`]);
-/// its ancestors and closure items go and the parent counts one child less. The write holds
-/// only if what was read still holds, else [`GraphError::Conflict`]: read again and retry.
-pub async fn remove_edge<G, GF, F, Fut>(
-    edge: &Edge,
-    trees: &Trees,
-    get_vertices_fn: G,
-    delete_edge_fn: F,
-) -> Result<(), GraphError>
+/// Removes `edge`, uncounting it from its vertices' degrees, with no tree declared
+/// ([`remove_edge_indexed`] declares them). `delete_edge_fn` must apply the write atomically:
+/// `StoreError::Missing` if a `delete` key is absent, else `StoreError::Conflict` if a `detach`
+/// no longer holds, writing nothing.
+pub async fn remove_edge<F, Fut>(edge: &Edge, delete_edge_fn: F) -> Result<(), GraphError>
 where
-    G: FnOnce(Vec<Key>) -> GF,
-    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
     F: FnOnce(EdgeDelete) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
+    let no_read = |_| std::future::ready(Ok(Vec::new()));
     let no_edges = |_| std::future::ready(Ok(Vec::new()));
     let no_reindex = |_| std::future::ready(Ok(()));
-    let get = get_vertices_fn;
-    let none = &PathIndexes::default();
-    remove_edge_indexed(edge, trees, none, get, no_edges, delete_edge_fn, no_reindex).await
+    let none = &Trees::new();
+    remove_edge_indexed(edge, none, no_read, no_edges, delete_edge_fn, no_reindex).await
 }
 
-/// [`remove_edge`] where the trees `indexes` name are indexed by path: a detach there removes the
-/// child's path and membership item with its ancestors, holding on its revision as read and moving it on, as
-/// in [`add_edge_indexed`]. When the index declares edge labels, the child's out-edges of those
-/// labels lose their keys, read, guarded and split between the transaction and follow-ups with
-/// `reindex_edges_fn` as in [`add_edge_indexed`].
+/// [`remove_edge`] with `trees` declared, each indexed by path. An edge of a declared tree,
+/// through which its child end hangs under its parent end there, detaches the child in the same
+/// transaction: first the child is read with `get_vertices_fn` (only then), strongly
+/// consistent: a stale read that does not show the child attached yet is refused as a conflict.
+/// Only a leaf is detached ([`GraphError::TreeHasChildren`]); its ancestors, path and membership
+/// item go and the parent counts one child less, holding on its revision as read and moving it
+/// on, as in [`add_edge_indexed`]. The write holds only if what was read still holds, else
+/// [`GraphError::Conflict`]: read again and retry. When the tree declares edge labels, the
+/// child's out-edges of those labels lose their keys, read, guarded and split between the
+/// transaction and follow-ups with `reindex_edges_fn` as in [`add_edge_indexed`].
 pub async fn remove_edge_indexed<G, GF, E, EF, F, Fut, R, RF>(
     edge: &Edge,
     trees: &Trees,
-    indexes: &PathIndexes,
     get_vertices_fn: G,
     query_edges_fn: E,
     delete_edge_fn: F,
@@ -617,6 +605,8 @@ where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
+    // shortcut: the trees as PathIndexes, until the internals take the trees alone.
+    let indexes = &PathIndexes::from(trees);
     let delete = edge_keys(edge);
     let roles = tree_roles(edge, trees);
     let (mut detach, stay) = match roles.is_empty() {
@@ -982,8 +972,8 @@ where
     Ok(edges)
 }
 
-/// Gives `vertex`'s out-edges of the labels `index` declares the keys in the labels index that
-/// its place in the path-indexed tree gives them now, or takes them away when it has none: the
+/// Gives `vertex`'s out-edges of the labels `declared` declares the keys in the labels index
+/// that its place in the tree `tree` gives them now, or takes them away when it has none: the
 /// repair after [`GraphError::ReindexIncomplete`]. The vertex is read with `get_vertex_fn` and
 /// its edges with `query_edges_fn` (one query per label prefix, none without edges), both
 /// strongly consistent; the edges are written with `reindex_edges_fn` in chunks of 99, each
@@ -991,7 +981,8 @@ where
 /// again and retry. An edge removed since the read is left out.
 pub async fn reindex_out_edges<G, GF, E, EF, R, RF>(
     vertex: &VertexId,
-    index: &PathIndex,
+    tree: &TreeName,
+    declared: &Tree,
     get_vertex_fn: G,
     query_edges_fn: E,
     reindex_edges_fn: R,
@@ -1004,6 +995,12 @@ where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
+    // shortcut: the tree as a PathIndex, until the internals take the trees alone.
+    let index = &PathIndex {
+        tree: tree.clone(),
+        partition_depth: declared.partition_depth,
+        edge_labels: declared.edge_labels.clone(),
+    };
     let source = vertex_key(vertex);
     let record = get_vertex_fn(source.clone()).await.map_err(storage)?;
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
@@ -1413,7 +1410,7 @@ mod tests {
                 &v(id),
                 &changes_of(changes),
                 indexes,
-                &PathIndexes::default(),
+                &Trees::new(),
                 |k| self.get_vertex(k),
                 |w| self.update_vertex(w),
             )
@@ -1502,11 +1499,7 @@ mod tests {
             let edges = |k| self.query_edges(k);
             let reindex = |w| (self.1.reindex_edges)(w);
             let ulid = || (self.1.ulid)();
-            let indexes = PathIndexes::from(trees);
-            add_edge_indexed(
-                e, properties, trees, &indexes, get, edges, put, reindex, ulid,
-            )
-            .await
+            add_edge_indexed(e, properties, trees, get, edges, put, reindex, ulid).await
         }
 
         /// Removes `e` as [`Store::add_planned`] adds one.
@@ -1525,8 +1518,7 @@ mod tests {
         {
             let edges = |k| self.query_edges(k);
             let reindex = |w| (self.1.reindex_edges)(w);
-            let indexes = PathIndexes::from(trees);
-            remove_edge_indexed(e, trees, &indexes, get, edges, delete, reindex).await
+            remove_edge_indexed(e, trees, get, edges, delete, reindex).await
         }
 
         /// Adds the edge with the trees of [`trees`] declared.
@@ -1957,17 +1949,10 @@ mod tests {
     async fn a_vertex_may_have_an_edge_to_itself() {
         let store = people();
         let loop_edge = edge("alice", "knows", "alice");
-        let read = |keys| store.get_vertices(keys);
-        add_edge(
-            &loop_edge,
-            &Properties::new(),
-            &Trees::new(),
-            read,
-            |write| {
-                assert_eq!(write.degree, [(vertex_key(&v("alice")), 2)]);
-                store.put_edge(write)
-            },
-        )
+        add_edge(&loop_edge, &Properties::new(), |write| {
+            assert_eq!(write.degree, [(vertex_key(&v("alice")), 2)]);
+            store.put_edge(write)
+        })
         .await
         .unwrap();
 
@@ -2327,7 +2312,7 @@ mod tests {
             &v("alice"),
             &changes,
             &indexes,
-            &PathIndexes::default(),
+            &Trees::new(),
             get,
             |write| {
                 let name =
@@ -2357,17 +2342,10 @@ mod tests {
 
         let get = |k| store.get_vertex(k);
         let same = changes_of(&[("age", Some(Value::Int(42)))]);
-        update_vertex(
-            &v("alice"),
-            &same,
-            &indexes,
-            &PathIndexes::default(),
-            get,
-            |_| {
-                writes.set(writes.get() + 1);
-                async { Ok(()) }
-            },
-        )
+        update_vertex(&v("alice"), &same, &indexes, &Trees::new(), get, |_| {
+            writes.set(writes.get() + 1);
+            async { Ok(()) }
+        })
         .await
         .unwrap();
 
@@ -2390,7 +2368,7 @@ mod tests {
             &v("alice"),
             &mine,
             &indexes,
-            &PathIndexes::default(),
+            &Trees::new(),
             |k| store.get_vertex(k),
             |write| async {
                 store.update("alice", &theirs, &indexes).await.unwrap();
@@ -2421,7 +2399,7 @@ mod tests {
             &v("alice"),
             &mine,
             &indexes,
-            &PathIndexes::default(),
+            &Trees::new(),
             |k| store.get_vertex(k),
             |write| async {
                 store.delete("alice", &indexes).await.unwrap();
@@ -2461,7 +2439,7 @@ mod tests {
             &v("alice"),
             &mine,
             &indexes,
-            &PathIndexes::default(),
+            &Trees::new(),
             |k| store.get_vertex(k),
             |write| async {
                 *before.borrow_mut() = again().await;
@@ -2528,7 +2506,7 @@ mod tests {
             &v("alice"),
             &changes,
             &Indexes::new(),
-            &PathIndexes::default(),
+            &Trees::new(),
             |k| store.get_vertex(k),
             |write| async {
                 store.add("alice", "likes", "bob").await.unwrap();
@@ -2632,17 +2610,10 @@ mod tests {
         let writes = std::cell::Cell::new(0);
 
         let get = |k| store.get_vertex(k);
-        let got = update_vertex(
-            &v("alice"),
-            &set,
-            &both,
-            &PathIndexes::default(),
-            get,
-            |_| {
-                writes.set(writes.get() + 1);
-                async { Ok(()) }
-            },
-        )
+        let got = update_vertex(&v("alice"), &set, &both, &Trees::new(), get, |_| {
+            writes.set(writes.get() + 1);
+            async { Ok(()) }
+        })
         .await;
 
         assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
@@ -2736,12 +2707,16 @@ mod tests {
             async { Ok(None) }
         };
 
-        let index = |tree| PathIndex {
-            tree: TreeName::parse(tree).unwrap(),
-            partition_depth: 0,
-            edge_labels: Labels::none(),
+        let tree = |name| {
+            let tree = Tree {
+                edges: Labels::none(),
+                parent: Parent::Source,
+                partition_depth: 0,
+                edge_labels: Labels::none(),
+            };
+            (TreeName::parse(name).unwrap(), tree)
         };
-        let one = PathIndexes::from(index("org"));
+        let one = Trees::parse([tree("org")]).unwrap();
 
         let got = update_vertex(
             &v("alice"),
@@ -2761,7 +2736,7 @@ mod tests {
         let allowed = update_vertex(&v("alice"), &changes, &equality, &one, get, update).await;
         assert_eq!(allowed, Ok(()));
         assert!(store.has_item("P#k48#I#1", "V#alice"));
-        let two = PathIndexes::parse([index("org"), index("site")]).unwrap();
+        let two = Trees::parse([tree("org"), tree("site")]).unwrap();
         let no_write = |_| async { Ok(()) };
         let refused = update_vertex(&v("alice"), &changes, &equality, &two, count, no_write).await;
         assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
@@ -3634,14 +3609,12 @@ mod tests {
             add_vertex(&alice, &indexes, |_| conflict()).await,
             Err(GraphError::Conflict)
         );
-        let read = |_| async { Ok(vec![]) };
         assert_eq!(
-            add_edge(&e, &Properties::new(), &Trees::new(), read, |_| conflict()).await,
+            add_edge(&e, &Properties::new(), |_| conflict()).await,
             Err(GraphError::Conflict)
         );
-        let read = |_| async { Ok(vec![]) };
         assert_eq!(
-            remove_edge(&e, &Trees::new(), read, |_| conflict()).await,
+            remove_edge(&e, |_| conflict()).await,
             Err(GraphError::Conflict)
         );
         assert_eq!(
@@ -3664,8 +3637,6 @@ mod tests {
         let failed = add_edge(
             &edge("alice", "knows", "bob"),
             &Properties::new(),
-            &Trees::new(),
-            |_| async { Ok(vec![]) },
             |_| async { Err(StoreError::Other("throttled".into())) },
         )
         .await;
@@ -3713,20 +3684,22 @@ mod tests {
             &vertex.id,
             &changes,
             &indexes,
-            &PathIndexes::default(),
+            &Trees::new(),
             record,
             written,
         ));
         assert_send(delete_vertex(&vertex.id, &indexes, record, written));
-        assert_send(add_edge(
-            &edge,
-            &Properties::new(),
-            &trees,
-            records,
-            written,
-        ));
+        assert_send(add_edge(&edge, &Properties::new(), written));
         assert_send(update_edge(&edge, &changes, written));
-        assert_send(remove_edge(&edge, &trees, records, written));
+        assert_send(remove_edge(&edge, written));
+        let ulid = || -> Ulid { unreachable!("no attach runs") };
+        let props = Properties::new();
+        assert_send(add_edge_indexed(
+            &edge, &props, &trees, records, edge_items, written, written, ulid,
+        ));
+        assert_send(remove_edge_indexed(
+            &edge, &trees, records, edge_items, written, written,
+        ));
         assert_send(edges(Direction::Out, &vertex.id, None, edge_items));
     }
 }
