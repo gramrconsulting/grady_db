@@ -116,7 +116,7 @@ An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the five att
 
 ## Writes
 
-Every write is one request, but for the follow-ups of an attach or detach with many declared out-edges. A transaction holds at most 100 operations. Every attribute name in an expression is a placeholder (`#<name>`, or `#pN` for a property): several of grady's names are DynamoDB reserved words, and a property key may be one.
+Every write is one request, but for an attach, which first takes its parent's count (one UpdateItem per tree), and the follow-ups of an attach or detach with many declared out-edges. A transaction holds at most 100 operations. Every attribute name in an expression is a placeholder (`#<name>`, or `#pN` for a property): several of grady's names are DynamoDB reserved words, and a property key may be one.
 
 | Operation | DynamoDB request | Contents |
 |---|---|---|
