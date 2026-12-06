@@ -9,8 +9,8 @@ use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, IndexQuery, Key, KeyRange, Membership, Place, Read, Record, Reindex,
-    TreeIndex, Ulid, VertexDelete, VertexUpdate, VertexWrite,
+    IndexItem, IndexKeys, IndexQuery, Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, Ulid,
+    VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -340,7 +340,7 @@ impl Memory {
     fn delete_edge(&self, write: EdgeDelete) -> Result<(), StoreError> {
         let detached = |d: &Detach| {
             let reindexed = d.reindex.as_ref().map_or(0, |r| r.edges.len());
-            usize::from(d.membership.is_some()) + reindexed
+            1 + reindexed
         };
         let detach = write.detach.iter().map(detached).sum::<usize>();
         transaction(write.degree.len() + write.delete.len() + detach)?;
@@ -369,8 +369,8 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
             let child = record(&mut items, &d.child);
-            let changed = |m: &Membership| (child.revision, &child.born) != (m.revision, &m.born);
-            if child.label != d.label || d.membership.as_ref().is_some_and(changed) {
+            let m = &d.membership;
+            if child.label != d.label || (child.revision, &child.born) != (m.revision, &m.born) {
                 return Err(StoreError::Conflict);
             }
             if d.reindex
@@ -395,14 +395,12 @@ impl Memory {
         for d in write.detach {
             let child = &mut record(&mut items, &d.child).trees;
             child.entry(d.tree.clone()).or_default().ancestors.clear();
-            if let Some(membership) = d.membership {
-                let child = record(&mut items, &d.child);
-                child.trees.entry(d.tree.clone()).or_default().path = None;
-                if bumped.insert(d.child.clone()) {
-                    child.revision += 1;
-                }
-                items.remove(&membership.key);
+            let child = record(&mut items, &d.child);
+            child.trees.entry(d.tree.clone()).or_default().path = None;
+            if bumped.insert(d.child.clone()) {
+                child.revision += 1;
             }
+            items.remove(&d.membership.key);
             reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));
             let parent = &mut record(&mut items, &d.parent).trees;
             parent.entry(d.tree).or_default().children -= 1;

@@ -353,7 +353,8 @@ fn vertex_update(
         if d.child == *key {
             names.insert(up, format!("{UP}{}", d.tree));
         }
-        if let Some(m) = d.membership.as_ref().filter(|_| d.child == *key) {
+        if d.child == *key {
+            let m = &d.membership;
             let tag = format!("d{i}");
             unchanged(
                 &mut conditions,
@@ -399,10 +400,7 @@ fn vertex_update(
     }
     // One revision step however many path-indexed trees the write moves the vertex in: an
     // update names `rev` once.
-    let moved = attach.iter().any(|a| a.child == *key)
-        || detach
-            .iter()
-            .any(|d| d.child == *key && d.membership.is_some());
+    let moved = attach.iter().any(|a| a.child == *key) || detach.iter().any(|d| d.child == *key);
     if moved {
         add.push(format!("#{REVISION} :one"));
         values.insert(":one".into(), number(1));
@@ -658,7 +656,7 @@ pub async fn delete_edge(
             None,
         )?);
     }
-    for key in (write.detach.iter()).flat_map(|d| d.membership.as_ref().map(|m| &m.key)) {
+    for key in (write.detach.iter()).map(|d| &d.membership.key) {
         items.push(delete_key(table, key.clone())?);
     }
     for (key, keys) in write

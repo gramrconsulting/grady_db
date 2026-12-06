@@ -605,10 +605,7 @@ where
         false => detaching(edge, &roles, get_vertices_fn, &query_edges_fn).await?,
     };
     // As in an attach.
-    let operations = 4 + detach
-        .iter()
-        .map(|d| usize::from(d.membership.is_some()))
-        .sum::<usize>();
+    let operations = 4 + detach.len();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
@@ -1178,11 +1175,11 @@ where
         let labels = &declared.edge_labels;
         let reindex = reindexing(labels, child, record, None, Some(&removed), query_edges_fn);
         let reindex = reindex.await?;
-        let membership = Some(Membership {
+        let membership = Membership {
             key: membership_key(tree, child),
             revision: record.revision,
             born: record.born.clone(),
-        });
+        };
         detach.push(Detach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),

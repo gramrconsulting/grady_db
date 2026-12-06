@@ -173,7 +173,7 @@ pub struct Attach {
     pub label: String,
     pub ancestors: Vec<String>,
     pub index: Indexed,
-    /// Set in the path-indexed tree when its index declares edge labels.
+    /// Set when the tree declares edge labels.
     pub reindex: Option<Reindex>,
 }
 
@@ -205,13 +205,13 @@ pub struct Detach {
     pub child: Key,
     pub label: String,
     pub ancestors: Vec<String>,
-    /// Set in the path-indexed tree: the child's membership item and path go too.
-    pub membership: Option<Membership>,
-    /// Set in the path-indexed tree when its index declares edge labels.
+    /// The child's membership item and path go too.
+    pub membership: Membership,
+    /// Set when the tree declares edge labels.
     pub reindex: Option<Reindex>,
 }
 
-/// Part of a [`Detach`] in the path-indexed tree: the child's membership item `key` goes; the
+/// Part of a [`Detach`]: the child's membership item `key` goes; the
 /// child must still be at `revision` and `born` as read, and its revision moves on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Membership {
