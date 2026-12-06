@@ -3936,17 +3936,20 @@ async fn tree_steps_read_the_tree_state() {
 
     let up = from("m1").ancestors(org());
     assert_eq!(run(up.clone()).await, ["acme", "hall", "north"].map(v));
+    // The tree indexes are GSIs, read eventually consistent.
     let down = from("acme").descendants(org(), None);
-    assert_eq!(run(down.clone()).await, ["hall", "m1", "north"].map(v));
+    let all = ["hall", "m1", "north"].map(v).to_vec();
+    assert_eventually(async || run(down.clone()).await, all).await;
     let below = from("acme").descendants(org(), sensors());
-    assert_eq!(run(below.clone()).await, [v("m1")]);
+    assert_eventually(async || run(below.clone()).await, vec![v("m1")]).await;
     let site = |b: traversal::Body| b.has_label(Label::parse("site").unwrap());
     assert_eq!(run(from("m1").nearest(org(), site)).await, [v("north")]);
 
     detach(&client, &table, &sensor).await.unwrap();
     assert_eq!(run(up).await, []);
-    assert_eq!(run(down).await, ["hall", "north"].map(v));
-    assert_eq!(run(below).await, []);
+    let left = ["hall", "north"].map(v).to_vec();
+    assert_eventually(async || run(down.clone()).await, left).await;
+    assert_eventually(async || run(below.clone()).await, vec![]).await;
 }
 
 /// Runs a write again while it is refused as a conflict or for capacity, as a caller would.
@@ -3986,25 +3989,21 @@ async fn descendants_beyond_one_query_page_are_all_read() {
         .await;
     added.into_iter().collect::<Result<(), _>>().unwrap();
     let partition = subtree_partition(&org(), &v("hub"));
-    let first_page = client
-        .query()
-        .table_name(&table)
-        .index_name("subtree")
-        .key_condition_expression("#pk = :pk")
-        .expression_attribute_names("#pk", "sbtr")
-        .expression_attribute_values(":pk", AttributeValue::S(partition))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        first_page.last_evaluated_key().is_some(),
-        "the membership items must span several pages for this test to mean anything"
-    );
+    let first_page = async || {
+        let query = (client.query().table_name(&table).index_name("subtree"))
+            .key_condition_expression("#pk = :pk")
+            .expression_attribute_names("#pk", "sbtr")
+            .expression_attribute_values(":pk", AttributeValue::S(partition.clone()));
+        query.send().await.unwrap()
+    };
+    // The membership items must span several pages for this test to mean anything; the GSI
+    // fills eventually.
+    let paged = async || first_page().await.last_evaluated_key().is_some();
+    assert_eventually(paged, true).await;
 
     let below = Traversal::v_unchecked([v("hub")]).descendants(org(), None);
-    let found = run_ids(&client, &table, &below).await;
     let expected: Vec<VertexId> = sensors.iter().map(|s| v(s)).collect();
-    assert_eq!(found, expected);
+    assert_eventually(async || run_ids(&client, &table, &below).await, expected).await;
 }
 
 /// Given things whose ids hold `#`, `%`, `|` and NUL or look like keys, age indexed both ways,
@@ -4083,7 +4082,8 @@ async fn ids_with_key_characters_survive_every_operation() {
     let run = async |traversal: Traversal| run_ids(&client, &table, &traversal).await;
     let from = |id: &str| Traversal::v_unchecked([v(id)]);
     let down = || from("a").descendants(org(), None);
-    assert_eq!(run(down()).await, [odd, "O#x#y", "a#b"].map(v));
+    let below = [odd, "O#x#y", "a#b"].map(v).to_vec();
+    assert_eventually(async || run(down()).await, below).await;
     let up = from("O#x#y").ancestors(org());
     assert_eq!(run(up).await, ["a", "a#b"].map(v));
     let thirty = Traversal::v_has(&indexes, key("age"), Value::Int(30)).unwrap();
@@ -4107,7 +4107,8 @@ async fn ids_with_key_characters_survive_every_operation() {
     .await
     .unwrap();
     assert_eq!(read_v(&client, &table, odd).await, None);
-    assert_eq!(run(down()).await, ["O#x#y", "a#b"].map(v));
+    let below = ["O#x#y", "a#b"].map(v).to_vec();
+    assert_eventually(async || run(down()).await, below).await;
 }
 
 fn float(f: f64) -> Value {
