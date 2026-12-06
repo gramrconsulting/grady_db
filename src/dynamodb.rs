@@ -207,6 +207,8 @@ const SK: &str = "sk";
 const UP: &str = "up#";
 /// The vertex attribute counting its children in a tree; absent until it has had one.
 const KIDS: &str = "chldn#";
+/// Per tree: the vertex's path, under a name no GSI uses.
+const PTH: &str = "pth#";
 
 /// The vertex attributes of the path-indexed tree: the path (sort key of the `subtree` and
 /// `labels` GSIs), their partition keys, the partition and sort key of the `children` GSI,
@@ -321,6 +323,12 @@ fn vertex_update(
                 names.insert(placeholder(name), name.to_owned());
                 values.insert(value_of(name), AttributeValue::S(value.to_owned()));
             }
+            set.push(format!("#ap{i} = :ap{i}"));
+            names.insert(format!("#ap{i}"), format!("{PTH}{}", a.tree));
+            values.insert(
+                format!(":ap{i}"),
+                AttributeValue::S(keys.path.as_str().to_owned()),
+            );
         }
         if let Some(index) = a.index.as_ref().filter(|_| a.parent == *key) {
             // The child's path extends the parent's as read: a parent moved since has another.
@@ -379,6 +387,8 @@ fn vertex_update(
                 remove.push(placeholder(name));
                 names.insert(placeholder(name), name.to_owned());
             }
+            remove.push(format!("#dp{i}"));
+            names.insert(format!("#dp{i}"), format!("{PTH}{}", d.tree));
         }
         if d.child == *key || d.parent == *key {
             names.insert(kids, format!("{KIDS}{}", d.tree));
@@ -1233,6 +1243,9 @@ fn record_of(item: &Item) -> Result<Record, StoreError> {
                 trees.entry(tree.to_owned()).or_default().ancestors = up;
             } else if let Some(tree) = name.strip_prefix(KIDS) {
                 trees.entry(tree.to_owned()).or_default().children = number(name)?;
+            } else if let Some(tree) = name.strip_prefix(PTH) {
+                let path = TreePath::parse(value.as_s().ok()?)?;
+                trees.entry(tree.to_owned()).or_default().path = Some(path);
             }
         }
         // The five index keys are written and removed together: some but not all is malformed.

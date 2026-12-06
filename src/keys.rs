@@ -1,7 +1,7 @@
 //! Key layout of every item. Pure: no DynamoDB types.
 //!
 //! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `lbl`, `dgr`, `rev`, `crtd`,
-//!   per tree `up#<tree>` and `chldn#<tree>`, and one per property
+//!   per tree `up#<tree>`, `chldn#<tree>` and `pth#<tree>`, and one per property
 //! - Index:    pk = `P#<property key>#<S|I|F|B>#<value>`, sk = `V#<id>`, for declared property keys
 //! - Range:    pk = `R#<property key>#<S|I|F>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
@@ -143,6 +143,8 @@ pub struct Place {
     pub ancestors: Vec<String>,
     /// How many children it has.
     pub children: u64,
+    /// Its path, in the path-indexed tree while it has a parent there.
+    pub path: Option<TreePath>,
 }
 
 /// An edge item as stored: its key and the edge's properties, not yet validated.

@@ -5583,6 +5583,7 @@ mod tests {
                     let place = Place {
                         ancestors: chain[..depth].iter().map(|a| a.to_string()).collect(),
                         children: u64::from(depth < 3),
+                        path: None,
                     };
                     record.trees.insert("nodes".into(), place);
                 }
@@ -5717,6 +5718,7 @@ mod tests {
                 let place = Place {
                     ancestors: ancestors.iter().map(|a| a.to_string()).collect(),
                     children,
+                    path: None,
                 };
                 let record = Record {
                     label: kind.into(),
@@ -5781,6 +5783,7 @@ mod tests {
                 let place = Place {
                     ancestors: ancestors.iter().map(|a| a.to_string()).collect(),
                     children,
+                    path: None,
                 };
                 let record = Record {
                     label: kind.into(),

@@ -303,10 +303,11 @@ impl Memory {
             let child = &mut record(&mut items, &a.child).trees;
             child.entry(a.tree.clone()).or_default().ancestors = a.ancestors;
             let parent = record(&mut items, &a.parent);
-            parent.trees.entry(a.tree).or_default().children += 1;
+            parent.trees.entry(a.tree.clone()).or_default().children += 1;
             if let Some(i) = a.index {
                 let child = record(&mut items, &a.child);
                 child.position.keys = Some(i.keys.clone());
+                child.trees.entry(a.tree.clone()).or_default().path = Some(i.keys.path.clone());
                 child.revision += 1;
                 let (label, properties, keys) = (a.label, i.properties, i.keys);
                 let member = Item::Membership {
@@ -390,6 +391,7 @@ impl Memory {
             if let Some(membership) = d.membership {
                 let child = record(&mut items, &d.child);
                 child.position.keys = None;
+                child.trees.entry(d.tree.clone()).or_default().path = None;
                 child.revision += 1;
                 items.remove(&membership.key);
             }

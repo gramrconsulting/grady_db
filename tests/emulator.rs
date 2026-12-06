@@ -2035,7 +2035,7 @@ async fn plant(test: &str) -> (Client, String) {
     (client, table)
 }
 
-/// The place in org stored on `id`'s vertex item: its ancestors and its child count.
+/// The place in org stored on `id`'s vertex item: its ancestors, its child count and its path.
 async fn place(client: &Client, table: &str, id: &str) -> Place {
     let record = db_get_vertex(client, table, vertex_key(&v(id)), Read::Strong)
         .await
@@ -2080,6 +2080,7 @@ async fn attaching_writes_the_tree_state_in_the_edge_transaction() {
     let place_of = |ancestors: &[&str], children| Place {
         ancestors: ancestors.iter().map(|a| ns(a)).collect(),
         children,
+        path: None,
     };
     assert_eq!(place(&client, &table, "acme").await, place_of(&[], 1));
     assert_eq!(
@@ -2170,6 +2171,7 @@ async fn a_removal_of_an_edge_attached_since_the_read_is_refused() {
     let under_hall = Place {
         ancestors: vec![ns("hall")],
         children: 0,
+        path: None,
     };
     assert_eq!(place(&client, &table, "m1").await, under_hall);
     assert_eq!(place(&client, &table, "hall").await.children, 1);
@@ -2577,6 +2579,31 @@ async fn a_path_tree_attach_puts_the_membership_item_in_dynamodb() {
     assert_eq!(raw().await, Some(expected));
     detach_path(&client, &table, &site).await.unwrap();
     assert_eq!(raw().await, None);
+}
+
+/// Given acme and west in DynamoDB and the org tree indexed by path
+/// When west is attached under acme, then detached
+/// Then attached, west's vertex item holds its path under pth#org and reads it back in its
+/// place in org; detached, it holds none.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_path_tree_vertex_keeps_its_path_in_dynamodb() {
+    let (client, table) = plant("path-pth").await;
+    add_v(&client, &table, &vertex("west", "site", &[]))
+        .await
+        .unwrap();
+    let site = edge("acme", "has_site", "west");
+
+    attach_path(&client, &table, &site).await.unwrap();
+    let path = path_under(&client, &table, "west", "").await;
+    let raw = raw_vertex(&client, &table, "west").await;
+    assert_eq!(raw.get("pth#org"), Some(&AttributeValue::S(path.clone())));
+    let attached = place(&client, &table, "west").await.path;
+    assert_eq!(attached.map(|p| p.as_str().to_owned()), Some(path));
+    detach_path(&client, &table, &site).await.unwrap();
+    let raw = raw_vertex(&client, &table, "west").await;
+    assert_eq!(raw.get("pth#org"), None);
+    assert_eq!(place(&client, &table, "west").await.path, None);
 }
 
 /// Given west (a site) attached under acme in DynamoDB, the org tree indexed by path, one

@@ -1413,6 +1413,26 @@ mod tests {
         assert_eq!(path_of(&g, "c").await, path(&[2]));
     }
 
+    /// Given a and b in a path tree
+    /// When b is attached under a, then detached
+    /// Then attached, b's vertex keeps its path (the memory's ULID 0) in its place in org;
+    /// detached, it has none.
+    #[tokio::test]
+    async fn the_vertex_keeps_its_path_in_its_place() {
+        let g = pathed(0);
+        let place = async || {
+            let key = crate::keys::vertex_key(&v("b"));
+            let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();
+            record.unwrap().trees.remove("org").unwrap_or_default()
+        };
+        grown(&g, &[("a", "b")]).await;
+
+        let attached = place().await.path.map(|p| p.as_str().to_owned());
+        assert_eq!(attached, Some(path(&[0])));
+        g.remove_edge("a", "has", "b").await.unwrap();
+        assert_eq!(place().await.path, None);
+    }
+
     /// Given an attach of c under a computed from a read
     /// When b is attached under a after that read
     /// Then the attach of c succeeds too: siblings take no counter of their parent's, so c gets
