@@ -23,7 +23,7 @@ Status: built. One tree a table can be indexed by path (`PathIndex`); closure tr
 
 ### Ordinal path
 
-- Each parent keeps a counter `nxt`, the ordinal of its next child, never reused. It moves in the attach transaction under the condition that it is as read.
+- Each parent keeps a counter `nxt`, the ordinal of its next child, never reused. It moves in the attach transaction under the condition that it is as read. (Since 2026-12-06 a component is a ULID instead and there is no `nxt`; the measurements below predate that. See [design.md](design.md).)
 - A path is one component per level: the child's ordinal in base 36, led by its digit count (`0` is `10`, `36` is `210`). No component is a prefix of another, so every descendant's path starts with its ancestor's and nothing else does.
 - A component is 2 to 5 bytes for up to 1.6 million children, so the deepest tree the library allows (96 levels) stays under 500 bytes of the 1,024-byte sort key, whatever the ids are.
 

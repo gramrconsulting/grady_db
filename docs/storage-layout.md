@@ -25,7 +25,7 @@ Every `<id>`, `<source>`, `<target>`, `<ancestor>` and `<descendant>` is escaped
 - `#up#<tree>` (S): the vertex's ancestors in that tree, root-most first, each escaped, joined by `#`. Absent when it has no parent.
 - `#kids#<tree>` (N): its child count in that tree. Absent until it first has a child, then left at 0 when the last one goes.
 
-- `#path`, `#sub`, `#lab`, `#kid`, `#sib` (S) and `#nxt` (N): its place in the path-indexed tree, below.
+- `#path`, `#sub`, `#lab`, `#kid`, `#sib` (S): its place in the path-indexed tree, below.
 
 The `#` attributes are bookkeeping, never properties. Items written before these attributes existed (unprefixed names, the properties in one `props` map, no `#born`) read as malformed; there is no migration. A table keyed on `pk` and `sk` must be created again with `#pk` and `#sk`: every request to it fails on the key schema.
 
@@ -72,15 +72,14 @@ One declared tree of a table may be indexed by path (`PathIndex`) instead of clo
 
 | Attribute | Value | Present |
 |---|---|---|
-| `#path` | one component per level below the root: the vertex's ordinal among its parent's children in base 36, led by its digit count in base 36 (`0` is `10`, `36` is `210`) | while it has a parent |
+| `#path` | one component per level below the root: a ULID given at the attach, its 26 lower-case Crockford digits led by their count in base 36, `q` (27 bytes) | while it has a parent |
 | `#sub` | `S#<head>`: the id of its ancestor `partition_depth` levels below the root, or its own id at or above that depth | while it has a parent |
 | `#lab` | `L#<head>#<label>` | while it has a parent |
 | `#kid` | `K#<parent>` | while it has a parent |
 | `#sib` | `<label>#<id>` | while it has a parent |
-| `#nxt` | the ordinal its next child gets | once it has had a child |
 
-- No component is a prefix of another, so a path starts with exactly its ancestors' paths. A component is 2 bytes for the first 36 children of a parent and 14 at most.
-- `#nxt` only grows: a detached child's ordinal is not given out again, so a path never names two vertices.
+- Each component is led by its length, so no component is a prefix of another and a path starts with exactly its ancestors' paths. A ULID is unique, so a path never names two vertices, a detached child's included.
+- Paths written before ULIDs have ordinal components (the child's ordinal in base 36 led by its digit count: `0` is `10`) and stay valid: new children under them get ULID components, and an old component never equals a new one (2 to 14 bytes against 27). Such parents may still carry a `#nxt` (N) counter; it is ignored and left as it is.
 - A vertex `partition_depth` levels below a root heads a partition: it and everything under it share `#sub` (and `#lab` per label). A vertex above that depth has a partition of its own. The key holds the head's id, so a read from a head needs no path, and two roots never share a partition.
 
 The table must have three GSIs, each with string keys and projecting every attribute (`ALL`), as each property is an attribute of its own:
@@ -91,7 +90,7 @@ The table must have three GSIs, each with string keys and projecting every attri
 | `labels` | `#lab` | `#path` | the same, of one label |
 | `children` | `#kid` | `#sib` | a vertex's children, of one label with `begins_with(#sib, <label>#)` |
 
-Every write to an attached vertex item rewrites its three index entries, as every attribute is projected: a property write, and also an edge write that only moves `#degree`, `#kids#<tree>` or `#nxt`.
+Every write to an attached vertex item rewrites its three index entries, as every attribute is projected: a property write, and also an edge write that only moves `#degree` or `#kids#<tree>`.
 
 #### Edges in the labels index
 
@@ -138,7 +137,7 @@ A self-loop has one vertex update adding 2, as a transaction may not touch an it
 - Attach (`add_edge` of an edge whose label is in a declared tree): both ends are read first (one BatchGetItem). The child's update sets `#up#<tree>` under the condition that it has no `#up#<tree>`, no or zero `#kids#<tree>`, and its `#label` as read (the closure items carry it). The parent's update adds 1 to `#kids#<tree>` under the condition that its `#up#<tree>` is as read (or absent). One closure item per ancestor of the child, the parent included. Operations: 2 edge items + 2 vertex updates + one per ancestor, so a vertex may be at most 96 levels below its root.
 - Detach (`remove_edge` of the edge through which the child hangs under the parent): the child is read first. The child's update removes `#up#<tree>` under the condition that it is as read, the child has no children and its `#label` is as read; the parent's update adds -1 to `#kids#<tree>`. Its closure items are deleted.
 - Stay (`remove_edge` of a tree-label edge through which the child was read not hanging: added without the tree declared, or the child missing): the child's update is conditioned on `#up#<tree>` being as read (absent if none), so an edge attached since the read is not removed from under its child.
-- In the path-indexed tree an attach writes no closure item. The child's update also sets `#path`, `#sub`, `#lab`, `#kid` and `#sib`; the parent's also adds 1 to `#nxt` under the condition that `#nxt` (absent if it never had a child) and its own `#path` (absent for a root) are as read. 4 operations at any depth; a path over 1,024 bytes is refused before the write (`PathTooLong`). A detach removes the five attributes from the child and leaves the parent's `#nxt`.
+- In the path-indexed tree an attach writes no closure item. The child's update also sets `#path` (the parent's as read plus a new ULID component), `#sub`, `#lab`, `#kid` and `#sib`; the parent's is also conditioned on its own `#path` (absent for a root) as read, and writes no counter, so siblings attached at once do not conflict. 4 operations at any depth; a path over 1,024 bytes (about 37 levels) is refused before the write (`PathTooLong`). A detach removes the five attributes from the child.
 - An edge of a label `edge_labels` declares: its source is read first (strongly; alone, or in the batch read of both ends when the edge is also a tree edge). The source's update is conditioned on `#path` and `#sub` as read (`attribute_not_exists(#path)` if it had none), so a source attached, detached or moved since is `Conflict`. If an attach in the same write places the source, the edge gets its new keys.
 - When `edge_labels` declares any label, an attach or detach in the path-indexed tree also queries the child's out-edges of those labels (strongly, one query per label prefix, none for a child of degree 0), conditions the child's update on `#degree` as read, and adds one Update per edge, as many as fit (96 beside the 4 operations of the edge, fewer with closure items): `SET #lab, #path` (attach) or `REMOVE #lab, #path` (detach), condition `attribute_exists(#pk)`. The edge a detach deletes is left out, as a transaction may not touch an item twice. The degree does not catch one edge added and another removed since the read (a `shortcut:` in `logic`).
 - The edges beyond those follow once the transaction is done, as `reindex_edges` writes (Writes table): 99 edges each, one after another, each conditioned on the child still having the `#path` and `#sub` just written (none, after a detach). Until they land, those edges' items keep their old `#lab` and `#path`, so `subtree_out_e` may find them at the old place or miss them at the new one. An edge removed in between is left out and its chunk sent again, and afterwards the child's declared out-edges are queried again (strongly) and all written again: one removed past the transaction's edges may have been swapped for one added before the commit, which the degree condition does not catch; a child moved again in between makes the rest stop, as that move re-indexes every edge of the child itself. Any other failure leaves the attach or detach done and returns `ReindexIncomplete`; `reindex_out_edges` on the child repairs it, as does its next move.

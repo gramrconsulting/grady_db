@@ -293,7 +293,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### A tree indexed by path
 
-Name the tree in the handle's `path_index`. Each vertex then carries its path below its root (one short component per level: its ordinal among its parent's children), and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` work as in any tree.
+Name the tree in the handle's `path_index`. Each vertex then carries its path below its root (one 27-byte component per level: a ULID given when it is attached), and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` work as in any tree.
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, PathIndex, Properties, Tree, TreeName, Trees};
@@ -326,14 +326,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`#sub`, `#path`), `labels` (`#lab`, `#path`) and `children` (`#kid`, `#sib`). See [docs/storage-layout.md](docs/storage-layout.md).
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item, as in any tree.
-- An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level while a parent has had at most 36 children.
-- Children of one parent attached at the same time conflict (`Conflict`): retry.
+- An attach is 4 operations at any depth and writes no closure item, so the depth limit is the path: 1,024 bytes (`PathTooLong`), 27 bytes a level, so about 37 levels.
 - `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
   - From a vertex at that depth, `descendants` is one round trip: the vertex's read and the query of its partition run together.
   - From a vertex below it, one query more; from above it, one query per level down to it and one per partition, in parallel.
   - With one root per tenant, 0 gives each tenant its own partition. With one shared root above the tenants, set the depth of the tenant (2 for root, partner, company).
   - A partition is one DynamoDB partition key: a very large subtree under one head can throttle. Changing the depth means rewriting every vertex's keys.
-- Children of one parent attached at the same time conflict (`Conflict`), as each takes the parent's next ordinal: retry, or attach the children of one parent one after another.
 - A table written with the tree as a closure tree is not converted: there is no backfill. Write the tree again, top-down.
 
 ### Edges indexed by their source's path
@@ -635,13 +633,12 @@ Write amplification:
 ## Limits and known gaps
 
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
-- **Tree depth.** A closure tree holds a vertex at most 96 levels below its root (one transaction of at most 100 operations). A path-indexed tree is limited by its 1,024-byte path instead (`PathTooLong`): 2 bytes a level while each parent has had at most 36 children, up to 14 bytes for a parent with very many. Ordinals are never reused, so children detached still count.
+- **Tree depth.** A closure tree holds a vertex at most 96 levels below its root (one transaction of at most 100 operations). A path-indexed tree is limited by its 1,024-byte path instead (`PathTooLong`): 27 bytes a level (a ULID led by its length), so about 37 levels; levels attached before ULIDs took 2 to 14 bytes and leave more room below them.
 - **Transaction size.** One `update_vertex` with many indexed keys can exceed 100 operations (`TransactionTooLarge`), and there are no cascading deletes: a vertex with edges cannot be deleted until they are removed.
 - **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
-- **Attaches under one parent are serial.** Each child takes the parent's next ordinal (`#nxt`), so two attaches at once under one parent conflict; the caller retries on `Conflict` or attaches them one after another.
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one ancestor (closure tree) or of one partition head (path index), and all children of one parent are each one partition. A popular value or a big hub can throttle: attaching 1,200 leaves under one hub throttled a new table.
-- **Not suited to write-heavy systems.** By design the three path-index GSIs copy every attribute of an attached vertex, so each write to it, grady's counters included (`#degree`, `#kids#`, `#nxt`), is written four times and stored four times. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the tree: they are in no GSI.
+- **Not suited to write-heavy systems.** By design the three path-index GSIs copy every attribute of an attached vertex, so each write to it, grady's counters included (`#degree`, `#kids#`), is written four times and stored four times. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the tree: they are in no GSI.
 - **Declare before writing.** Indexes and trees cover only what was written while they were declared, and there is no backfill, except `Graph::reindex_out_edges` for the edge index. Pass the same declarations everywhere.
 - **Numbers.** Integers and floats are separate types: predicates and indexes never match one against the other. A `Float` is stored as its 8 bytes (`B`) so every f64 round-trips exactly, so DynamoDB features that need a number cannot use it: a vector index, a numeric GSI sort key, a numeric condition or filter. Store such values as `Int` (a scaled integer where the scale does not matter, as for cosine distance).
 - **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. Tree reads through the path index cannot be made strongly consistent at all. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
