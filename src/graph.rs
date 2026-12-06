@@ -1498,6 +1498,47 @@ mod tests {
         assert_eq!(path_of(&g, "c").await, path(&[1, 3]));
     }
 
+    /// Given r, and c labelled node and named C, in a path tree partitioned at its roots
+    /// When c is attached under r, then detached
+    /// Then attached, c's membership item (V#c, T#org) holds its label, its properties as read
+    /// and its keys: path 0, partition S#org#r, L#org#r#node, K#org#r and node#c; detached, it
+    /// is gone.
+    #[tokio::test]
+    async fn an_attach_puts_the_membership_item_and_a_detach_deletes_it() {
+        let memory = Memory::new();
+        let g = Graph {
+            storage: memory.storage(),
+            ..pathed(0)
+        };
+        let named = [("name", Value::Str("C".into()))];
+        g.add_vertex("r", "node", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        g.add_vertex("c", "node", named.clone()).await.unwrap();
+        let member = Key {
+            pk: "V#c".into(),
+            sk: "T#org".into(),
+        };
+
+        g.add_edge("r", "has", "c", [] as [(&str, Value); 0])
+            .await
+            .unwrap();
+        let expected = crate::memory::Item::Membership {
+            label: "node".into(),
+            properties: BTreeMap::from([("name".into(), Value::Str("C".into()))]),
+            keys: crate::keys::IndexKeys {
+                path: crate::keys::TreePath::parse(&path(&[0])).unwrap(),
+                subtree: "S#org#r".into(),
+                labels: "L#org#r#node".into(),
+                children: "K#org#r".into(),
+                sibling: "node#c".into(),
+            },
+        };
+        assert_eq!(memory.items().get(&member), Some(&expected));
+        g.remove_edge("r", "has", "c").await.unwrap();
+        assert_eq!(memory.items().get(&member), None);
+    }
+
     async fn revision_of(g: &Graph, id: &str) -> u64 {
         let key = crate::keys::vertex_key(&v(id));
         let record = (g.storage.get_vertex)((key, Read::Strong)).await.unwrap();

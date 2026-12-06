@@ -131,6 +131,9 @@ pub struct Indexed {
     /// moves on, as the attach copies its properties.
     pub revision: u64,
     pub born: String,
+    /// The child's membership item, put with its label, `keys` and these properties as read.
+    pub membership: Key,
+    pub properties: BTreeMap<String, Value>,
 }
 
 /// Where a vertex stands in one tree, as stored.
@@ -210,9 +213,9 @@ pub struct Detach {
     pub label: String,
     pub ancestors: Vec<String>,
     pub closure: Vec<Key>,
-    /// In the path-indexed tree: the child's index keys go too, it must still be at `revision`
-    /// and `born` as read, and its revision moves on, as the detach drops its copied properties.
-    pub indexed: bool,
+    /// In the path-indexed tree: the child's membership item and index keys go too, it must
+    /// still be at `revision` and `born` as read, and its revision moves on.
+    pub membership: Option<Key>,
     pub revision: u64,
     pub born: String,
     /// Set in the path-indexed tree when its index declares edge labels.
@@ -319,9 +322,12 @@ pub fn ancestors_from_list(list: &str) -> Option<Vec<String>> {
 pub fn vertex_key(vertex: &VertexId) -> Key {
     Key {
         pk: partition(vertex),
-        sk: "V".into(),
+        sk: VERTEX.into(),
     }
 }
+
+/// The sort key of every vertex item.
+pub const VERTEX: &str = "V";
 
 // shortcut: all vertices sharing one key and value are in one partition; bucket it when a value gets hot.
 fn index_partition(key: &PropertyKey, value: &Value) -> Option<String> {

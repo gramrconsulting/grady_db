@@ -23,9 +23,9 @@ use crate::domain::{Float, RESERVED, SEP, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, IndexQuery, IndexedEdge, Key, KeyRange, Place, Position, Read, Record,
-    Stay, TreeIndex, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
-    ancestors_from_list,
+    IndexItem, IndexKeys, IndexQuery, Indexed, IndexedEdge, Key, KeyRange, Place, Position, Read,
+    Record, Stay, TreeIndex, TreePath, Ulid, VERTEX, VertexDelete, VertexUpdate, VertexWrite,
+    ancestor_list, ancestors_from_list,
 };
 use crate::logic::StoreError;
 
@@ -363,7 +363,7 @@ fn vertex_update(
         if d.child == *key {
             names.insert(up, format!("{UP}{}", d.tree));
         }
-        if d.indexed && d.child == *key {
+        if d.membership.is_some() && d.child == *key {
             unchanged(
                 &mut conditions,
                 &mut names,
@@ -491,6 +491,11 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
     for key in write.attach.iter().flat_map(|a| &a.closure) {
         items.push(put_key(table, key.clone())?);
     }
+    for a in &write.attach {
+        if let Some(index) = &a.index {
+            items.push(membership_put(table, &a.label, index)?);
+        }
+    }
     // Each update of an out-edge given keys goes last, so its index tells it apart.
     let reindexed = items.len();
     for (key, keys) in write
@@ -510,6 +515,34 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
         Refusal::Condition(..) => StoreError::AlreadyExists,
         Refusal::Store(e) => e,
     })
+}
+
+/// The child's membership item of an attach: its label, properties as read and index keys.
+/// No condition: the child's update already holds it had no place in the tree.
+fn membership_put(
+    table: &str,
+    label: &str,
+    index: &Indexed,
+) -> Result<TransactWriteItem, StoreError> {
+    let keys = &index.keys;
+    let mut item = key_item(index.membership.clone());
+    item.insert(LABEL.into(), AttributeValue::S(label.to_owned()));
+    item.extend(attributes(index.properties.clone()));
+    for (name, value) in [
+        (PATH, keys.path.as_str()),
+        (SUBTREE, keys.subtree.as_str()),
+        (LABELS, keys.labels.as_str()),
+        (CHILDREN, keys.children.as_str()),
+        (SIBLING, keys.sibling.as_str()),
+    ] {
+        item.insert(name.into(), AttributeValue::S(value.to_owned()));
+    }
+    let put = Put::builder()
+        .table_name(table)
+        .set_item(Some(item))
+        .build()
+        .map_err(other)?;
+    Ok(TransactWriteItem::builder().put(put).build())
 }
 
 /// An update's clauses and placeholders, a property key being a placeholder's value as it may
@@ -635,7 +668,8 @@ pub async fn delete_edge(
             None,
         )?);
     }
-    for key in write.detach.iter().flat_map(|d| &d.closure) {
+    let closure = write.detach.iter().flat_map(|d| &d.closure);
+    for key in closure.chain(write.detach.iter().flat_map(|d| &d.membership)) {
         items.push(delete_key(table, key.clone())?);
     }
     for (key, keys) in write
@@ -771,6 +805,15 @@ pub async fn query_index(
         .index_name(index)
         .expression_attribute_names("#h", hash)
         .expression_attribute_values(":h", AttributeValue::S(query.partition));
+    // shortcut: membership items share the vertex GSIs, so only vertex items are read; drop
+    // this filter when the reads move to membership items.
+    let request = match query.index {
+        TreeIndex::Edges => request,
+        _ => request
+            .filter_expression("#sk = :vertex")
+            .expression_attribute_names("#sk", SK)
+            .expression_attribute_values(":vertex", AttributeValue::S(VERTEX.into())),
+    };
     let request = match query.prefix.is_empty() {
         true => request.key_condition_expression("#h = :h"),
         false => request

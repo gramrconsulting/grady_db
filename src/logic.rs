@@ -12,7 +12,7 @@ use crate::keys::{
     IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Position, Record, Reindex, Stay,
     TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
     closure_key, edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
-    label_partition, range_key, subtree_partition, vertex_from_key, vertex_key,
+    label_partition, membership_key, range_key, subtree_partition, vertex_from_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -449,7 +449,7 @@ where
 }
 
 /// [`add_edge`] where the tree `index` names is indexed by path: an attach there writes no
-/// closure item, so it is 4 operations at any depth. The child's path is the parent's as read
+/// closure item but the child's membership item, so it is 5 operations at any depth. The child's path is the parent's as read
 /// plus a ULID from `ulid_fn`, so siblings attached at once do not conflict; a parent moved
 /// since the read is a [`GraphError::Conflict`], as is a child whose revision moved since: the
 /// attach copies its properties, and moves its revision on. A path over 1,024 bytes is refused
@@ -606,7 +606,7 @@ where
     // As in an attach; a detach deletes no closure item beyond those the attach wrote.
     let operations = 4 + detach
         .iter()
-        .map(|d| d.closure.len() + usize::from(d.indexed))
+        .map(|d| d.closure.len() + usize::from(d.membership.is_some()))
         .sum::<usize>();
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
@@ -851,6 +851,8 @@ fn indexed(
     Ok(Indexed {
         revision: child_record.revision,
         born: child_record.born.clone(),
+        membership: membership_key(&index.tree, child),
+        properties: child_record.properties.clone(),
         above: parent_path.cloned(),
         keys: IndexKeys {
             path,
@@ -1133,18 +1135,18 @@ where
             Some(i) => reindexing(i, child, record, None, Some(&removed), query_edges_fn).await?,
             None => None,
         };
-        let indexed = path_index.is_some();
+        let membership = path_index.map(|_| membership_key(tree, child));
         detach.push(Detach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
             child: vertex_key(child),
             label: label.as_str().to_owned(),
-            closure: match indexed {
-                true => Vec::new(),
-                false => closure_items(tree, &ancestors, &label, child),
+            closure: match membership {
+                Some(_) => Vec::new(),
+                None => closure_items(tree, &ancestors, &label, child),
             },
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
-            indexed,
+            membership,
             revision: record.revision,
             born: record.born.clone(),
             reindex,

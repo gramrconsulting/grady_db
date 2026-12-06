@@ -24,7 +24,7 @@ use grady_db::graph::{Graph, Query, gte};
 use grady_db::keys::{
     EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexQuery, Key, Place, Position, Read,
     TreeIndex, TreePath, VertexDelete, VertexUpdate, closure_prefix, edge_key, edge_partition,
-    edge_prefix, escape, range_key, vertex_key,
+    edge_prefix, escape, membership_key, range_key, vertex_key,
 };
 use grady_db::logic::{
     GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
@@ -2529,6 +2529,51 @@ async fn raw_vertex(client: &Client, table: &str, id: &str) -> HashMap<String, A
         .consistent_read(true)
         .send();
     raw.await.unwrap().item.unwrap()
+}
+
+/// Given acme and west (a site with 3 floors) in DynamoDB and the org tree indexed by path,
+/// one partition per child of a root
+/// When west is attached under acme, then detached
+/// Then attached, west's membership item (its partition, T#org) holds its label, its floors and
+/// its index keys (heading its own partition, under acme) and nothing else; detached, it is gone.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_path_tree_attach_puts_the_membership_item_in_dynamodb() {
+    let (client, table) = plant("path-member").await;
+    let west = vertex("west", "site", &[("floors", Value::Int(3))]);
+    add_v(&client, &table, &west).await.unwrap();
+    let site = edge("acme", "has_site", "west");
+    let member = membership_key(&org(), &v("west"));
+    let raw = async || {
+        let get = (client.get_item().table_name(&table))
+            .key("pk", AttributeValue::S(member.pk.clone()))
+            .key("sk", AttributeValue::S(member.sk.clone()))
+            .consistent_read(true)
+            .send();
+        get.await.unwrap().item
+    };
+
+    attach_path(&client, &table, &site).await.unwrap();
+    let (acme, west) = (escape(&ns("acme")), escape(&ns("west")));
+    let s = |text: &str| AttributeValue::S(text.to_owned());
+    let path = path_under(&client, &table, "west", "").await;
+    let expected = HashMap::from([
+        ("pk".to_owned(), s(&format!("V#{west}"))),
+        ("sk".to_owned(), s("T#org")),
+        ("lbl".to_owned(), s("site")),
+        (
+            key("floors").as_str().to_owned(),
+            AttributeValue::N("3".into()),
+        ),
+        ("tpth".to_owned(), s(&path)),
+        ("sbtr".to_owned(), s(&format!("S#org#{west}"))),
+        ("lblx".to_owned(), s(&format!("L#org#{west}#site"))),
+        ("prnt".to_owned(), s(&format!("K#org#{acme}"))),
+        ("chld".to_owned(), s(&format!("site#{west}"))),
+    ]);
+    assert_eq!(raw().await, Some(expected));
+    detach_path(&client, &table, &site).await.unwrap();
+    assert_eq!(raw().await, None);
 }
 
 /// Attaches as the code before ULID components did: the child at the ordinal path `old`,

@@ -32,6 +32,12 @@ pub(crate) enum Item {
     Edge(BTreeMap<String, Value>, Option<EdgeIndexKeys>),
     Index,
     Closure,
+    /// A vertex's place in the path-indexed tree, with copies of its label and properties.
+    Membership {
+        label: String,
+        properties: BTreeMap<String, Value>,
+        keys: IndexKeys,
+    },
 }
 
 impl Memory {
@@ -289,8 +295,15 @@ impl Memory {
             parent.trees.entry(a.tree).or_default().children += 1;
             if let Some(i) = a.index {
                 let child = record(&mut items, &a.child);
-                child.position.keys = Some(i.keys);
+                child.position.keys = Some(i.keys.clone());
                 child.revision += 1;
+                let (label, properties, keys) = (a.label, i.properties, i.keys);
+                let member = Item::Membership {
+                    label,
+                    properties,
+                    keys,
+                };
+                items.insert(i.membership, member);
             }
             reindexed(&mut items, a.reindex.into_iter().flat_map(|r| r.edges));
             items.extend(a.closure.into_iter().map(|k| (k, Item::Closure)));
@@ -344,7 +357,7 @@ impl Memory {
             }
             let child = record(&mut items, &d.child);
             let changed = (child.revision, &child.born) != (d.revision, &d.born);
-            if child.label != d.label || (d.indexed && changed) {
+            if child.label != d.label || (d.membership.is_some() && changed) {
                 return Err(StoreError::Conflict);
             }
             if d.reindex
@@ -368,10 +381,11 @@ impl Memory {
         for d in write.detach {
             let child = &mut record(&mut items, &d.child).trees;
             child.entry(d.tree.clone()).or_default().ancestors.clear();
-            if d.indexed {
+            if let Some(membership) = d.membership {
                 let child = record(&mut items, &d.child);
                 child.position.keys = None;
                 child.revision += 1;
+                items.remove(&membership);
             }
             reindexed(&mut items, d.reindex.into_iter().flat_map(|r| r.edges));
             let parent = &mut record(&mut items, &d.parent).trees;
