@@ -1479,7 +1479,54 @@ mod tests {
             properties: &Properties,
         ) -> Result<(), GraphError> {
             let get = |keys| self.get_vertices(keys);
-            add_edge(e, properties, trees, get, |write| self.put_edge(write)).await
+            self.add_planned(trees, e, properties, get, |write| self.put_edge(write))
+                .await
+        }
+
+        /// Adds `e` with `trees` declared, each indexed by path, reading the ends with `get` and
+        /// writing with `put`, so a test can act between the read and the write.
+        async fn add_planned<G, GF, F, Fut>(
+            &self,
+            trees: &Trees,
+            e: &Edge,
+            properties: &Properties,
+            get: G,
+            put: F,
+        ) -> Result<(), GraphError>
+        where
+            G: FnOnce(Vec<Key>) -> GF,
+            GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+            F: FnOnce(EdgeWrite) -> Fut,
+            Fut: Future<Output = Result<(), StoreError>>,
+        {
+            let edges = |k| self.query_edges(k);
+            let reindex = |w| (self.1.reindex_edges)(w);
+            let ulid = || (self.1.ulid)();
+            let indexes = PathIndexes::from(trees);
+            add_edge_indexed(
+                e, properties, trees, &indexes, get, edges, put, reindex, ulid,
+            )
+            .await
+        }
+
+        /// Removes `e` as [`Store::add_planned`] adds one.
+        async fn remove_planned<G, GF, F, Fut>(
+            &self,
+            trees: &Trees,
+            e: &Edge,
+            get: G,
+            delete: F,
+        ) -> Result<(), GraphError>
+        where
+            G: FnOnce(Vec<Key>) -> GF,
+            GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+            F: FnOnce(EdgeDelete) -> Fut,
+            Fut: Future<Output = Result<(), StoreError>>,
+        {
+            let edges = |k| self.query_edges(k);
+            let reindex = |w| (self.1.reindex_edges)(w);
+            let indexes = PathIndexes::from(trees);
+            remove_edge_indexed(e, trees, &indexes, get, edges, delete, reindex).await
         }
 
         /// Adds the edge with the trees of [`trees`] declared.
@@ -1494,13 +1541,16 @@ mod tests {
             (p.ancestors, p.children)
         }
 
-        /// Every closure item, as "tree ancestor: sort key", sorted.
-        fn closure(&self) -> Vec<String> {
+        /// Every membership item, as "sort key partition label", sorted.
+        fn members(&self) -> Vec<String> {
             let items = self.0.borrow();
-            let closure = items.iter().filter(|(_, item)| **item == Item::Closure);
-            closure
-                .map(|(k, _)| format!("{}: {}", &k.pk[2..], k.sk))
-                .collect()
+            let member = |(k, item): (&Key, &Item)| match item {
+                Item::Membership { label, .. } => Some(format!("{} {} {label}", k.sk, k.pk)),
+                _ => None,
+            };
+            let mut found: Vec<String> = items.iter().filter_map(member).collect();
+            found.sort();
+            found
         }
 
         async fn update_e(
@@ -1526,10 +1576,9 @@ mod tests {
             target: &str,
         ) -> Result<(), GraphError> {
             let get = |keys| self.get_vertices(keys);
-            remove_edge(&edge(source, label, target), trees, get, |write| {
-                self.delete_edge(write)
-            })
-            .await
+            let e = edge(source, label, target);
+            self.remove_planned(trees, &e, get, |write| self.delete_edge(write))
+                .await
         }
 
         /// Removes the edge with the trees of [`trees`] declared.
@@ -2940,7 +2989,7 @@ mod tests {
 
     /// Given acme#1, north%, h#a#l#l and m# in the org tree, when acme#1 has_site north%,
     /// north% has_building h#a#l#l and h#a#l#l has_sensor m# are attached, then the ancestors and
-    /// closure items hold the ids, escaped in the keys; detaching m# removes its items again.
+    /// membership items hold the ids, escaped in the keys; detaching m# removes its item again.
     #[tokio::test]
     async fn ids_with_key_characters_attach_and_detach_in_a_tree() {
         let store = Store::default();
@@ -2966,20 +3015,17 @@ mod tests {
         );
         assert_eq!(store.place("north%", "org"), (names(&["acme#1"]), 1));
         assert_eq!(
-            store.closure(),
+            store.members(),
             [
-                "org#acme%231: building#002#h%23a%23l%23l",
-                "org#acme%231: sensor#003#m%23",
-                "org#acme%231: site#001#north%25",
-                "org#h%23a%23l%23l: sensor#001#m%23",
-                "org#north%25: building#001#h%23a%23l%23l",
-                "org#north%25: sensor#002#m%23",
+                "T#org V#h%23a%23l%23l building",
+                "T#org V#m%23 sensor",
+                "T#org V#north%25 site",
             ]
         );
 
         store.detach("h#a#l#l", "has_sensor", "m#").await.unwrap();
         assert_eq!(store.place("m#", "org"), (vec![], 0));
-        assert_eq!(store.closure().len(), 3);
+        assert_eq!(store.members().len(), 2);
     }
 
     fn float(f: f64) -> Value {
@@ -3173,10 +3219,10 @@ mod tests {
 
     /// Given acme, north, hall and m1, when acme has_site north, north has_building hall and
     /// hall has_sensor m1 are added with the org tree declared, then each child's ancestors are
-    /// its parent's plus the parent, each parent counts one child, and there is one closure
-    /// item per ancestor and descendant, keyed by the descendant's label and its depth below.
+    /// its parent's plus the parent, each parent counts one child, and each child has one
+    /// membership item in the tree, carrying its label.
     #[tokio::test]
-    async fn attaching_writes_the_ancestors_and_one_closure_item_per_ancestor() {
+    async fn attaching_writes_the_ancestors_and_one_membership_item_per_child() {
         let store = plant();
         store.attach("acme", "has_site", "north").await.unwrap();
         store.attach("north", "has_building", "hall").await.unwrap();
@@ -3190,14 +3236,11 @@ mod tests {
             (names(&["acme", "north", "hall"]), 0)
         );
         assert_eq!(
-            store.closure(),
+            store.members(),
             [
-                "org#acme: building#002#hall",
-                "org#acme: sensor#003#m1",
-                "org#acme: site#001#north",
-                "org#hall: sensor#001#m1",
-                "org#north: building#001#hall",
-                "org#north: sensor#002#m1",
+                "T#org V#hall building",
+                "T#org V#m1 sensor",
+                "T#org V#north site",
             ]
         );
         assert_eq!(store.edges(Direction::Out, "north", None).await.len(), 1);
@@ -3244,10 +3287,11 @@ mod tests {
     async fn a_tree_edge_from_a_vertex_to_itself_is_refused_before_any_storage_call() {
         let e = edge("acme", "has_site", "acme");
         let read = |_| async { panic!("no read") };
-        let found = add_edge(&e, &Properties::new(), &trees(), read, |_| async {
-            panic!("no write")
-        })
-        .await;
+        let write = |_| async { panic!("no write") };
+        let store = Store::default();
+        let found = store
+            .add_planned(&trees(), &e, &Properties::new(), read, write)
+            .await;
         assert_eq!(found, Err(GraphError::TreeLoop(org(), v("acme"))));
     }
 
@@ -3269,19 +3313,18 @@ mod tests {
     }
 
     /// Given the trees declared, when acme knows north is added, then nothing is read, and no
-    /// tree state or closure item is written: an edge of no declared tree is as before.
+    /// tree state or membership item is written: an edge of no declared tree is as before.
     #[tokio::test]
     async fn an_edge_of_no_declared_tree_reads_nothing() {
         let store = plant();
         let e = edge("acme", "knows", "north");
         let read = |_| async { panic!("no read") };
-        add_edge(&e, &Properties::new(), &trees(), read, |w| {
-            store.put_edge(w)
-        })
-        .await
-        .unwrap();
+        let write = |w| store.put_edge(w);
+        (store.add_planned(&trees(), &e, &Properties::new(), read, write))
+            .await
+            .unwrap();
         assert_eq!(store.place("north", "org"), (vec![], 0));
-        assert_eq!(store.closure(), Vec::<String>::new());
+        assert_eq!(store.members(), Vec::<String>::new());
         assert_eq!(store.degree("north"), 1);
     }
 
@@ -3301,13 +3344,12 @@ mod tests {
         assert_eq!(store.place("m3", "meters"), (names(&["m1", "m2"]), 0));
         assert_eq!(store.place("m3", "org"), (vec![], 0));
         assert_eq!(
-            store.closure(),
+            store.members(),
             [
-                "meters#m1: sensor#001#m2",
-                "meters#m1: sensor#002#m3",
-                "meters#m2: sensor#001#m3",
-                "org#hall: sensor#001#m1",
-                "org#hall: sensor#001#m2",
+                "T#meters V#m2 sensor",
+                "T#meters V#m3 sensor",
+                "T#org V#m1 sensor",
+                "T#org V#m2 sensor",
             ]
         );
     }
@@ -3324,7 +3366,7 @@ mod tests {
             store.attach("zeta", "has_site", "north").await.unwrap();
             store.put_edge(w).await
         };
-        let found = add_edge(&e, &Properties::new(), &trees(), read, write).await;
+        let found = (store.add_planned(&trees(), &e, &Properties::new(), read, write)).await;
 
         assert_eq!(found, Err(GraphError::Conflict));
         assert_eq!(store.place("north", "org"), (names(&["zeta"]), 0));
@@ -3338,7 +3380,7 @@ mod tests {
 
     /// Given north (a site) read for acme has_site north with org declared, when north is
     /// deleted and added again as a building before the write, then the write is refused as a
-    /// conflict and writes nothing: no closure item keeps the old label.
+    /// conflict and writes nothing: no membership item keeps the old label.
     #[tokio::test]
     async fn an_attach_whose_child_was_added_again_with_another_label_conflicts() {
         let store = plant();
@@ -3354,17 +3396,17 @@ mod tests {
             store.put_edge(w).await
         };
         let e = edge("acme", "has_site", "north");
-        let found = add_edge(&e, &Properties::new(), &trees(), read, write).await;
+        let found = (store.add_planned(&trees(), &e, &Properties::new(), read, write)).await;
 
         assert_eq!(found, Err(GraphError::Conflict));
         assert_eq!(*store.0.borrow(), before.into_inner());
-        assert_eq!(store.closure(), Vec::<String>::new());
+        assert_eq!(store.members(), Vec::<String>::new());
     }
 
     /// Given hall has_sensor m1 in org, read for its removal, when m1 is detached, deleted,
     /// added again as a meter and attached under hall again before the write (same ancestors),
-    /// then the write is refused as a conflict and writes nothing: m1's closure items under
-    /// its new label stay.
+    /// then the write is refused as a conflict and writes nothing: m1's membership item under
+    /// its new label stays.
     #[tokio::test]
     async fn a_detach_whose_child_was_added_again_with_another_label_conflicts() {
         let store = planted().await;
@@ -3379,48 +3421,11 @@ mod tests {
             store.delete_edge(w).await
         };
         let e = edge("hall", "has_sensor", "m1");
-        let found = remove_edge(&e, &trees(), read, write).await;
+        let found = store.remove_planned(&trees(), &e, read, write).await;
 
         assert_eq!(found, Err(GraphError::Conflict));
         assert_eq!(*store.0.borrow(), before.into_inner());
-        assert!(
-            store
-                .closure()
-                .contains(&"org#hall: meter#001#m1".to_owned())
-        );
-    }
-
-    /// A store holding a chain of n vertices c0 has_ c1 has_ ... in the org tree.
-    async fn chain(n: usize) -> Store {
-        let store = Store::default();
-        for i in 0..=n {
-            let id = format!("c{i}");
-            store.add_vertex(&vertex(&id, "node", &[])).await.unwrap();
-        }
-        for i in 1..n {
-            let (parent, child) = (format!("c{}", i - 1), format!("c{i}"));
-            store.attach(&parent, "has_", &child).await.unwrap();
-        }
-        store
-    }
-
-    /// Given a chain c0 .. c95, when c96 is attached under c95 (96 ancestors: 2 edge items,
-    /// 2 vertex updates and 96 closure items, 100 operations), then it is written; when c97 is
-    /// attached under c96 (101 operations), then it is refused before the write.
-    #[tokio::test]
-    async fn an_attach_beyond_100_operations_is_refused() {
-        let store = chain(97).await;
-        assert_eq!(store.place("c96", "org").0.len(), 96);
-        let before = store.0.borrow().clone();
-
-        let e = edge("c96", "has_", "c97");
-        let read = |keys| store.get_vertices(keys);
-        let found = add_edge(&e, &Properties::new(), &trees(), read, |_| async {
-            panic!("no write")
-        })
-        .await;
-        assert_eq!(found, Err(GraphError::TransactionTooLarge(101)));
-        assert_eq!(*store.0.borrow(), before);
+        assert!(store.members().contains(&"T#org V#m1 meter".to_owned()));
     }
 
     /// The plant with acme has_site north, north has_building hall, hall has_sensor m1 and m2
@@ -3439,23 +3444,20 @@ mod tests {
     }
 
     /// Given the planted tree, when hall has_sensor m1 is removed with org declared, then m1 has
-    /// no ancestors, hall counts one child, and every closure item of m1 is gone; the edge too.
+    /// no ancestors, hall counts one child, and m1's membership item is gone; the edge too.
     #[tokio::test]
-    async fn detaching_a_leaf_removes_its_ancestors_and_closure_items() {
+    async fn detaching_a_leaf_removes_its_ancestors_and_membership_item() {
         let store = planted().await;
         store.detach("hall", "has_sensor", "m1").await.unwrap();
 
         assert_eq!(store.place("m1", "org"), (vec![], 0));
         assert_eq!(store.place("hall", "org"), (names(&["acme", "north"]), 1));
         assert_eq!(
-            store.closure(),
+            store.members(),
             [
-                "org#acme: building#002#hall",
-                "org#acme: sensor#003#m2",
-                "org#acme: site#001#north",
-                "org#hall: sensor#001#m2",
-                "org#north: building#001#hall",
-                "org#north: sensor#002#m2",
+                "T#org V#hall building",
+                "T#org V#m2 sensor",
+                "T#org V#north site",
             ]
         );
         assert_eq!(store.edges(Direction::In, "m1", None).await, []);
@@ -3476,7 +3478,7 @@ mod tests {
     }
 
     /// Given m1 detached from hall, when zeta has_sensor m1 is added, then m1 hangs under zeta
-    /// alone, with zeta's closure item only.
+    /// alone, with one membership item.
     #[tokio::test]
     async fn a_detached_leaf_attaches_elsewhere() {
         let store = planted().await;
@@ -3484,10 +3486,10 @@ mod tests {
         store.attach("zeta", "has_sensor", "m1").await.unwrap();
 
         assert_eq!(store.place("m1", "org"), (names(&["zeta"]), 0));
-        let of_m1: Vec<String> = (store.closure().into_iter())
-            .filter(|item| item.ends_with("#m1"))
+        let of_m1: Vec<String> = (store.members().into_iter())
+            .filter(|item| item.contains("V#m1 "))
             .collect();
-        assert_eq!(of_m1, ["org#zeta: sensor#001#m1"]);
+        assert_eq!(of_m1, ["T#org V#m1 sensor"]);
     }
 
     /// Given hall read as able to take m3 under north's ancestors, when m1, m2 and then hall
@@ -3508,12 +3510,12 @@ mod tests {
             }
             store.put_edge(w).await
         };
-        let found = add_edge(&e, &Properties::new(), &trees(), read, write).await;
+        let found = (store.add_planned(&trees(), &e, &Properties::new(), read, write)).await;
 
         assert_eq!(found, Err(GraphError::Conflict));
         assert_eq!(store.place("m3", "org"), (vec![], 0));
         assert_eq!(store.place("hall", "org"), (vec![], 0));
-        assert_eq!(store.closure(), ["org#acme: site#001#north"]);
+        assert_eq!(store.members(), ["T#org V#north site"]);
     }
 
     /// Given m1 moved under zeta, and hall has_sensor m1 added again without the tree declared,
@@ -3530,7 +3532,7 @@ mod tests {
             store.delete_edge(w).await
         };
         let e = edge("hall", "has_sensor", "m1");
-        let found = remove_edge(&e, &trees(), read, write).await;
+        let found = store.remove_planned(&trees(), &e, read, write).await;
         assert_eq!(found, Err(GraphError::Conflict));
         assert_eq!(store.place("m1", "org"), (names(&["zeta"]), 0));
     }
@@ -3552,7 +3554,7 @@ mod tests {
             store.delete_edge(w).await
         };
         let e = edge("hall", "has_sensor", "m3");
-        let found = remove_edge(&e, &trees(), read, write).await;
+        let found = store.remove_planned(&trees(), &e, read, write).await;
 
         assert_eq!(found, Err(GraphError::Conflict));
         assert_eq!(*store.0.borrow(), before.into_inner());
@@ -3580,7 +3582,7 @@ mod tests {
             store.delete_edge(w).await
         };
         let e = edge("hall", "has_sensor", "m9");
-        let found = remove_edge(&e, &trees(), read, write).await;
+        let found = store.remove_planned(&trees(), &e, read, write).await;
 
         assert_eq!(found, Err(GraphError::Conflict));
         assert_eq!(*store.0.borrow(), before.into_inner());
@@ -3588,7 +3590,7 @@ mod tests {
 
     /// Given the planted tree and zeta has_sensor m3 added without the tree declared, when that
     /// edge and the tree edges are removed leaf first with org declared, then hall, m1 and m3
-    /// can be deleted and no item of theirs is left: no vertex, edge, place or closure item.
+    /// can be deleted and no item of theirs is left: no vertex, edge, place or membership item.
     #[tokio::test]
     async fn a_vertex_deleted_after_detaching_leaves_no_tree_state() {
         let store = planted().await;
@@ -3616,7 +3618,7 @@ mod tests {
             assert!(!mentions(id), "{id} left behind");
         }
         drop(items);
-        assert_eq!(store.closure(), ["org#acme: site#001#north"]);
+        assert_eq!(store.members(), ["T#org V#north site"]);
         assert_eq!(store.place("north", "org"), (names(&["acme"]), 0));
     }
 
