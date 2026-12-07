@@ -91,7 +91,7 @@ pub enum GraphError {
         "the path of the new child would be {0} bytes; a DynamoDB sort key holds at most 1,024"
     )]
     PathTooLong(usize),
-    #[error("tree {0:?} is not indexed by path, which alone answers this step")]
+    #[error("tree {0:?} is not declared, so no index answers its tree steps")]
     NotPathIndexed(TreeName),
     #[error(
         "edge label {0:?} is not one the tree's path index declares, so its edges are not indexed"

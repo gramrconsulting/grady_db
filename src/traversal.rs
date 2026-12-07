@@ -667,8 +667,8 @@ impl<At> Traversal<At> {
 
 impl<At> Traversal<At> {
     /// This traversal with the tree steps of each tree `trees` declares set to read its
-    /// indexes. In any other tree `descendants` yields nothing, as no vertex is attached there,
-    /// and `children` and `subtree_out_e` are refused.
+    /// indexes. A `descendants`, `children` or `subtree_out_e` step in any other tree refuses
+    /// the run ([`GraphError::NotPathIndexed`]).
     pub fn indexed(mut self, trees: &Trees) -> Self {
         let stage = |stage| match stage {
             Stage::Step(step) => {
@@ -685,6 +685,14 @@ impl<At> Traversal<At> {
         self
     }
 
+    /// A tree a tree step names that no declaration covers: `indexed` maps the others.
+    fn undeclared_tree(&self) -> Option<&TreeName> {
+        self.stages.iter().find_map(|stage| match stage {
+            Stage::Step(step) => undeclared(std::slice::from_ref(step)),
+            Stage::Repeat { body, .. } => undeclared(body),
+        })
+    }
+
     /// Whether a step looks at paths, so the run must track them.
     fn needs_paths(&self) -> bool {
         self.stages.iter().any(|stage| match stage {
@@ -692,6 +700,17 @@ impl<At> Traversal<At> {
             Stage::Repeat { body, .. } => looks_at_paths(body),
         })
     }
+}
+
+fn undeclared(steps: &[Step]) -> Option<&TreeName> {
+    steps.iter().find_map(|step| match step {
+        Step::Descendants(tree, _) | Step::Children(tree, _) | Step::SubtreeOutE(tree, _) => {
+            Some(tree)
+        }
+        Step::Where(sub) | Step::Not(sub) | Step::Nearest(_, sub) => undeclared(sub),
+        Step::Union(branches) => branches.iter().find_map(|b| undeclared(b)),
+        _ => None,
+    })
 }
 
 /// Whether `steps` look at the run's paths; a `where_` or `not` tracks paths of its own.
@@ -900,16 +919,17 @@ impl Traversal {
 
     /// Moves each traverser to each descendant of its vertex in the declared tree `tree`, of
     /// the vertex label `label` or of any, read from the tree's path index (see
-    /// [`Traversal::indexed`]) with their labels and properties, eventually consistent. The path
-    /// records only the descendant reached.
+    /// [`Traversal::indexed`]) with their labels and properties, eventually consistent; any
+    /// other tree refuses the run ([`GraphError::NotPathIndexed`]). The path records only the
+    /// descendant reached.
     pub fn descendants(self, tree: TreeName, label: Option<Label>) -> Self {
         self.then(Step::Descendants(tree, label))
     }
 
     /// Moves each traverser to each child of its vertex in the path-indexed tree `tree`, of the
     /// vertex label `label` or of any: one query of the children index per distinct vertex,
-    /// which brings each child's label and properties, so no vertex is read. Refused
-    /// ([`GraphError::NotPathIndexed`]) for any other tree: follow its edges with a hop there.
+    /// which brings each child's label and properties, so no vertex is read. Any other tree
+    /// refuses the run ([`GraphError::NotPathIndexed`]): follow its edges with a hop there.
     /// The path records only the child reached.
     pub fn children(self, tree: TreeName, label: Option<Label>) -> Self {
         self.then(Step::Children(tree, label))
@@ -1791,7 +1811,6 @@ where
                 Vertices(ids.into_iter().zip(chains).filter_map(nearest).collect())
             }
             // No tree declared: nothing is attached there.
-            (Step::Descendants(..), Vertices(_)) => Vertices(Vec::new()),
             (Step::PathDescendants(depth, tree, label), Vertices(ids)) => {
                 let (depth, label) = (*depth, label.as_ref());
                 // A start at the partition depth heads a partition: that is read whole beside the
@@ -1842,9 +1861,6 @@ where
                     query_index_fn(query).await.map_err(storage)
                 });
                 Vertices(found.await?)
-            }
-            (Step::Children(tree, _), Vertices(_)) | (Step::SubtreeOutE(tree, _), Vertices(_)) => {
-                return Err(GraphError::NotPathIndexed(tree.clone()));
             }
             (Step::PathOutE(.., label, false), Vertices(_)) => {
                 return Err(GraphError::NotEdgeIndexed(label.clone()));
@@ -1908,6 +1924,9 @@ where
         R: FnOnce(KeyRange) -> RF,
         RF: Future<Output = Result<Vec<Key>, StoreError>>,
     {
+        if let Some(tree) = traversal.undeclared_tree() {
+            return Err(GraphError::NotPathIndexed(tree.clone()));
+        }
         let mut cache = Cache::default();
         let start: Vec<VertexId> = match &traversal.start {
             Start::Ids(ids) => {
@@ -6201,8 +6220,8 @@ mod tests {
     /// Given the plant, when acme, acme again and north move to their descendants in org, then
     /// acme reaches all six vertices below it twice and north hall, m1 and m2: one batch reads
     /// both distinct starts beside one query of the partition each would head, and north, below
-    /// the partition depth, adds one query of its part of acme's. A leaf, a missing vertex or
-    /// another tree yields nothing.
+    /// the partition depth, adds one query of its part of acme's. A leaf or a missing vertex
+    /// yields nothing.
     #[tokio::test]
     async fn descendants_are_read_per_distinct_start() {
         let store = Store::with_tree();
@@ -6218,13 +6237,35 @@ mod tests {
         let store = Store::with_tree();
         let nothing = unchecked(&["m1", "ghost"]).descendants(org(), None);
         assert_eq!(store.ids(nothing).await, Vec::<String>::new());
-        let other = TreeName::parse("meters").unwrap();
-        assert_eq!(
-            store
-                .ids(unchecked(&["acme"]).descendants(other, None))
-                .await,
-            Vec::<String>::new()
-        );
+    }
+
+    /// Given the plant with org declared, when descendants, children or subtree_out_e name
+    /// meters, at the top, from no start, in a where_ body or a repeat body, then each run is
+    /// refused (`NotPathIndexed`) before any storage call: a misspelt tree is not "nothing".
+    #[tokio::test]
+    async fn a_tree_step_in_an_undeclared_tree_is_refused() {
+        let store = Store::with_tree();
+        let meters = || TreeName::parse("meters").unwrap();
+        for traversal in [
+            unchecked(&["acme"]).descendants(meters(), None),
+            unchecked(&[]).children(meters(), None),
+            unchecked(&["acme"]).where_(|b| b.descendants(meters(), None)),
+            unchecked(&["acme"]).repeat(|b| b.children(meters(), None), 2),
+            (unchecked(&["acme"]).subtree_out_e(meters(), label("feeds"))).in_v(),
+        ] {
+            let found = ids(
+                &traversal.indexed(&org_indexed()),
+                |k| store.query_edges(k),
+                |keys| store.get(keys),
+                |keys| store.get_edges(keys),
+                |k| store.query(k),
+                |q| store.query_index(q),
+                |r| store.range(r),
+            )
+            .await;
+            assert_eq!(found, Err(GraphError::NotPathIndexed(meters())));
+        }
+        assert_eq!((store.queries.get(), store.gets.get()), (0, 0));
     }
 
     /// Given the plant, when acme's descendants are restricted to sensors and to sites, then

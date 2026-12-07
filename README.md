@@ -377,7 +377,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Only out-edges of a declared label whose source has a path are indexed: not those of a root, nor of a vertex outside the tree. The in-edge item carries nothing.
 - Adding such an edge reads its source first (strongly consistent) and is a `Conflict` if the source moved since.
 - Attaching or detaching a vertex rewrites its declared out-edges: one strong query per declared label prefix, one update per edge. Up to 95 go in the attach's own transaction (fewer when the edge attaches its child in a second tree); the rest follow in transactions of 99 once it is done, and keep their old keys until then. A follow-up never writes keys for a place the vertex has left since. If one fails, the attach or detach is done and returns `ReindexIncomplete`: run `g.reindex_out_edges(vertex)`, not the write again.
-- `subtree_out_e` costs what `descendants` costs and is eventually consistent like it. A label not declared is refused (`NotEdgeIndexed`), as is a tree the handle does not declare (`NotPathIndexed`).
+- `subtree_out_e` costs what `descendants` costs and is eventually consistent like it. A label not declared is refused (`NotEdgeIndexed`), as is a tree the handle does not declare (`NotPathIndexed`, as for `descendants` and `children`).
 - There is no automatic backfill: edges added before their label was declared are not indexed until their source is attached again, or `g.reindex_out_edges(source)` gives them the keys its current place gives them (a strong read of the source, one strong query per declared label prefix, one transaction per 99 edges).
 
 
