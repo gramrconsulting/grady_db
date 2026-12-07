@@ -685,8 +685,8 @@ impl<At> Traversal<At> {
         self
     }
 
-    /// A tree a tree step names that no declaration covers: `indexed` maps the others.
-    fn undeclared_tree(&self) -> Option<&TreeName> {
+    /// The refusal of a tree step no declaration covers: `indexed` maps the others.
+    fn undeclared(&self) -> Option<GraphError> {
         self.stages.iter().find_map(|stage| match stage {
             Stage::Step(step) => undeclared(std::slice::from_ref(step)),
             Stage::Repeat { body, .. } => undeclared(body),
@@ -702,11 +702,12 @@ impl<At> Traversal<At> {
     }
 }
 
-fn undeclared(steps: &[Step]) -> Option<&TreeName> {
+fn undeclared(steps: &[Step]) -> Option<GraphError> {
     steps.iter().find_map(|step| match step {
         Step::Descendants(tree, _) | Step::Children(tree, _) | Step::SubtreeOutE(tree, _) => {
-            Some(tree)
+            Some(GraphError::NotPathIndexed(tree.clone()))
         }
+        Step::PathOutE(.., label, false) => Some(GraphError::NotEdgeIndexed(label.clone())),
         Step::Where(sub) | Step::Not(sub) | Step::Nearest(_, sub) => undeclared(sub),
         Step::Union(branches) => branches.iter().find_map(|b| undeclared(b)),
         _ => None,
@@ -1883,9 +1884,6 @@ where
                 });
                 Vertices(found.await?)
             }
-            (Step::PathOutE(.., label, false), Vertices(_)) => {
-                return Err(GraphError::NotEdgeIndexed(label.clone()));
-            }
             (Step::PathOutE(depth, tree, label, true), Vertices(ids)) => {
                 let found = subtree_edges(
                     &ids,
@@ -1945,8 +1943,8 @@ where
         R: FnOnce(KeyRange) -> RF,
         RF: Future<Output = Result<Vec<Key>, StoreError>>,
     {
-        if let Some(tree) = traversal.undeclared_tree() {
-            return Err(GraphError::NotPathIndexed(tree.clone()));
+        if let Some(refused) = traversal.undeclared() {
+            return Err(refused);
         }
         let mut cache = Cache::default();
         let start: Vec<VertexId> = match &traversal.start {
@@ -6261,8 +6259,9 @@ mod tests {
     }
 
     /// Given the plant with org declared, when descendants, children or subtree_out_e name
-    /// meters, at the top, from no start, in a where_ body or a repeat body, then each run is
-    /// refused (`NotPathIndexed`) before any storage call: a misspelt tree is not "nothing".
+    /// meters, at the top, from no start, in a where_, union, nearest or repeat body, then each
+    /// run is refused (`NotPathIndexed`) before any storage call: a misspelt tree is not
+    /// "nothing". An edge label org does not declare is refused from no start too.
     #[tokio::test]
     async fn a_tree_step_in_an_undeclared_tree_is_refused() {
         let store = Store::with_tree();
@@ -6272,6 +6271,8 @@ mod tests {
             unchecked(&[]).children(meters(), None),
             unchecked(&["acme"]).where_(|b| b.descendants(meters(), None)),
             unchecked(&["acme"]).repeat(|b| b.children(meters(), None), 2),
+            unchecked(&["acme"]).union(|u| u.branch(|b| b).branch(|b| b.children(meters(), None))),
+            unchecked(&["m1"]).nearest(org(), |b| b.descendants(meters(), None)),
             (unchecked(&["acme"]).subtree_out_e(meters(), label("feeds"))).in_v(),
         ] {
             let found = ids(
@@ -6286,6 +6287,18 @@ mod tests {
             .await;
             assert_eq!(found, Err(GraphError::NotPathIndexed(meters())));
         }
+        let feeds = (unchecked(&[]).subtree_out_e(org(), label("feeds"))).in_v();
+        let found = ids(
+            &feeds.indexed(&org_indexed()),
+            |k| store.query_edges(k),
+            |keys| store.get(keys),
+            |keys| store.get_edges(keys),
+            |k| store.query(k),
+            |q| store.query_index(q),
+            |r| store.range(r),
+        )
+        .await;
+        assert_eq!(found, Err(GraphError::NotEdgeIndexed(label("feeds"))));
         assert_eq!((store.queries.get(), store.gets.get()), (0, 0));
     }
 
