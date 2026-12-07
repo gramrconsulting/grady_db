@@ -31,7 +31,7 @@ use crate::keys::{
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
-/// Storage calls in flight at once while a frontier is expanded or loaded.
+/// Storage calls of one run in flight at once, nested fan-outs included.
 const CONCURRENCY: usize = 16;
 
 /// Most vertices read in one storage call: DynamoDB's limit for BatchGetItem.
@@ -1119,6 +1119,84 @@ where
     Ok(outputs)
 }
 
+/// Lets at most [`CONCURRENCY`] storage calls of one run be in flight, however its fan-outs nest:
+/// [`bounded`] caps each fan-out, but one inside another multiplies the caps.
+#[derive(Default)]
+struct Limit(std::sync::Mutex<(usize, Vec<std::task::Waker>)>);
+
+/// A storage call's place in a [`Limit`], given back when the call ends or is dropped.
+struct Permit<'a>(&'a Limit);
+
+impl Limit {
+    /// `call` with each call under this limit.
+    fn on<'a, A, F, Fut>(&'a self, call: &'a F) -> impl Fn(A) -> Limited<'a, A, F, Fut> + 'a
+    where
+        F: Fn(A) -> Fut,
+    {
+        move |arg| Limited {
+            limit: self,
+            call,
+            arg: Some(arg),
+            running: None,
+            _permit: None,
+        }
+    }
+}
+
+/// A storage call that waits for a place in its [`Limit`] before it is made. The call is
+/// boxed so this future stays `Unpin`; one allocation is nothing beside a network call.
+struct Limited<'a, A, F, Fut> {
+    limit: &'a Limit,
+    call: &'a F,
+    arg: Option<A>,
+    running: Option<std::pin::Pin<Box<Fut>>>,
+    _permit: Option<Permit<'a>>,
+}
+impl<A: Unpin, F, Fut> Future for Limited<'_, A, F, Fut>
+where
+    F: Fn(A) -> Fut,
+    Fut: Future,
+{
+    type Output = Fut::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context,
+    ) -> std::task::Poll<Fut::Output> {
+        let this = self.get_mut();
+        if let Some(arg) = this.arg.take() {
+            {
+                let mut state = this.limit.0.lock().unwrap();
+                if state.0 == CONCURRENCY {
+                    state.1.push(cx.waker().clone());
+                    this.arg = Some(arg);
+                    return std::task::Poll::Pending;
+                }
+                state.0 += 1;
+            }
+            this._permit = Some(Permit(this.limit));
+            this.running = Some(Box::pin((this.call)(arg)));
+        }
+        let running = this
+            .running
+            .as_mut()
+            .expect("a limited call polled after it ended");
+        running.as_mut().poll(cx)
+    }
+}
+
+impl Drop for Permit<'_> {
+    // Every waiter is woken, as one woken alone may have been dropped meanwhile.
+    fn drop(&mut self) {
+        let waiting = {
+            let mut state = self.0.0.lock().unwrap();
+            state.0 -= 1;
+            std::mem::take(&mut state.1)
+        };
+        waiting.into_iter().for_each(std::task::Waker::wake);
+    }
+}
+
 /// Reads the vertices of `ids` that are not cached yet, each once, in batches of distinct ids.
 async fn load<'a, G, GF>(
     cache: &mut Cache,
@@ -1909,7 +1987,30 @@ where
         })
     }
 
+    /// Runs `traversal` with every storage call of its steps under one [`Limit`].
     async fn run<At, R, RF>(
+        &self,
+        traversal: &Traversal<At>,
+        query_range_fn: R,
+        track: bool,
+    ) -> Result<(Frontier, Cache), GraphError>
+    where
+        R: FnOnce(KeyRange) -> RF,
+        RF: Future<Output = Result<Vec<Key>, StoreError>>,
+    {
+        let limit = &Limit::default();
+        let limited = Stores {
+            query_edges_fn: &limit.on(self.query_edges_fn),
+            get_vertices_fn: &limit.on(self.get_vertices_fn),
+            get_edges_fn: &limit.on(self.get_edges_fn),
+            query_prefix_fn: &limit.on(self.query_prefix_fn),
+            query_index_fn: &limit.on(self.query_index_fn),
+            trees: self.trees,
+        };
+        limited.walk(traversal, query_range_fn, track).await
+    }
+
+    async fn walk<At, R, RF>(
         &self,
         traversal: &Traversal<At>,
         query_range_fn: R,
@@ -5740,6 +5841,84 @@ mod tests {
 
     fn org() -> TreeName {
         TreeName::parse("org").unwrap()
+    }
+
+    /// Given 20 roots with two children each and org partitioned two levels down, when their
+    /// descendants are found, then at most 16 index queries are in flight at once, and 16 are.
+    #[tokio::test]
+    async fn nested_fan_outs_share_one_limit_of_storage_calls() {
+        let deep = crate::domain::Tree {
+            partition_depth: 2,
+            ..org_indexed().get(&org()).unwrap().clone()
+        };
+        let trees = crate::domain::Trees::parse([(org(), deep)]).unwrap();
+        let roots: Vec<String> = (0..20).map(|i| format!("r{i}")).collect();
+        let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let (now, peak) = (Cell::new(0), Cell::new(0));
+        let made = Cell::new(0);
+        let (now, peak, made) = (&now, &peak, &made);
+        let get = |keys: Vec<Key>| async move {
+            let root = |key| {
+                let place = Place {
+                    ancestors: Vec::new(),
+                    children: 2,
+                    path: None,
+                };
+                let record = Record {
+                    label: "company".into(),
+                    properties: BTreeMap::new(),
+                    degree: 2,
+                    revision: 0,
+                    born: String::new(),
+                    trees: BTreeMap::from([("org".to_owned(), place)]),
+                };
+                (key, record)
+            };
+            Ok(keys.into_iter().map(root).collect())
+        };
+        // Each query stays pending for one poll, so the fan-outs overlap as on a real network.
+        let query_index = |query: IndexQuery| async move {
+            now.set(now.get() + 1);
+            peak.set(peak.get().max(now.get()));
+            let mut waited = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut waited, true) {
+                    return std::task::Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            })
+            .await;
+            now.set(now.get() - 1);
+            let child = |i| IndexItem {
+                key: crate::keys::membership_key(
+                    &org(),
+                    &v(&format!("c{}", made.replace(made.get() + 1))),
+                ),
+                label: Some("site".into()),
+                properties: BTreeMap::new(),
+                path: crate::keys::TreePath::parse(&format!("1{i}")).unwrap(),
+            };
+            match query.index {
+                TreeIndex::Children => Ok((0..2).map(child).collect()),
+                _ => Ok(Vec::new()),
+            }
+        };
+        let found = ids(
+            &unchecked(&roots).descendants(org(), None).indexed(&trees),
+            |_| async { Ok(Vec::new()) },
+            get,
+            |_| async { Ok(Vec::new()) },
+            |_| async { Ok(Vec::new()) },
+            query_index,
+            |_| async { Ok(Vec::new()) },
+        )
+        .await
+        .unwrap();
+
+        // Two children each; the partitions their children head are empty here.
+        assert_eq!(found.len(), 20 * 2);
+        assert_eq!(peak.get(), CONCURRENCY);
     }
 
     /// The tree org over `has_` edges, parent at the source, one index partition per root.
