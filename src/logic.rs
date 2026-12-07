@@ -285,9 +285,13 @@ where
         return Err(GraphError::VertexMissing(id.clone()));
     };
     let (revision, born) = (record.revision, record.born.clone());
-    // Edges are refused first; with none left, a place left behind would keep its index items.
+    // A place left behind would keep its index items. Refused from the read even with edges,
+    // so an undeclared edge removal racing this delete cannot let it through.
     let placed = (record.trees.iter()).find(|(_, p)| !p.ancestors.is_empty() || p.children > 0);
-    if let Some((tree, _)) = placed.filter(|_| record.degree == 0) {
+    if let Some((tree, _)) = placed {
+        if record.degree > 0 {
+            return Err(GraphError::VertexHasEdges(id.clone()));
+        }
         let tree = TreeName::parse(tree).map_err(|_| GraphError::CorruptVertex(id.clone()))?;
         return Err(GraphError::VertexInTree(tree, id.clone()));
     }
@@ -3595,7 +3599,8 @@ mod tests {
 
     /// Given the planted tree, when hall has_sensor m1 is removed without the tree declared,
     /// then m1 keeps its place and deleting it is refused, writing nothing; once the edge is
-    /// added back and removed with org declared, m1 is deleted.
+    /// added back and removed with org declared, m1 is deleted. A parent left counting children
+    /// (acme, its site edge removed undeclared) is refused the same way.
     #[tokio::test]
     async fn a_vertex_still_placed_in_a_tree_is_not_deleted() {
         let store = planted().await;
@@ -3612,6 +3617,12 @@ mod tests {
         store.detach("hall", "has_sensor", "m1").await.unwrap();
         store.delete("m1", &Indexes::new()).await.unwrap();
         assert_eq!(store.vertex("m1").await, None);
+
+        store.remove("acme", "has_site", "north").await.unwrap();
+        assert_eq!(
+            store.delete("acme", &Indexes::new()).await,
+            Err(GraphError::VertexInTree(org(), v("acme")))
+        );
     }
 
     /// Given storage reports a conflict with another write, then every write reports the
