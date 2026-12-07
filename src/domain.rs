@@ -299,9 +299,15 @@ impl Labels {
         self
     }
 
-    /// Whether the set holds no label for certain: some labels, none of them kept.
+    /// Whether the set holds no label for certain: a list of labels, or an `only` set, none of
+    /// whose labels it keeps.
     pub(crate) fn is_none(&self) -> bool {
-        matches!(&self.select, Select::AnyOf(labels) if !labels.iter().any(|l| self.contains(l)))
+        let kept_none = |labels: &BTreeSet<Label>| !labels.iter().any(|l| self.contains(l));
+        match (&self.only, &self.select) {
+            (Some(only), _) => kept_none(only),
+            (None, Select::AnyOf(labels)) => kept_none(labels),
+            _ => false,
+        }
     }
 
     /// Whether `label` is one of the set.
@@ -463,6 +469,18 @@ mod tests {
             PropertyKey::parse(""),
             Err(ParseError::Empty("property key"))
         );
+    }
+
+    /// Given label sets, then one is none exactly when it can hold no label: none, every label
+    /// but only an empty set, or a prefix kept only to a label outside it.
+    #[test]
+    fn a_set_that_keeps_no_label_is_none() {
+        let l = |s| Label::parse(s).unwrap();
+        assert!(Labels::none().is_none());
+        assert!(Labels::all().only([]).is_none());
+        assert!(Labels::prefix(l("has_")).only([l("feeds")]).is_none());
+        assert!(!Labels::prefix(l("has_")).only([l("has_site")]).is_none());
+        assert!(!Labels::all().is_none());
     }
 
     fn named(labels: &[&str]) -> Labels {
