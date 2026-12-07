@@ -171,7 +171,8 @@ where
 /// revision or creation stamp differ from the read. Only properties whose value changes get new index items.
 ///
 /// The write also carries the vertex's membership items, told by the read: its copies of the
-/// properties change with it. Before the read, one is counted for each of `trees`.
+/// properties change with it. Before the read, one is counted for each of `trees`; after it,
+/// the write as built is counted, membership items of trees no longer declared included.
 ///
 /// An update that changes no value writes nothing. One that would leave the vertex with more
 /// than 99 index items is refused
@@ -216,7 +217,7 @@ where
     };
     let (revision, born) = (record.revision, record.born.clone());
     let corrupt = |_| GraphError::CorruptVertex(id.clone());
-    let membership = (record.trees.iter())
+    let membership: Vec<Key> = (record.trees.iter())
         .filter(|(_, place)| place.path.is_some())
         .map(|(tree, _)| Ok(membership_key(&TreeName::parse(tree).map_err(corrupt)?, id)))
         .collect::<Result<_, GraphError>>()?;
@@ -240,6 +241,11 @@ where
         .sum();
     let operations = 1 + held - delete.len() + put.len();
     if operations > MAX_TRANSACTION && put.len() > delete.len() {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
+    // Exact now: the stored places may name trees the caller no longer declares.
+    let operations = 1 + membership.len() + delete.len() + put.len();
+    if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
     let write = VertexUpdate {
@@ -2741,6 +2747,46 @@ mod tests {
         let refused = update_vertex(&v("alice"), &changes, &equality, &two, count, no_write).await;
         assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
         assert_eq!(calls.get(), 0);
+    }
+
+    /// Given alice placed in org and site, with 49 equality-indexed properties, when all 49
+    /// change with no tree declared, then the bound before the read passes (99) but the write
+    /// as read is 1 + 2 membership items + 49 deletes + 49 puts = 101: refused, nothing written.
+    #[tokio::test]
+    async fn an_update_counts_the_membership_items_it_reads() {
+        let keys: Vec<String> = (0..49).map(|i| format!("k{i}")).collect();
+        let indexes: Indexes = keys.iter().map(|k| (key(k), IndexKind::Equality)).collect();
+        let changes: Vec<(&str, Option<Value>)> = keys
+            .iter()
+            .map(|k| (k.as_str(), Some(Value::Int(2))))
+            .collect();
+        let placed = crate::keys::Place {
+            ancestors: vec!["root".to_owned()],
+            children: 0,
+            path: TreePath::parse("11"),
+        };
+        let record = Record {
+            label: "person".to_owned(),
+            properties: keys.iter().map(|k| (k.clone(), Value::Int(1))).collect(),
+            degree: 0,
+            revision: 0,
+            born: "b".to_owned(),
+            trees: [("org", &placed), ("site", &placed)]
+                .map(|(t, p)| (t.to_owned(), p.clone()))
+                .into(),
+        };
+        let get = |_| async { Ok(Some(record)) };
+        let written = std::cell::Cell::new(false);
+        let write = |_| {
+            written.set(true);
+            async { Ok(()) }
+        };
+
+        let (changes, none) = (changes_of(&changes), Trees::new());
+        let got = update_vertex(&v("alice"), &changes, &indexes, &none, get, write).await;
+
+        assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
+        assert!(!written.get());
     }
 
     /// Given alice, named Al with name indexed, knows bob, when she is deleted, then it is
