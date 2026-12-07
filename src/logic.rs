@@ -13,9 +13,8 @@ use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
     IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Record, Reindex, Stay,
     TreePath, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
-    edge_from_key, edge_key, edge_partition, edge_prefix, head_of_subtree, index_key,
-    label_partition, membership_key, range_key, subtree_partition, vertex_from_membership_key,
-    vertex_key,
+    edge_from_key, edge_key, edge_partition_of, edge_prefix, index_key, label_partition,
+    membership_key, range_key, subtree_partition, vertex_from_membership_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -787,9 +786,8 @@ fn keys_at(
 /// `edge`'s keys in the labels index, its source having `keys`.
 fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, GraphError> {
     let corrupt = || GraphError::CorruptVertex(edge.source.clone());
-    let (tree, head) = head_of_subtree(&keys.subtree).ok_or_else(corrupt)?;
     Ok(EdgeIndexKeys {
-        labels: edge_partition(&tree, &head, &edge.label),
+        labels: edge_partition_of(&keys.subtree, &edge.label).ok_or_else(corrupt)?,
         path: keys.path.clone(),
     })
 }

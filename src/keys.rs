@@ -688,10 +688,11 @@ pub fn edge_partition(tree: &TreeName, head: &VertexId, label: &Label) -> String
     format!("{}{SEP}{}", tree_partition('E', tree, head), label.as_str())
 }
 
-/// The tree and head of a subtree partition; `None` if it is not one.
-pub fn head_of_subtree(partition: &str) -> Option<(TreeName, VertexId)> {
-    let (tree, head) = partition.strip_prefix("S#")?.split_once(SEP)?;
-    Some((TreeName::parse(tree).ok()?, id_of(head)?))
+/// The labels-index partition of `label`'s out-edges from a vertex in the subtree partition
+/// `subtree`: its tree and head, as [`edge_partition`]. `None` if it is not a subtree one.
+pub fn edge_partition_of(subtree: &str, label: &Label) -> Option<String> {
+    let rest = subtree.strip_prefix("S#")?;
+    Some(format!("E{SEP}{rest}{SEP}{}", label.as_str()))
 }
 
 /// The partition of the children index of `tree` holding `parent`'s children.
@@ -1179,12 +1180,12 @@ mod tests {
         assert_eq!(children_partition(&tree, &b), "K#loc#HN0%23root");
         assert_eq!(children_sort(&label, &b), "site#HN0%23root");
         assert_eq!(edge_partition(&tree, &b, &label), "E#loc#HN0%23root#site");
+        let subtree = subtree_partition(&tree, &b);
         assert_eq!(
-            head_of_subtree(&subtree_partition(&tree, &b)),
-            Some((tree, b))
+            edge_partition_of(&subtree, &label),
+            Some(edge_partition(&tree, &b, &label))
         );
-        assert_eq!(head_of_subtree("L#loc#acme#site"), None);
-        assert_eq!(head_of_subtree("S#acme"), None);
+        assert_eq!(edge_partition_of("L#loc#acme#site", &label), None);
     }
 
     /// Given a tree `a` with head `b#c` and a tree `a#b` with head `c` (refused, as a tree
@@ -1214,10 +1215,6 @@ mod tests {
                 ]
             })
             .collect();
-        for (tree, head) in &pairs {
-            let parsed = head_of_subtree(&subtree_partition(tree, head));
-            assert_eq!(parsed, Some((tree.clone(), head.clone())));
-        }
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), 4 * pairs.len());
