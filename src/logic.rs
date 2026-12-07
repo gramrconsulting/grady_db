@@ -62,6 +62,9 @@ pub enum GraphError {
     EdgeMissing(Edge),
     #[error("vertex {0:?} still has edges; remove them first")]
     VertexHasEdges(VertexId),
+    /// Its tree edges went without the tree declared: add the edge back, then remove it declared.
+    #[error("vertex {1:?} still has a parent or children in tree {0:?}; detach it first")]
+    VertexInTree(TreeName, VertexId),
     #[error(
         "the text of range-indexed property {0:?} contains NUL, which ends a range index value"
     )]
@@ -260,7 +263,8 @@ where
 /// `StoreError::Missing` if the vertex is gone, `StoreError::Conflict` if its revision or
 /// creation stamp differ from the read,
 /// else `StoreError::HasEdges` if it counts edge items. Edges are not removed with it: more than
-/// 100 items cannot go in one transaction.
+/// 100 items cannot go in one transaction. A vertex with no edges that still has a parent or
+/// children in a tree is refused after the read ([`GraphError::VertexInTree`]).
 ///
 /// Index items follow `indexes` as passed now, as in [`update_vertex`]; more than 99 of them
 /// are refused after the read ([`GraphError::TransactionTooLarge`]).
@@ -281,6 +285,12 @@ where
         return Err(GraphError::VertexMissing(id.clone()));
     };
     let (revision, born) = (record.revision, record.born.clone());
+    // Edges are refused first; with none left, a place left behind would keep its index items.
+    let placed = (record.trees.iter()).find(|(_, p)| !p.ancestors.is_empty() || p.children > 0);
+    if let Some((tree, _)) = placed.filter(|_| record.degree == 0) {
+        let tree = TreeName::parse(tree).map_err(|_| GraphError::CorruptVertex(id.clone()))?;
+        return Err(GraphError::VertexInTree(tree, id.clone()));
+    }
     let vertex = parse_vertex(id, record)?;
     let index: Vec<Key> = (vertex.properties.iter())
         .flat_map(|(k, value)| index_items(indexes, id, k, value))
@@ -3620,6 +3630,27 @@ mod tests {
         drop(items);
         assert_eq!(store.members(), ["T#org V#north site"]);
         assert_eq!(store.place("north", "org"), (names(&["acme"]), 0));
+    }
+
+    /// Given the planted tree, when hall has_sensor m1 is removed without the tree declared,
+    /// then m1 keeps its place and deleting it is refused, writing nothing; once the edge is
+    /// added back and removed with org declared, m1 is deleted.
+    #[tokio::test]
+    async fn a_vertex_still_placed_in_a_tree_is_not_deleted() {
+        let store = planted().await;
+        store.remove("hall", "has_sensor", "m1").await.unwrap();
+        let before = store.0.borrow().clone();
+
+        assert_eq!(
+            store.delete("m1", &Indexes::new()).await,
+            Err(GraphError::VertexInTree(org(), v("m1")))
+        );
+        assert_eq!(*store.0.borrow(), before);
+
+        store.add("hall", "has_sensor", "m1").await.unwrap();
+        store.detach("hall", "has_sensor", "m1").await.unwrap();
+        store.delete("m1", &Indexes::new()).await.unwrap();
+        assert_eq!(store.vertex("m1").await, None);
     }
 
     /// Given storage reports a conflict with another write, then every write reports the

@@ -287,6 +287,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The handle passes its `Trees` to every `add_edge` and `remove_edge` (with the core, pass the same ones yourself). An edge added without the declaration is not in the tree (no backfill).
 - A vertex has at most one parent per tree (`TreeParentExists`), and there are no cycles.
 - Only leaves attach and detach (`TreeHasChildren`): build a tree top-down and take it apart bottom-up. Moving a subtree is not supported.
+- A vertex with no edges but still a parent or children in a tree (its tree edge went without the declaration) is not deleted (`VertexInTree`): add the edge back, then remove it with the tree declared.
 
 ### The path index
 
@@ -555,7 +556,7 @@ All operations return `Result<_, GraphError>`. Two variants are retryable, and n
 
 `GraphError::ReindexIncomplete` is neither: the write is done, but some declared out-edges of the vertex it names keep stale index keys. Run `reindex_out_edges` on that vertex (it reads again, and is itself retryable); repeating the write is refused.
 
-Every other variant is final for the same input: an argument that does not parse (`Invalid`), a refusal by the graph rules (`VertexMissing`, `EdgeExists`, `VertexHasEdges`, `TreeHasChildren`, `TransactionTooLarge`, ...), invalid stored data (`CorruptVertex`, `CorruptEdge`, `CorruptKey`), or `Storage` for any other DynamoDB error.
+Every other variant is final for the same input: an argument that does not parse (`Invalid`), a refusal by the graph rules (`VertexMissing`, `EdgeExists`, `VertexHasEdges`, `VertexInTree`, `TreeHasChildren`, `TransactionTooLarge`, ...), invalid stored data (`CorruptVertex`, `CorruptEdge`, `CorruptKey`), or `Storage` for any other DynamoDB error.
 
 ```rust
 use std::cell::Cell;
