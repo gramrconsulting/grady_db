@@ -119,6 +119,19 @@ pub struct EdgeReindex {
     pub edges: Vec<(Key, Option<EdgeIndexKeys>)>,
 }
 
+impl EdgeReindex {
+    /// The same write for `edges` instead, without copying its own.
+    pub fn with(&self, edges: Vec<(Key, Option<EdgeIndexKeys>)>) -> Self {
+        Self {
+            source: self.source.clone(),
+            tree: self.tree.clone(),
+            keys: self.keys.clone(),
+            ancestors: self.ancestors.clone(),
+            edges,
+        }
+    }
+}
+
 /// Part of an [`Attach`] in the path-indexed tree: the child's index keys, and the parent's
 /// path as read (`above`, `None` for a root), which must still hold.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -996,10 +996,14 @@ fn limited<T>(traversers: Vec<(T, Path)>, n: usize) -> Vec<(T, Path)> {
 
 /// Whether `path` visits no element twice.
 fn is_simple(path: &Path) -> bool {
-    let mut seen = HashSet::new();
-    elements(path)
-        .into_iter()
-        .all(|element| seen.insert(element))
+    let (mut seen, mut at) = (HashSet::new(), path.as_deref());
+    while let Some(visit) = at {
+        if !seen.insert(&visit.element) {
+            return false;
+        }
+        at = visit.before.as_deref();
+    }
+    true
 }
 
 /// The elements of `path`, oldest first.

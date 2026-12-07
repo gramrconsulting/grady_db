@@ -1069,10 +1069,7 @@ where
     for chunk in write.edges.chunks(REINDEX_CHUNK) {
         let (mut chunk, mut conflicts) = (chunk.to_vec(), 0);
         while !chunk.is_empty() {
-            let part = EdgeReindex {
-                edges: chunk.clone(),
-                ..write.clone()
-            };
+            let part = write.with(chunk.clone());
             match reindex_edges_fn(part).await {
                 Ok(()) => break,
                 Err(StoreError::Missing(gone)) if chunk.iter().any(|(k, _)| *k == gone) => {
@@ -1140,10 +1137,7 @@ where
             let labels = &declared.edge_labels;
             let edges = declared_out_edges(labels, child, None, query_edges_fn).await?;
             let edges = keyed(edges, keys)?;
-            let all = EdgeReindex {
-                edges,
-                ..write.clone()
-            };
+            let all = write.with(edges);
             settled(in_chunks(&all, reindex_edges_fn).await)
         };
         let done = match in_chunks(&write, reindex_edges_fn).await {

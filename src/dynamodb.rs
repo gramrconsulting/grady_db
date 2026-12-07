@@ -150,15 +150,13 @@ pub async fn next_ordinal(
 async fn update_alone(client: &Client, u: Update) -> Result<(), Refusal> {
     let sent = client
         .update_item()
-        .table_name(u.table_name())
-        .set_key(Some(u.key().clone()))
-        .update_expression(u.update_expression())
-        .set_condition_expression(u.condition_expression().map(Into::into))
-        .set_expression_attribute_names(u.expression_attribute_names().cloned())
-        .set_expression_attribute_values(u.expression_attribute_values().cloned())
-        .set_return_values_on_condition_check_failure(
-            u.return_values_on_condition_check_failure().cloned(),
-        )
+        .table_name(u.table_name)
+        .set_key(Some(u.key))
+        .update_expression(u.update_expression)
+        .set_condition_expression(u.condition_expression)
+        .set_expression_attribute_names(u.expression_attribute_names)
+        .set_expression_attribute_values(u.expression_attribute_values)
+        .set_return_values_on_condition_check_failure(u.return_values_on_condition_check_failure)
         .send()
         .await;
     sent.map(|_| ()).map_err(|e| match e.into_service_error() {
@@ -173,14 +171,12 @@ async fn update_alone(client: &Client, u: Update) -> Result<(), Refusal> {
 async fn delete_alone(client: &Client, d: Delete) -> Result<(), Refusal> {
     let sent = client
         .delete_item()
-        .table_name(d.table_name())
-        .set_key(Some(d.key().clone()))
-        .set_condition_expression(d.condition_expression().map(Into::into))
-        .set_expression_attribute_names(d.expression_attribute_names().cloned())
-        .set_expression_attribute_values(d.expression_attribute_values().cloned())
-        .set_return_values_on_condition_check_failure(
-            d.return_values_on_condition_check_failure().cloned(),
-        )
+        .table_name(d.table_name)
+        .set_key(Some(d.key))
+        .set_condition_expression(d.condition_expression)
+        .set_expression_attribute_names(d.expression_attribute_names)
+        .set_expression_attribute_values(d.expression_attribute_values)
+        .set_return_values_on_condition_check_failure(d.return_values_on_condition_check_failure)
         .send()
         .await;
     sent.map(|_| ()).map_err(|e| match e.into_service_error() {
@@ -567,7 +563,7 @@ fn membership_put(
 
 /// An update's clauses and placeholders, a property key being a placeholder's value as it may
 /// be a reserved word or hold any character.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Clauses {
     set: Vec<String>,
     remove: Vec<String>,
@@ -1067,8 +1063,8 @@ pub async fn update_vertex(
     write: VertexUpdate,
 ) -> Result<(), StoreError> {
     let number = |n: u64| AttributeValue::N(n.to_string());
-    let copy = Clauses::of(write.changes.clone());
     let mut clauses = Clauses::of(write.changes);
+    let copy = clauses.clone();
     clauses.set.push(format!("#{REVISION} = :next"));
     let update = Update::builder()
         .table_name(table)
