@@ -2110,8 +2110,8 @@ fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usiz
 /// storage closure of `logic::edges`; `get_vertices_fn` takes at most 100 distinct vertex
 /// keys and returns the records of those that exist, each with its key; `get_edges_fn` takes at
 /// most 100 distinct edge item keys and returns the items that exist, for hops by key. All
-/// three are called many times, never with no key. `query_prefix_fn` returns every key under a prefix (all of the
-/// partition for an empty one): for an index start. `query_range_fn` returns every key of a [`KeyRange`], called at most once, for a
+/// three are called many times, never with no key. `query_prefix_fn` returns every key under a prefix: for an index
+/// start. `query_range_fn` returns every key of a [`KeyRange`], called at most once, for a
 /// range start.
 pub async fn ids<E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal,

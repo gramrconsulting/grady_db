@@ -780,10 +780,6 @@ fn prefix_query(client: &Client, table: &str, prefix: Key, read: Read) -> QueryF
         .consistent_read(read == Read::Strong)
         .expression_attribute_names("#pk", PK)
         .expression_attribute_values(":pk", AttributeValue::S(prefix.pk));
-    // DynamoDB refuses an empty key value, so an empty prefix is the whole partition.
-    if prefix.sk.is_empty() {
-        return query.key_condition_expression("#pk = :pk");
-    }
     query
         .key_condition_expression("#pk = :pk AND begins_with(#sk, :sk)")
         .expression_attribute_names("#sk", SK)
@@ -943,13 +939,6 @@ fn attributes(
     properties.into_iter().map(|(k, v)| (k, to_attr(v)))
 }
 
-/// A stored map value; `None` if it is not a map of supported values.
-fn props_of(attr: &AttributeValue) -> Option<BTreeMap<String, Value>> {
-    (attr.as_m().ok()?.iter())
-        .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
-        .collect()
-}
-
 fn to_attr(value: Value) -> AttributeValue {
     match value {
         Value::Str(s) => AttributeValue::S(s),
@@ -959,7 +948,7 @@ fn to_attr(value: Value) -> AttributeValue {
         Value::Float(f) => AttributeValue::B(Blob::new(f.get().to_be_bytes())),
         Value::Bool(b) => AttributeValue::Bool(b),
         Value::List(items) => AttributeValue::L(items.into_iter().map(to_attr).collect()),
-        Value::Map(entries) => props_attr(entries),
+        Value::Map(entries) => AttributeValue::M(attributes(entries).collect()),
     }
 }
 
@@ -979,7 +968,10 @@ fn from_attr(attr: &AttributeValue) -> Option<Value> {
             .map(from_attr)
             .collect::<Option<_>>()
             .map(Value::List),
-        AttributeValue::M(_) => props_of(attr).map(Value::Map),
+        AttributeValue::M(entries) => (entries.iter())
+            .map(|(k, v)| Some((k.clone(), from_attr(v)?)))
+            .collect::<Option<_>>()
+            .map(Value::Map),
         _ => None,
     }
 }
@@ -1036,22 +1028,13 @@ pub async fn put_vertex(
         .map_err(other)?;
     let mut items = vec![TransactWriteItem::builder().put(vertex).build()];
     for key in index {
-        let put = Put::builder()
-            .table_name(table)
-            .set_item(Some(key_item(key)))
-            .build()
-            .map_err(other)?;
-        items.push(TransactWriteItem::builder().put(put).build());
+        items.push(put_key(table, key)?);
     }
     // Only the vertex put has a condition.
     transact(client, items).await.map_err(|r| match r {
         Refusal::Condition(..) => StoreError::AlreadyExists,
         Refusal::Store(e) => e,
     })
-}
-
-fn props_attr(properties: BTreeMap<String, Value>) -> AttributeValue {
-    AttributeValue::M(attributes(properties).collect())
 }
 
 fn put_key(table: &str, key: Key) -> Result<TransactWriteItem, StoreError> {
@@ -1381,7 +1364,7 @@ mod tests {
         for name in names.into_iter().chain([SIBLING]) {
             assert!(RESERVED.contains(&name), "{name}");
         }
-        assert!(UP.contains(SEP) && KIDS.contains(SEP) && NEXT.contains(SEP));
+        assert!([UP, KIDS, PTH, NEXT].iter().all(|name| name.contains(SEP)));
     }
 
     /// Given an item with reserved attributes, per-tree ones holding `#` and two others, then

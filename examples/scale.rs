@@ -171,10 +171,10 @@ fn now() -> Spent {
     }
 }
 
-fn row(layout: &str, what: &str, items: usize, from: Spent) {
+fn row(what: &str, items: usize, from: Spent) {
     let to = now();
     println!(
-        "row | {layout} | {what} | {items} items | {} requests | {} query pages | {:.1} RCU | {:.1} WCU | {} ms",
+        "row | path | {what} | {items} items | {} requests | {} query pages | {:.1} RCU | {:.1} WCU | {} ms",
         to.requests - from.requests,
         to.pages - from.pages,
         (to.read - from.read) as f64 / 2.0,
@@ -521,11 +521,10 @@ async fn local_client() -> Client {
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [phase, n] = [0, 1].map(|i| args.get(i).expect("<load|read> <vertices>").as_str());
-    let layout = "path";
     let n: usize = n.parse().unwrap();
     let base = local_client().await;
     let client = Client::from_conf(base.config().to_builder().interceptor(Meter).build());
-    let table = format!("scale-{layout}-{n}");
+    let table = format!("scale-path-{n}");
     let nodes = Arc::new(tree(n));
     let deepest = nodes.iter().map(|n| n.depth).max().unwrap();
     let tenants = (n / 10_000).max(3);
@@ -536,7 +535,7 @@ async fn main() {
         create_table(&client, &table).await;
         let from = now();
         load(g, nodes.clone()).await;
-        row(layout, "load", n, from);
+        row("load", n, from);
         println!("conflicts | {} retried", CONFLICTS.load(Relaxed));
         if std::env::var("SCALE_COUNT").is_ok() {
             count(&client, &table, None).await;
@@ -574,7 +573,7 @@ async fn main() {
                 .vertices()
                 .await
                 .unwrap());
-            row(layout, &name, found.len(), from);
+            row(&name, found.len(), from);
             assert!(
                 found == wanted,
                 "{name}: {} found, {} wanted",
@@ -586,7 +585,7 @@ async fn main() {
         let from = now();
         let found = g.v_unchecked([id]).children(TREE, None).vertices().await;
         let found = ids(found.unwrap());
-        row(layout, &format!("children of {what}"), found.len(), from);
+        row(&format!("children of {what}"), found.len(), from);
         assert!(
             found == wanted,
             "children of {what}: {} found, {} wanted",
@@ -605,7 +604,6 @@ async fn main() {
         .await
         .unwrap();
     row(
-        layout,
         &format!("rename a vertex at depth {}", nodes[deep].depth),
         1,
         from,

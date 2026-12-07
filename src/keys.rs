@@ -710,12 +710,6 @@ pub fn children_prefix(label: Option<&Label>) -> String {
     label.map_or_else(String::new, |l| format!("{}{SEP}", l.as_str()))
 }
 
-/// The vertex a vertex key names; `None` if the key is not a vertex key.
-pub fn vertex_from_key(key: &Key) -> Option<VertexId> {
-    (key.sk == "V").then_some(())?;
-    id_of(key.pk.strip_prefix("V#")?)
-}
-
 /// The vertex a membership key belongs to; `None` if the key is not a membership key.
 pub fn vertex_from_membership_key(key: &Key) -> Option<VertexId> {
     TreeName::parse(key.sk.strip_prefix("T#")?).ok()?;
