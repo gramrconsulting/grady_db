@@ -1599,17 +1599,24 @@ where
 }
 
 /// Whether `vertex` passes the vertex filter `step`.
-fn holds(step: &Step, vertex: &Vertex) -> bool {
+fn holds(step: &Step, label: &Label, properties: &Properties) -> bool {
     match step {
-        Step::HasLabel(label) => vertex.label == *label,
-        Step::Has(key, value) => vertex.properties.get(key) == Some(value),
-        Step::HasWhere(key, predicate) => {
-            (vertex.properties.get(key)).is_some_and(|x| predicate.test(x))
-        }
-        Step::HasKey(key) => vertex.properties.contains_key(key),
-        Step::HasNot(key) => !vertex.properties.contains_key(key),
-        step => unreachable!("{step:?} is no vertex filter"),
+        Step::HasLabel(wanted) => label == wanted,
+        Step::Has(key, value) => properties.get(key) == Some(value),
+        Step::HasWhere(key, predicate) => properties.get(key).is_some_and(|x| predicate.test(x)),
+        Step::HasKey(key) => properties.contains_key(key),
+        Step::HasNot(key) => !properties.contains_key(key),
+        step => unreachable!("{step:?} is no filter"),
     }
+}
+
+/// How many times each group comes.
+fn tally<K: Ord>(groups: impl IntoIterator<Item = K>) -> BTreeMap<K, usize> {
+    let mut counts = BTreeMap::new();
+    for group in groups {
+        *counts.entry(group).or_default() += 1;
+    }
+    counts
 }
 
 /// The traversers whose element has a value, stably sorted by it; the others are dropped.
@@ -1882,23 +1889,22 @@ where
                     .filter(|(_, path)| is_simple(path))
                     .collect(),
             ),
-            (Step::HasLabel(label), Edges(edges)) => keep(edges, &|e| e.edge.label == *label),
-            (Step::Has(key, value), Edges(edges)) => {
-                keep(edges, &|e| e.properties.get(key) == Some(value))
-            }
-            (Step::HasWhere(key, predicate), Edges(edges)) => keep(edges, &|e| {
-                e.properties.get(key).is_some_and(|x| predicate.test(x))
-            }),
-            (Step::HasKey(key), Edges(edges)) => keep(edges, &|e| e.properties.contains_key(key)),
-            (Step::HasNot(key), Edges(edges)) => keep(edges, &|e| !e.properties.contains_key(key)),
             (
                 Step::HasLabel(_)
                 | Step::Has(..)
                 | Step::HasWhere(..)
                 | Step::HasKey(_)
                 | Step::HasNot(_),
-                Vertices(ids),
-            ) => Vertices(filter(ids, cache, get_vertices_fn, |v| holds(step, v)).await?),
+                frontier,
+            ) => match frontier {
+                Edges(edges) => keep(edges, &|e| holds(step, &e.edge.label, &e.properties)),
+                Vertices(ids) => {
+                    let kept = filter(ids, cache, get_vertices_fn, |v| {
+                        holds(step, &v.label, &v.properties)
+                    });
+                    Vertices(kept.await?)
+                }
+            },
             (step, frontier) => unreachable!("the builder types rule out {step:?} on {frontier:?}"),
         })
     }
@@ -2007,7 +2013,9 @@ where
                     let done = |(id, _): &(VertexId, Path)| {
                         condition.iter().all(|step| match step {
                             Step::HasId(ids) => ids.contains(id),
-                            step => cache.vertices[id].as_ref().is_some_and(|v| holds(step, v)),
+                            step => cache.vertices[id]
+                                .as_ref()
+                                .is_some_and(|v| holds(step, &v.label, &v.properties)),
                         })
                     };
                     let (done, rest) = current.into_iter().partition(done);
@@ -2483,11 +2491,7 @@ where
             .map(|((e, _), _)| Element::Edge(e.edge))
             .collect(),
     };
-    let mut counts = BTreeMap::new();
-    for group in groups {
-        *counts.entry(group).or_default() += 1;
-    }
-    Ok(counts)
+    Ok(tally(groups))
 }
 
 /// Like [`group_count`], grouped by the label of the traversers' elements, as
@@ -2527,11 +2531,7 @@ where
     let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
     let groups = found.into_iter().map(|(label, _)| label);
-    let mut counts = BTreeMap::new();
-    for group in groups {
-        *counts.entry(group).or_default() += 1;
-    }
-    Ok(counts)
+    Ok(tally(groups))
 }
 
 /// Like [`group_count`], grouped by the value of the property `key`, as
@@ -2572,11 +2572,7 @@ where
     let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
     let groups = (found.into_iter()).filter_map(|(_, mut properties)| properties.remove(key));
-    let mut counts = BTreeMap::new();
-    for group in groups {
-        *counts.entry(group).or_default() += 1;
-    }
-    Ok(counts)
+    Ok(tally(groups))
 }
 
 #[cfg(test)]
