@@ -866,7 +866,7 @@ where
                 })
             };
             let labels = &declared.edge_labels;
-            let found = reindexing(labels, child, child_record, Some(added), query_edges_fn);
+            let found = reindexing(labels, child, child_record, Some(added), 0, query_edges_fn);
             futures_util::future::try_join(ordinal, found).await
         },
     );
@@ -930,7 +930,8 @@ fn indexed(
 
 /// The out-edges of `child`, as `record`ed, of the edge labels `labels`, but `skip`, with
 /// the degree they were read at; `None` when the tree declares no edge label. Read strongly,
-/// one query per label prefix, none when the child has no edge item.
+/// one query per label prefix, none when the child has no edge item but the `known` ones its
+/// degree counts.
 // shortcut: the child's degree as read guards against edges added or removed since, but not
 // against one added and another removed; give edge writes a revision if that ever matters.
 async fn reindexing<E, EF>(
@@ -938,6 +939,7 @@ async fn reindexing<E, EF>(
     child: &VertexId,
     record: &Record,
     skip: Option<&Key>,
+    known: u64,
     query_edges_fn: &E,
 ) -> Result<Option<(u64, Vec<(Key, Edge)>)>, GraphError>
 where
@@ -947,7 +949,7 @@ where
     if labels.is_none() {
         return Ok(None);
     }
-    let edges = match record.degree {
+    let edges = match record.degree.saturating_sub(known) {
         0 => Vec::new(),
         _ => declared_out_edges(labels, child, skip, query_edges_fn).await?,
     };
@@ -1036,7 +1038,7 @@ where
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
     let keys = index_keys(tree, declared, vertex, &record)?;
     let labels = &declared.edge_labels;
-    let found = reindexing(labels, vertex, &record, None, &query_edges_fn).await?;
+    let found = reindexing(labels, vertex, &record, None, 0, &query_edges_fn).await?;
     let found = with_keys(found, keys.as_ref())?;
     let ancestors = ancestors_in(vertex, &record, tree)?;
     let write = EdgeReindex {
@@ -1218,6 +1220,7 @@ where
             child,
             record,
             Some(&removed),
+            1, // the edge removed: a leaf whose only edge it is needs no query
             query_edges_fn,
         ));
         let membership = Membership {
@@ -2812,6 +2815,42 @@ mod tests {
 
         assert_eq!(done, Ok(()));
         assert_eq!(store.place("hall", "org"), (names(&["north"]), 0));
+    }
+
+    /// Given org declaring feeds and hall under north, when hall is detached with no other edge,
+    /// then hall's edges are not queried; with a feeds edge too, they are queried once.
+    #[tokio::test]
+    async fn detaching_a_child_without_other_edges_makes_no_edge_query() {
+        let store = plant();
+        let declared = Tree {
+            edges: Labels::prefix(Label::parse("has_").unwrap()),
+            parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse("feeds").unwrap()),
+        };
+        let trees = Trees::parse([(org(), declared)]).unwrap();
+        let e = edge("north", "has_building", "hall");
+        let none = Properties::new();
+        let queries = std::cell::Cell::new(0);
+        let detach = async || {
+            let edges = |k| {
+                queries.set(queries.get() + 1);
+                store.query_edges(k)
+            };
+            let (get, delete) = (|k| store.get_vertices(k), |w| store.delete_edge(w));
+            let reindex = |w| (store.1.reindex_edges)(w);
+            remove_edge_indexed(&e, &trees, get, edges, delete, reindex).await
+        };
+
+        store.add_in(&trees, &e, &none).await.unwrap();
+        detach().await.unwrap();
+        assert_eq!(queries.get(), 0);
+
+        store.add_in(&trees, &e, &none).await.unwrap();
+        store.add("hall", "feeds", "m1").await.unwrap();
+        detach().await.unwrap();
+        assert_eq!(queries.get(), 1);
+        assert_eq!(store.place("hall", "org"), (vec![], 0));
     }
 
     /// Given a tree that declares no edge labels, when a vertex's out-edges are re-indexed in
