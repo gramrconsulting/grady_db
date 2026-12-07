@@ -316,7 +316,7 @@ impl Graph {
         logic::delete_vertex(&id, &self.indexes, get, delete).await
     }
 
-    /// Adds the edge (source, label, target), as [`logic::add_edge`] with the declared trees.
+    /// Adds the edge (source, label, target), as [`logic::add_edge_indexed`] with the declared trees.
     pub async fn add_edge<K: Arg<PropertyKey>>(
         &self,
         source: impl Arg<VertexId>,
@@ -350,7 +350,7 @@ impl Graph {
         logic::update_edge(&edge, &changes, |w| (self.storage.update_edge)(w)).await
     }
 
-    /// Removes the edge (source, label, target), as [`logic::remove_edge`] with the declared
+    /// Removes the edge (source, label, target), as [`logic::remove_edge_indexed`] with the declared
     /// trees.
     pub async fn remove_edge(
         &self,

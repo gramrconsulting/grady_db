@@ -27,8 +27,8 @@ use grady_db::keys::{
     edge_prefix, escape, label_partition, membership_key, range_key, subtree_partition, vertex_key,
 };
 use grady_db::logic::{
-    GraphError, StoreError, add_edge, add_edge_indexed, add_vertex, delete_vertex, edges,
-    get_vertex, remove_edge, remove_edge_indexed, update_edge, update_vertex,
+    GraphError, StoreError, add_edge_indexed, add_vertex, delete_vertex, edges, get_vertex,
+    remove_edge_indexed, update_edge, update_vertex,
 };
 use grady_db::traversal::{self, Element, Labels, Repeat, Traversal, ids, vertices};
 
@@ -161,7 +161,25 @@ async fn add_with(
     e: &Edge,
     properties: &Properties,
 ) -> Result<(), GraphError> {
-    unthrottled(async || add_edge(e, properties, |w| put_edge(client, table, w)).await).await
+    let trees = Trees::new();
+    unthrottled(async || {
+        let get = |keys| get_vertices(client, table, keys, Read::Strong);
+        let edges = |k| query_edges(client, table, k, Read::Strong);
+        let put = |w| put_edge(client, table, w);
+        let reindex = |w| reindex_edges(client, table, w);
+        let next = |k| dynamodb::next_ordinal(client, table, k);
+        add_edge_indexed(e, properties, &trees, get, edges, put, reindex, next).await
+    })
+    .await
+}
+
+/// Removes `e` with no tree declared.
+async fn remove_plain(client: &Client, table: &str, e: &Edge) -> Result<(), GraphError> {
+    let get = |keys| get_vertices(client, table, keys, Read::Strong);
+    let edges = |k| query_edges(client, table, k, Read::Strong);
+    let delete = |w| delete_edge(client, table, w);
+    let reindex = |w| reindex_edges(client, table, w);
+    remove_edge_indexed(e, &Trees::new(), get, edges, delete, reindex).await
 }
 
 /// A vertex's edges, sorted: result order is unspecified.
@@ -581,7 +599,7 @@ async fn a_removed_edge_is_gone_from_both_ends() {
     let (client, table) = people("remove-edge").await;
     let knows = edge("alice", "knows", "bob");
     let selfie = edge("alice", "knows", "alice");
-    let remove = async |e: &Edge| remove_edge(e, |w| delete_edge(&client, &table, w)).await;
+    let remove = async |e: &Edge| remove_plain(&client, &table, e).await;
     for e in [&knows, &selfie] {
         add(&client, &table, e).await.unwrap();
     }
@@ -970,9 +988,7 @@ async fn a_plain_delete_is_refused_like_a_transaction() {
         delete("alice").await,
         Err(GraphError::VertexHasEdges(v("alice")))
     );
-    remove_edge(&knows, |w| delete_edge(&client, &table, w))
-        .await
-        .unwrap();
+    remove_plain(&client, &table, &knows).await.unwrap();
     delete("alice").await.unwrap();
     assert_eq!(read_v(&client, &table, "alice").await, None);
     let missing = VertexDelete {
@@ -1037,9 +1053,7 @@ async fn a_vertex_is_deleted_once_its_edges_are_removed() {
         Err(StoreError::Conflict)
     );
 
-    remove_edge(&knows, |w| delete_edge(&client, &table, w))
-        .await
-        .unwrap();
+    remove_plain(&client, &table, &knows).await.unwrap();
     delete().await.unwrap();
 
     assert_eq!(read_v(&client, &table, "alice").await, None);

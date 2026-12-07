@@ -430,41 +430,11 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
     Ok(())
 }
 
-/// Adds `edge` with `properties` between two existing vertices, counting it in their degrees,
-/// with no tree declared ([`add_edge_indexed`] declares them). Both edge items carry the
-/// properties. `put_edge_fn` must apply the write atomically: `StoreError::Missing` if a
-/// `degree` key is absent, else `StoreError::Conflict` if an `attach` or `indexed` no longer
-/// holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing is written in any case.
-pub async fn add_edge<F, Fut>(
-    edge: &Edge,
-    properties: &Properties,
-    put_edge_fn: F,
-) -> Result<(), GraphError>
-where
-    F: FnOnce(EdgeWrite) -> Fut,
-    Fut: Future<Output = Result<(), StoreError>>,
-{
-    let no_read = |_| std::future::ready(Ok(Vec::new()));
-    let no_edges = |_| std::future::ready(Ok(Vec::new()));
-    let no_reindex = |_| std::future::ready(Ok(()));
-    let no_ordinal = |_| -> std::future::Ready<Result<u64, StoreError>> {
-        unreachable!("only an attach in a declared tree takes an ordinal")
-    };
-    let none = &Trees::new();
-    add_edge_indexed(
-        edge,
-        properties,
-        none,
-        no_read,
-        no_edges,
-        put_edge_fn,
-        no_reindex,
-        no_ordinal,
-    )
-    .await
-}
-
-/// [`add_edge`] with `trees` declared, each indexed by path. An edge of a declared tree
+/// Adds `edge` with `properties` between two existing vertices, counting it in their degrees.
+/// Both edge items carry the properties. `put_edge_fn` must apply the write atomically:
+/// `StoreError::Missing` if a `degree` key is absent, else `StoreError::Conflict` if an `attach`
+/// or `indexed` no longer holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing
+/// is written in any case. With `trees` declared, each indexed by path, an edge of a declared tree
 /// attaches its child end under its parent end there, in the same transaction: first both
 /// vertices are read with `get_vertices_fn` (only then), strongly consistent: a stale read
 /// refuses what it does not see yet. The child must have no parent
@@ -578,23 +548,10 @@ where
     followed(edge, trees, later, &query_edges_fn, &reindex_edges_fn).await
 }
 
-/// Removes `edge`, uncounting it from its vertices' degrees, with no tree declared
-/// ([`remove_edge_indexed`] declares them). `delete_edge_fn` must apply the write atomically:
-/// `StoreError::Missing` if a `delete` key is absent, else `StoreError::Conflict` if a `detach`
-/// no longer holds, writing nothing.
-pub async fn remove_edge<F, Fut>(edge: &Edge, delete_edge_fn: F) -> Result<(), GraphError>
-where
-    F: FnOnce(EdgeDelete) -> Fut,
-    Fut: Future<Output = Result<(), StoreError>>,
-{
-    let no_read = |_| std::future::ready(Ok(Vec::new()));
-    let no_edges = |_| std::future::ready(Ok(Vec::new()));
-    let no_reindex = |_| std::future::ready(Ok(()));
-    let none = &Trees::new();
-    remove_edge_indexed(edge, none, no_read, no_edges, delete_edge_fn, no_reindex).await
-}
-
-/// [`remove_edge`] with `trees` declared, each indexed by path. An edge of a declared tree,
+/// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
+/// write atomically: `StoreError::Missing` if a `delete` key is absent, else
+/// `StoreError::Conflict` if a `detach` no longer holds, writing nothing. With `trees` declared,
+/// each indexed by path, an edge of a declared tree,
 /// through which its child end hangs under its parent end there, detaches the child in the same
 /// transaction: first the child is read with `get_vertices_fn` (only then), strongly
 /// consistent: a stale read that does not show the child attached yet is refused as a conflict.
@@ -1984,12 +1941,16 @@ mod tests {
     async fn a_vertex_may_have_an_edge_to_itself() {
         let store = people();
         let loop_edge = edge("alice", "knows", "alice");
-        add_edge(&loop_edge, &Properties::new(), |write| {
+        let get = |keys| store.get_vertices(keys);
+        let put = |write: EdgeWrite| {
             assert_eq!(write.degree, [(vertex_key(&v("alice")), 2)]);
             store.put_edge(write)
-        })
-        .await
-        .unwrap();
+        };
+        let none = Trees::new();
+        (store
+            .add_planned(&none, &loop_edge, &Properties::new(), get, put)
+            .await)
+            .unwrap();
 
         let expected = vec![loop_edge];
         assert_eq!(store.edges(Direction::Out, "alice", None).await, expected);
@@ -3658,6 +3619,8 @@ mod tests {
     #[tokio::test]
     async fn a_storage_conflict_is_reported_as_retryable() {
         let conflict = || async { Err(StoreError::Conflict) };
+        let (store, none) = (people(), Trees::new());
+        let get = |keys| store.get_vertices(keys);
         let e = edge("alice", "knows", "bob");
         let alice = vertex("alice", "person", &[]);
         let indexes = Indexes::new();
@@ -3666,11 +3629,11 @@ mod tests {
             Err(GraphError::Conflict)
         );
         assert_eq!(
-            add_edge(&e, &Properties::new(), |_| conflict()).await,
+            (store.add_planned(&none, &e, &Properties::new(), get, |_| conflict())).await,
             Err(GraphError::Conflict)
         );
         assert_eq!(
-            remove_edge(&e, |_| conflict()).await,
+            store.remove_planned(&none, &e, get, |_| conflict()).await,
             Err(GraphError::Conflict)
         );
         assert_eq!(
@@ -3690,12 +3653,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_storage_failure_is_passed_on() {
-        let failed = add_edge(
-            &edge("alice", "knows", "bob"),
-            &Properties::new(),
-            |_| async { Err(StoreError::Other("throttled".into())) },
-        )
-        .await;
+        let store = people();
+        let get = |keys| store.get_vertices(keys);
+        let failed = |_| async { Err(StoreError::Other("throttled".into())) };
+        let e = edge("alice", "knows", "bob");
+        let failed = (store.add_planned(&Trees::new(), &e, &Properties::new(), get, failed)).await;
         assert_eq!(failed, Err(GraphError::Storage("throttled".into())));
 
         let failed = edges(Direction::Out, &v("alice"), None, |_| async {
@@ -3745,9 +3707,7 @@ mod tests {
             written,
         ));
         assert_send(delete_vertex(&vertex.id, &indexes, record, written));
-        assert_send(add_edge(&edge, &Properties::new(), written));
         assert_send(update_edge(&edge, &changes, written));
-        assert_send(remove_edge(&edge, written));
         let next =
             |_| -> std::future::Ready<Result<u64, StoreError>> { unreachable!("no attach runs") };
         let props = Properties::new();
