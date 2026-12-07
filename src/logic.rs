@@ -852,18 +852,30 @@ where
             ancestors,
         ));
     }
-    let counted = planned.iter().map(|(tree, _, parent, ..)| async move {
-        let key = vertex_key(parent);
-        let ordinal = next_ordinal_fn((key, tree.as_str().to_owned())).await;
-        ordinal.map_err(|e| match e {
-            StoreError::Missing(_) => GraphError::VertexMissing((*parent).clone()),
-            e => storage(e),
-        })
-    });
-    let ordinals = try_join_all(counted).await?;
+    // The edge added here gets its keys from its put; re-indexing it too would be a second
+    // operation on its item when it already exists.
+    let added = edge_key(Direction::Out, edge);
+    let added = &added;
+    // Each tree's count and its child's edge query are independent: all run at once.
+    let read = planned.iter().map(
+        |(tree, declared, parent, child, child_record, ..)| async move {
+            let key = vertex_key(parent);
+            let ordinal = async {
+                let ordinal = next_ordinal_fn((key, tree.as_str().to_owned())).await;
+                ordinal.map_err(|e| match e {
+                    StoreError::Missing(_) => GraphError::VertexMissing((*parent).clone()),
+                    e => storage(e),
+                })
+            };
+            let labels = &declared.edge_labels;
+            let found = reindexing(labels, child, child_record, Some(added), query_edges_fn);
+            futures_util::future::try_join(ordinal, found).await
+        },
+    );
+    let read = try_join_all(read).await?;
     let mut attach = Vec::new();
-    for ((tree, declared, parent, child, child_record, label, ancestors), ordinal) in
-        planned.into_iter().zip(ordinals)
+    for ((tree, declared, parent, child, child_record, label, ancestors), (ordinal, found)) in
+        planned.into_iter().zip(read)
     {
         let indexed = indexed(
             tree,
@@ -875,20 +887,7 @@ where
             child,
             ordinal,
         )?;
-        let keys = Some(&indexed.keys);
-        // The edge added here gets its keys from its put; re-indexing it too would be a second
-        // operation on its item when it already exists.
-        let added = edge_key(Direction::Out, edge);
-        let labels = &declared.edge_labels;
-        let reindex = reindexing(
-            labels,
-            child,
-            child_record,
-            keys,
-            Some(&added),
-            query_edges_fn,
-        );
-        let reindex = reindex.await?;
+        let reindex = with_keys(found, Some(&indexed.keys))?;
         attach.push(Attach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
@@ -931,20 +930,18 @@ fn indexed(
     })
 }
 
-/// The out-edges of `child`, as `record`ed, of the edge labels `labels`, but `skip`, each
-/// with the keys it gets from the child's `keys` (`None`: it loses them); `None` when the
-/// tree declares no edge label. Read strongly, one query per label prefix, none when the child
-/// has no edge item.
+/// The out-edges of `child`, as `record`ed, of the edge labels `labels`, but `skip`, with
+/// the degree they were read at; `None` when the tree declares no edge label. Read strongly,
+/// one query per label prefix, none when the child has no edge item.
 // shortcut: the child's degree as read guards against edges added or removed since, but not
 // against one added and another removed; give edge writes a revision if that ever matters.
 async fn reindexing<E, EF>(
     labels: &Labels,
     child: &VertexId,
     record: &Record,
-    keys: Option<&IndexKeys>,
     skip: Option<&Key>,
     query_edges_fn: &E,
-) -> Result<Option<Reindex>, GraphError>
+) -> Result<Option<(u64, Vec<(Key, Edge)>)>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
@@ -954,24 +951,45 @@ where
     }
     let edges = match record.degree {
         0 => Vec::new(),
-        _ => declared_out_edges(labels, child, keys, skip, query_edges_fn).await?,
+        _ => declared_out_edges(labels, child, skip, query_edges_fn).await?,
     };
-    Ok(Some(Reindex {
-        degree: record.degree,
-        edges,
-    }))
+    Ok(Some((record.degree, edges)))
 }
 
-/// The out-edges of `child` of the edge labels `labels`, but `skip`, each with the keys it
-/// gets from the child's `keys` (`None`: it loses them). Read strongly, one query per label
-/// prefix.
+/// What [`reindexing`] `found`, each edge with the keys it gets from the child's `keys`
+/// (`None`: it loses them).
+fn with_keys(
+    found: Option<(u64, Vec<(Key, Edge)>)>,
+    keys: Option<&IndexKeys>,
+) -> Result<Option<Reindex>, GraphError> {
+    found
+        .map(|(degree, edges)| {
+            Ok(Reindex {
+                degree,
+                edges: keyed(edges, keys)?,
+            })
+        })
+        .transpose()
+}
+
+/// Each edge with the keys it gets from its source's `keys` (`None`: it loses them).
+fn keyed(
+    edges: Vec<(Key, Edge)>,
+    keys: Option<&IndexKeys>,
+) -> Result<Vec<(Key, Option<EdgeIndexKeys>)>, GraphError> {
+    (edges.into_iter())
+        .map(|(key, edge)| Ok((key, keys.map(|k| edge_index_keys(k, &edge)).transpose()?)))
+        .collect()
+}
+
+/// The out-edges of `child` of the edge labels `labels`, but `skip`. Read strongly, one
+/// query per label prefix.
 async fn declared_out_edges<E, EF>(
     labels: &Labels,
     child: &VertexId,
-    keys: Option<&IndexKeys>,
     skip: Option<&Key>,
     query_edges_fn: &E,
-) -> Result<Vec<(Key, Option<EdgeIndexKeys>)>, GraphError>
+) -> Result<Vec<(Key, Edge)>, GraphError>
 where
     E: Fn(Key) -> EF,
     EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
@@ -982,8 +1000,7 @@ where
     for item in found.await.map_err(storage)?.into_iter().flatten() {
         let edge = edge_of(Direction::Out, item.key.clone())?;
         if labels.contains(&edge.label) && Some(&item.key) != skip {
-            let keys = keys.map(|k| edge_index_keys(k, &edge)).transpose()?;
-            edges.push((item.key, keys));
+            edges.push((item.key, edge));
         }
     }
     Ok(edges)
@@ -1021,15 +1038,8 @@ where
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
     let keys = index_keys(tree, declared, vertex, &record)?;
     let labels = &declared.edge_labels;
-    let found = reindexing(
-        labels,
-        vertex,
-        &record,
-        keys.as_ref(),
-        None,
-        &query_edges_fn,
-    )
-    .await?;
+    let found = reindexing(labels, vertex, &record, None, &query_edges_fn).await?;
+    let found = with_keys(found, keys.as_ref())?;
     let ancestors = ancestors_in(vertex, &record, tree)?;
     let write = EdgeReindex {
         source,
@@ -1130,7 +1140,8 @@ where
         let again = async || {
             let keys = write.keys.as_ref();
             let labels = &declared.edge_labels;
-            let edges = declared_out_edges(labels, child, keys, None, query_edges_fn).await?;
+            let edges = declared_out_edges(labels, child, None, query_edges_fn).await?;
+            let edges = keyed(edges, keys)?;
             let all = EdgeReindex {
                 edges,
                 ..write.clone()
@@ -1178,7 +1189,9 @@ where
         .map_err(storage)?
         .into_iter()
         .collect();
-    let (mut detach, mut stay) = (Vec::new(), Vec::new());
+    // The edge removed here is not given keys: it goes.
+    let removed = edge_key(Direction::Out, edge);
+    let (mut detach, mut stay, mut queries) = (Vec::new(), Vec::new(), Vec::new());
     for (tree, declared, parent, child) in roles {
         let record = read.get(&vertex_key(child));
         let ancestors = match record {
@@ -1207,11 +1220,14 @@ where
         }
         let label =
             Label::parse(&record.label).map_err(|_| GraphError::CorruptVertex((*child).clone()))?;
-        // The edge removed here is not given keys: it goes.
-        let removed = edge_key(Direction::Out, edge);
         let labels = &declared.edge_labels;
-        let reindex = reindexing(labels, child, record, None, Some(&removed), query_edges_fn);
-        let reindex = reindex.await?;
+        queries.push(reindexing(
+            labels,
+            child,
+            record,
+            Some(&removed),
+            query_edges_fn,
+        ));
         let membership = Membership {
             key: membership_key(tree, child),
             revision: record.revision,
@@ -1224,8 +1240,12 @@ where
             label: label.as_str().to_owned(),
             ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
             membership,
-            reindex,
+            reindex: None,
         });
+    }
+    // Each tree's edge query at once.
+    for (detach, found) in detach.iter_mut().zip(try_join_all(queries).await?) {
+        detach.reindex = with_keys(found, None)?;
     }
     Ok((detach, stay))
 }
@@ -2754,6 +2774,52 @@ mod tests {
         let refused = update_vertex(&v("alice"), &changes, &equality, &two, count, no_write).await;
         assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
         assert_eq!(calls.get(), 0);
+    }
+
+    /// Given hall with a feeds edge and org declaring feeds, when north has_building hall
+    /// attaches it, then the count of north's children waits for hall's edge query: the two run
+    /// at once (a count asked a second time before the query has run fails the attach).
+    #[tokio::test]
+    async fn an_attach_counts_beside_its_edge_query() {
+        use std::task::Poll;
+        let store = plant();
+        store.add("hall", "feeds", "m1").await.unwrap();
+        let declared = Tree {
+            edges: Labels::prefix(Label::parse("has_").unwrap()),
+            parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse("feeds").unwrap()),
+        };
+        let trees = Trees::parse([(org(), declared)]).unwrap();
+        let queried = std::cell::Cell::new(false);
+        let edges = |k| {
+            queried.set(true);
+            store.query_edges(k)
+        };
+        let queried = &queried;
+        let next = |_| {
+            let mut polls = 0;
+            std::future::poll_fn(move |cx| {
+                polls += 1;
+                match (polls, queried.get()) {
+                    (_, true) => Poll::Ready(Ok(1)),
+                    (1, false) => {
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    _ => Poll::Ready(Err(StoreError::Other("counted alone".into()))),
+                }
+            })
+        };
+        let (get, put) = (|k| store.get_vertices(k), |w| store.put_edge(w));
+        let reindex = |w| (store.1.reindex_edges)(w);
+        let e = edge("north", "has_building", "hall");
+
+        let none = Properties::new();
+        let done = add_edge_indexed(&e, &none, &trees, get, edges, put, reindex, next).await;
+
+        assert_eq!(done, Ok(()));
+        assert_eq!(store.place("hall", "org"), (names(&["north"]), 0));
     }
 
     /// Given a tree that declares no edge labels, when a vertex's out-edges are re-indexed in
