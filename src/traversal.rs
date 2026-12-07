@@ -102,47 +102,11 @@ enum Step {
     /// From each vertex to the nearest of itself and its ancestors in the tree from which the
     /// sub-traversal yields something.
     Nearest(TreeName, Vec<Step>),
-    /// From each vertex to each of its children in the tree, of one vertex label or all. Only
-    /// the path-indexed tree answers it, as [`Step::PathChildren`].
+    /// From each vertex to each of its children in the tree, of one vertex label or all.
     Children(TreeName, Option<Label>),
-    /// [`Step::Descendants`] in the path-indexed tree, with its partition depth.
-    PathDescendants(usize, TreeName, Option<Label>),
-    /// [`Step::Children`] in the path-indexed tree.
-    PathChildren(TreeName, Option<Label>),
     /// From each vertex to the out-edges of the label from it and from its descendants in the
-    /// tree. Only the path-indexed tree answers it, as [`Step::PathOutE`].
+    /// tree.
     SubtreeOutE(TreeName, Label),
-    /// [`Step::SubtreeOutE`] in the path-indexed tree, with its partition depth, and whether
-    /// its index declares the edge label.
-    PathOutE(usize, TreeName, Label, bool),
-}
-
-/// `steps` with the tree steps of each declared tree set to read its indexes.
-fn steps_indexed(steps: Vec<Step>, trees: &Trees) -> Vec<Step> {
-    let all = |steps: Vec<Step>| steps_indexed(steps, trees);
-    (steps.into_iter())
-        .map(|step| match step {
-            Step::Descendants(tree, label) => match trees.get(&tree) {
-                Some(index) => Step::PathDescendants(index.partition_depth, tree, label),
-                None => Step::Descendants(tree, label),
-            },
-            Step::Children(tree, label) if trees.get(&tree).is_some() => {
-                Step::PathChildren(tree, label)
-            }
-            Step::SubtreeOutE(tree, label) => match trees.get(&tree) {
-                Some(index) => {
-                    let declared = index.edge_labels.contains(&label);
-                    Step::PathOutE(index.partition_depth, tree, label, declared)
-                }
-                None => Step::SubtreeOutE(tree, label),
-            },
-            Step::Where(sub) => Step::Where(all(sub)),
-            Step::Not(sub) => Step::Not(all(sub)),
-            Step::Union(branches) => Step::Union(branches.into_iter().map(all).collect()),
-            Step::Nearest(tree, sub) => Step::Nearest(tree, all(sub)),
-            step => step,
-        })
-        .collect()
 }
 
 /// Whether an edge step adds the edge to the path: `out_e` does, `out` adds only the vertex
@@ -666,30 +630,19 @@ impl<At> Traversal<At> {
 }
 
 impl<At> Traversal<At> {
-    /// This traversal with the tree steps of each tree `trees` declares set to read its
-    /// indexes. A `descendants`, `children` or `subtree_out_e` step in any other tree refuses
-    /// the run ([`GraphError::NotPathIndexed`]).
+    /// This traversal with its tree steps reading the indexes of the trees `trees` declares. A
+    /// `descendants`, `children` or `subtree_out_e` step in any other tree refuses the run
+    /// ([`GraphError::NotPathIndexed`]).
     pub fn indexed(mut self, trees: &Trees) -> Self {
-        let stage = |stage| match stage {
-            Stage::Step(step) => {
-                let mut steps = steps_indexed(vec![step], trees);
-                Stage::Step(steps.remove(0))
-            }
-            Stage::Repeat { body, repeat } => Stage::Repeat {
-                body: steps_indexed(body, trees),
-                repeat,
-            },
-        };
-        self.stages = self.stages.into_iter().map(stage).collect();
         self.trees = trees.clone();
         self
     }
 
-    /// The refusal of a tree step no declaration covers: `indexed` maps the others.
+    /// The refusal of a tree step the declared trees do not answer.
     fn undeclared(&self) -> Option<GraphError> {
         self.stages.iter().find_map(|stage| match stage {
-            Stage::Step(step) => undeclared(std::slice::from_ref(step)),
-            Stage::Repeat { body, .. } => undeclared(body),
+            Stage::Step(step) => undeclared(std::slice::from_ref(step), &self.trees),
+            Stage::Repeat { body, .. } => undeclared(body, &self.trees),
         })
     }
 
@@ -702,14 +655,22 @@ impl<At> Traversal<At> {
     }
 }
 
-fn undeclared(steps: &[Step]) -> Option<GraphError> {
+fn undeclared(steps: &[Step], trees: &Trees) -> Option<GraphError> {
     steps.iter().find_map(|step| match step {
-        Step::Descendants(tree, _) | Step::Children(tree, _) | Step::SubtreeOutE(tree, _) => {
+        Step::Descendants(tree, _) | Step::Children(tree, _) | Step::SubtreeOutE(tree, _)
+            if trees.get(tree).is_none() =>
+        {
             Some(GraphError::NotPathIndexed(tree.clone()))
         }
-        Step::PathOutE(.., label, false) => Some(GraphError::NotEdgeIndexed(label.clone())),
-        Step::Where(sub) | Step::Not(sub) | Step::Nearest(_, sub) => undeclared(sub),
-        Step::Union(branches) => branches.iter().find_map(|b| undeclared(b)),
+        Step::SubtreeOutE(tree, label)
+            if trees
+                .get(tree)
+                .is_some_and(|t| !t.edge_labels.contains(label)) =>
+        {
+            Some(GraphError::NotEdgeIndexed(label.clone()))
+        }
+        Step::Where(sub) | Step::Not(sub) | Step::Nearest(_, sub) => undeclared(sub, trees),
+        Step::Union(branches) => branches.iter().find_map(|b| undeclared(b, trees)),
         _ => None,
     })
 }
@@ -1329,7 +1290,7 @@ fn edge_query(tree: &TreeName, head: &VertexId, label: &Label, prefix: &str) -> 
 }
 
 /// The out-edges of `label` from each traverser's vertex and its descendants in the path-indexed
-/// `tree`, from the labels index, as [`Step::PathDescendants`] finds vertices: the partition a
+/// `tree`, from the labels index, as [`Step::Descendants`] finds vertices: the partition a
 /// start at the partition depth heads, guessed beside the read of the starts; below that depth
 /// the part of its head's partition under its path; above it, its own partition and that of
 /// each vertex below it down to the depth. Each source's path is cached.
@@ -1666,6 +1627,7 @@ struct Stores<'a, E, G, B, Q, X> {
     get_edges_fn: &'a B,
     query_prefix_fn: &'a Q,
     query_index_fn: &'a X,
+    trees: &'a Trees,
 }
 
 impl<E, EF, G, GF, B, BF, Q, QF, X, XF> Stores<'_, E, G, B, Q, X>
@@ -1681,6 +1643,11 @@ where
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
 {
+    /// The declared `tree`; the run refuses an undeclared one before any step.
+    fn declared(&self, tree: &TreeName) -> Result<&crate::domain::Tree, GraphError> {
+        (self.trees.get(tree)).ok_or_else(|| GraphError::NotPathIndexed(tree.clone()))
+    }
+
     /// One step applied to a frontier. Filters, `dedup` and `limit` keep the frontier's order
     /// (`dedup` the first traverser per element, `limit` the first n): `order` relies on it.
     async fn apply(
@@ -1824,9 +1791,8 @@ where
                 };
                 Vertices(ids.into_iter().zip(chains).filter_map(nearest).collect())
             }
-            // No tree declared: nothing is attached there.
-            (Step::PathDescendants(depth, tree, label), Vertices(ids)) => {
-                let (depth, label) = (*depth, label.as_ref());
+            (Step::Descendants(tree, label), Vertices(ids)) => {
+                let (depth, label) = (self.declared(tree)?.partition_depth, label.as_ref());
                 // A start at the partition depth heads a partition: that is read whole beside the
                 // read of a start not placed yet, which tells whether it was the right guess.
                 let unplaced = (distinct(ids.iter().map(|(id, _)| id)).into_iter())
@@ -1872,7 +1838,7 @@ where
                 });
                 Vertices(found.await?)
             }
-            (Step::PathChildren(tree, label), Vertices(ids)) => {
+            (Step::Children(tree, label), Vertices(ids)) => {
                 let label = label.as_ref();
                 let found = from_index(&ids, tree, cache, |parent| async move {
                     let query = IndexQuery {
@@ -1884,10 +1850,10 @@ where
                 });
                 Vertices(found.await?)
             }
-            (Step::PathOutE(depth, tree, label, true), Vertices(ids)) => {
+            (Step::SubtreeOutE(tree, label), Vertices(ids)) => {
                 let found = subtree_edges(
                     &ids,
-                    *depth,
+                    self.declared(tree)?.partition_depth,
                     tree,
                     label,
                     get_vertices_fn,
@@ -2176,6 +2142,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, _) = stores.run(traversal, query_range_fn, false).await?;
     Ok(found.vertices().into_iter().map(|(id, _)| id).collect())
@@ -2211,6 +2178,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = found.vertices();
@@ -2291,6 +2259,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, cache) = stores.run(traversal, query_range_fn, false).await?;
     Ok((found.edges().into_iter())
@@ -2336,6 +2305,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, _) = stores.run(traversal, query_range_fn, true).await?;
     Ok(found.paths())
@@ -2372,6 +2342,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, _) = stores.run(traversal, query_range_fn, false).await?;
     Ok(found.len())
@@ -2412,6 +2383,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
@@ -2454,6 +2426,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
@@ -2497,6 +2470,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, _) = stores.run(traversal, query_range_fn, false).await?;
     let groups: Vec<Element> = match found {
@@ -2544,6 +2518,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
@@ -2588,6 +2563,7 @@ where
         get_edges_fn: &get_edges_fn,
         query_prefix_fn: &query_prefix_fn,
         query_index_fn: &query_index_fn,
+        trees: &traversal.trees,
     };
     let (found, mut cache) = stores.run(traversal, query_range_fn, false).await?;
     let found = described(found, &mut cache, &get_vertices_fn).await?;
