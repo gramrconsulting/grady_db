@@ -23,7 +23,7 @@ Status: built, then extended: every declared tree is indexed by path and closure
 
 ### Ordinal path
 
-- Each parent keeps a counter `nxt`, the ordinal of its next child, never reused. It moves in the attach transaction under the condition that it is as read. (Since 2026-12-06 a component is a ULID instead and there is no `nxt`; the measurements below predate that. See [design.md](design.md).)
+- Each parent keeps a counter `nxt`, the ordinal of its next child, never reused. It moves in the attach transaction under the condition that it is as read. (Since 2026-12-06 a component is the parent's count, taken by an atomic `ADD nxt#<tree> 1` before the attach with no condition on it; ULID components came in between. The measurements below predate both. See [design.md](design.md).)
 - A path is one component per level: the child's ordinal in base 36, led by its digit count (`0` is `10`, `36` is `210`). No component is a prefix of another, so every descendant's path starts with its ancestor's and nothing else does.
 - A component is 2 to 5 bytes for up to 1.6 million children, so the deepest tree the library allows (96 levels) stays under 500 bytes of the 1,024-byte sort key, whatever the ids are.
 
@@ -151,11 +151,11 @@ The same seeded tree with its chain cut to 30 levels, as a ULID path holds about
 ## Trade-offs
 
 - Tree reads through a GSI cannot be strongly consistent. Writes keep reading the table strongly, so their guards are unchanged.
-- A vertex needs one pair of key attributes per declared tree, so one GSI pair per tree (20 GSIs a table by default).
+- A vertex needs one pair of key attributes per declared tree, so one GSI pair per tree (20 GSIs a table by default). (Solved since 2026-12-06: one membership item per vertex and tree, on three shared GSIs whose key values name the tree.)
 - The caller's table must have the GSIs; without a path tree the library needs only `pk` and `sk`.
 - Moving a subtree stays out: every descendant's path changes. It is one write per descendant, where the closure needs one per (ancestor, descendant) pair.
 - By-label reads go through a third index, which costs one more index write per attach and per property write.
-- Concurrent attaches under one parent: the `nxt = <read>` condition fails every concurrent sibling attach, where the closure layout has no such condition on the parent. The harness attaches siblings one after another, so neither layout shows a conflict. The fix is to take the ordinal first with an atomic counter update (one more request and write unit; gaps in the ordinals are harmless).
+- Concurrent attaches under one parent: the `nxt = <read>` condition fails every concurrent sibling attach, where the closure layout has no such condition on the parent. The harness attaches siblings one after another, so neither layout shows a conflict. The fix is to take the ordinal first with an atomic counter update (one more request; gaps in the ordinals are harmless). (Built 2026-12-06: `nxt#<tree>`, see [design.md](design.md).)
 
 ## Alternatives considered
 

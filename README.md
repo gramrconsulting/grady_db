@@ -250,7 +250,7 @@ When some edges form a hierarchy (site, building, meter, sensor), declare them a
 | A property write | one transaction: the vertex item and each of its membership items; 7 write units for a vertex in one tree* |
 | Several hierarchies over the same vertices | yes, one declaration and one membership item each |
 
-\* Measured on the AWS Emulator on 2026-12-06 with `examples/scale.rs` (small properties, the chain cut to 30 levels); see [docs/tree-index-proposal.md](docs/tree-index-proposal.md).
+\* Measured on the AWS Emulator on 2026-12-06 with `examples/scale.rs` (small properties, its chain cut to 30 levels for that run; the example now builds 90); see [docs/tree-index-proposal.md](docs/tree-index-proposal.md).
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
@@ -323,7 +323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - The table needs three GSIs with string keys, each projecting every attribute (`ALL`): `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and `children` (`prnt`, `chld`). See [docs/storage-layout.md](docs/storage-layout.md). [docs/one-graph.html](docs/one-graph.html) draws an example table and its GSIs.
 - Tree reads through the indexes are eventually consistent: a read right after a write can miss it. `ancestors` and `nearest` read the vertex item.
-- An attach is 5 operations at any depth (two edge items, two vertex updates, the membership item) and, before them, one UpdateItem counting the parent's children (`nxt#<tree>`): one more request and write unit. The depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level for a parent's first 35 children, at most 5 bytes up to about 1.68 million, so 512 levels down to 204 at worst.
+- An attach is 5 operations at any depth (two edge items, two vertex updates, the membership item) and, before them, one UpdateItem counting the parent's children (`nxt#<tree>`): one more request, billed on the parent's whole item size (1 write unit per started KB). The depth limit is the path: 1,024 bytes (`PathTooLong`), 2 bytes a level for a parent's first 35 children, at most 5 bytes up to about 1.68 million, so 512 levels down to 204 at worst.
 - The vertex item is in no GSI: its counters (`dgr`, `chldn#`) and a vertex outside every tree are written once. A property write updates the vertex and each of its membership items in one transaction.
 - `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
   - From a vertex at that depth, `descendants` is one round trip: the vertex's read and the query of its partition run together.

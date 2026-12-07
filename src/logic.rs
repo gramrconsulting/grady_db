@@ -443,7 +443,8 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
 /// Adds `edge` with `properties` between two existing vertices, counting it in their degrees.
 /// Both edge items carry the properties. `put_edge_fn` must apply the write atomically:
 /// `StoreError::Missing` if a `degree` key is absent, else `StoreError::Conflict` if an `attach`
-/// or `indexed` no longer holds, else `StoreError::AlreadyExists` if a `put` key exists; nothing
+/// or `indexed` no longer holds, else `StoreError::AlreadyExists` if a `put` key exists (when several
+/// fail, DynamoDB reports the first failed operation instead of this order); nothing
 /// is written in any case. With `trees` declared, each indexed by path, an edge of a declared tree
 /// attaches its child end under its parent end there, in the same transaction: first both
 /// vertices are read with `get_vertices_fn` (only then), strongly consistent: a stale read
@@ -460,7 +461,8 @@ fn check_range_text(indexes: &Indexes, key: &PropertyKey, value: &Value) -> Resu
 /// [`GraphError::VertexMissing`]. A parent moved
 /// since the read is a [`GraphError::Conflict`], as is a child whose revision moved since: the
 /// attach copies its properties, and moves its revision on. A path over 1,024 bytes is refused
-/// ([`GraphError::PathTooLong`], after the read).
+/// ([`GraphError::PathTooLong`], after the read; when only a component longer than 2 bytes
+/// passes it, after the count, which leaves a gap).
 ///
 /// An edge of a label a tree declares in its `edge_labels` reads its source first, strongly
 /// consistent, and its out-edge item carries the source's place in that tree (none
@@ -560,7 +562,8 @@ where
 
 /// Removes `edge`, uncounting it from its vertices' degrees. `delete_edge_fn` must apply the
 /// write atomically: `StoreError::Missing` if a `delete` key is absent, else
-/// `StoreError::Conflict` if a `detach` no longer holds, writing nothing. With `trees` declared,
+/// `StoreError::Conflict` if a `detach` no longer holds (DynamoDB reports the first failed
+/// operation instead of this order), writing nothing. With `trees` declared,
 /// each indexed by path, an edge of a declared tree,
 /// through which its child end hangs under its parent end there, detaches the child in the same
 /// transaction: first the child is read with `get_vertices_fn` (only then), strongly
@@ -831,7 +834,7 @@ where
         let parent_record = record(parent)?;
         let mut ancestors = ancestors_in(parent, parent_record, tree)?;
         ancestors.push((*parent).clone());
-        // The shortest component, so a parent too deep is refused without taking a count.
+        // The shortest component: a parent with no room at all is refused before the count.
         let above = parent_record.trees.get(tree.as_str());
         let above = above
             .and_then(|p| p.path.as_ref())

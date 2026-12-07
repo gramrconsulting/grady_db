@@ -115,7 +115,7 @@ Every repeat has a bound, so there is no unbounded walk. `repeat(body)` returns 
 
 ## Terminals
 
-All terminals are `async` methods on the traversal, with no storage argument (the handle supplies it); in the core they are `async` functions in `traversal` taking `&Traversal<..>` and the five ports. None reads more than the steps need, except where noted.
+All terminals are `async` methods on the traversal, with no storage argument (the handle supplies it); in the core they are `async` functions in `traversal` taking `&Traversal<..>` and the six storage closures. None reads more than the steps need, except where noted.
 
 | Terminal | On | Returns | Extra cost |
 |---|---|---|---|

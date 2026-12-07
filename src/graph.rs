@@ -43,7 +43,7 @@ pub struct Storage {
     /// The edge items at up to 100 distinct keys that exist (`dynamodb::get_edges`).
     #[builder(setter(transform = |f: impl Fn(Vec<Key>) -> Stored<Vec<EdgeItem>> + Send + Sync + 'static| Box::new(f) as Port<Vec<Key>, Vec<EdgeItem>>))]
     pub get_edges: Port<Vec<Key>, Vec<EdgeItem>>,
-    /// The keys under a prefix: equality-index starts and `descendants` (`dynamodb::query_prefix`).
+    /// The keys under a prefix: equality-index starts (`dynamodb::query_prefix`).
     #[builder(setter(transform = |f: impl Fn(Key) -> Stored<Vec<Key>> + Send + Sync + 'static| Box::new(f) as Port<Key, Vec<Key>>))]
     pub query_prefix: Port<Key, Vec<Key>>,
     /// The vertices of a tree index under a prefix, with label and properties, or the declared

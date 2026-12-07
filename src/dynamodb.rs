@@ -239,9 +239,8 @@ const KIDS: &str = "chldn#";
 /// Per tree: the vertex's path, under a name no GSI uses.
 const PTH: &str = "pth#";
 
-/// The vertex attributes of the path-indexed tree: the path (sort key of the `subtree` and
-/// `labels` GSIs), their partition keys, the partition and sort key of the `children` GSI,
-/// all absent while the vertex has no parent.
+/// The membership item's attributes in its tree: the path (sort key of the `subtree` and
+/// `labels` GSIs), their partition keys, the partition and sort key of the `children` GSI.
 const PATH: &str = "tpth";
 const SUBTREE: &str = "sbtr";
 const LABELS: &str = "lblx";
