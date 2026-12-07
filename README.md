@@ -327,7 +327,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - The vertex item is in no GSI: its counters (`dgr`, `chldn#`) and a vertex outside every tree are written once. A property write updates the vertex and each of its membership items in one transaction.
 - `partition_depth` sets how the subtree and label indexes are partitioned: each vertex that many levels below a root heads a partition holding everything under it.
   - From a vertex at that depth, `descendants` is one round trip: the vertex's read and the query of its partition run together.
-  - From a vertex below it, one query more; from above it, one query per level down to it and one per partition, in parallel.
+  - From a vertex below it, one query more; from above it, one query per level down to it and one per partition, in parallel. A start the run has read already (as after `v`) skips the query that guesses it heads a partition.
   - With one root per tenant, 0 gives each tenant its own partition. With one shared root above the tenants, set the depth of the tenant (2 for root, partner, company).
   - A partition is one DynamoDB partition key: a very large subtree under one head can throttle. Changing the depth means rewriting every membership item's keys.
 - A table written before membership items (closure items, or paths on the vertex items) is not converted: there is no backfill. Write the tree again, top-down.

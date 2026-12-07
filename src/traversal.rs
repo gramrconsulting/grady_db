@@ -1349,7 +1349,11 @@ where
 {
     let query = async |query| query_index_fn(query).await.map_err(storage);
     let starts = distinct(frontier.iter().map(|(id, _)| id));
-    let guessed = bounded(starts, |start| async move {
+    // Only a start whose place is not read yet needs the guess beside its read.
+    let unplaced = (starts.into_iter())
+        .filter(|id| !cache.ancestors.contains_key(*id))
+        .collect();
+    let guessed = bounded(unplaced, |start| async move {
         Ok::<_, GraphError>((start, query(edge_query(tree, start, label, "")).await?))
     });
     let placed = load_placed(cache, frontier.iter().map(|(id, _)| id), get_vertices_fn);
@@ -1362,24 +1366,33 @@ where
         let Some((above, path)) = places.get(start) else {
             return Ok::<_, GraphError>((start, Vec::new()));
         };
-        let mut found = guessed[start].clone();
-        match above.len().cmp(&depth) {
-            std::cmp::Ordering::Equal => {}
+        let own = async || match guessed.get(start) {
+            Some(found) => Ok(found.clone()),
+            None => query(edge_query(tree, start, label, "")).await,
+        };
+        let found = match above.len().cmp(&depth) {
+            std::cmp::Ordering::Equal => own().await?,
             // Below the partition depth: the part of its head's partition under its path.
             std::cmp::Ordering::Greater => {
                 let path = (path.as_ref()).ok_or(GraphError::CorruptVertex(start.clone()))?;
-                found = query(edge_query(tree, &above[depth], label, path.as_str())).await?;
+                query(edge_query(tree, &above[depth], label, path.as_str())).await?
             }
-            // Above it: each vertex down to the depth heads a partition of its own.
+            // Above it: each vertex down to the depth heads a partition of its own; a root's own
+            // edges are not indexed.
             std::cmp::Ordering::Less => {
+                let mut found = match above.is_empty() {
+                    true => Vec::new(),
+                    false => own().await?,
+                };
                 let levels = levels_below(tree, start, depth - above.len(), query_index_fn).await?;
                 let heads = levels.into_iter().flatten().map(|(id, _)| id).collect();
                 let more = bounded(heads, |head| async move {
                     query(edge_query(tree, &head, label, "")).await
                 });
                 found.extend(more.await?.into_iter().flatten());
+                found
             }
-        }
+        };
         Ok((start, found))
     });
     let mut reached: HashMap<&VertexId, Vec<EdgeWithProperties>> = HashMap::new();
@@ -1814,9 +1827,11 @@ where
             (Step::PathDescendants(depth, tree, label), Vertices(ids)) => {
                 let (depth, label) = (*depth, label.as_ref());
                 // A start at the partition depth heads a partition: that is read whole beside the
-                // read of the starts, which tells whether it was the right guess.
-                let starts = distinct(ids.iter().map(|(id, _)| id));
-                let guessed = bounded(starts, |start| async move {
+                // read of a start not placed yet, which tells whether it was the right guess.
+                let unplaced = (distinct(ids.iter().map(|(id, _)| id)).into_iter())
+                    .filter(|id| !cache.ancestors.contains_key(*id))
+                    .collect();
+                let guessed = bounded(unplaced, |start| async move {
                     let query = partition_query(tree, start, label, "");
                     let found = query_index_fn(query).await.map_err(storage)?;
                     Ok::<_, GraphError>((start, found))
@@ -1831,7 +1846,13 @@ where
                         return Ok(Vec::new());
                     };
                     let mut found = match above.len().cmp(&depth) {
-                        std::cmp::Ordering::Equal => guessed[start].clone(),
+                        std::cmp::Ordering::Equal => match guessed.get(start) {
+                            Some(found) => found.clone(),
+                            None => {
+                                let query = partition_query(tree, start, label, "");
+                                query_index_fn(query).await.map_err(storage)?
+                            }
+                        },
                         // Below the partition depth: the part of its head's partition under its path.
                         std::cmp::Ordering::Greater => {
                             // A vertex with ancestors has a path.

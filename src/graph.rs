@@ -2776,6 +2776,33 @@ mod tests {
     }
 
     /// Given the weighted forest
+    /// When c (below the partition depth) and the root r start with v, which reads their places
+    /// Then no partition is guessed: c's descendants (e) and its weight edges (c's, e's) are one
+    /// index query each; r's weight edges are r's children and the partitions of a and b, with
+    /// no query of r's own partition.
+    #[tokio::test]
+    async fn a_start_read_first_needs_no_guessed_partition() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let queries = || calls.index.swap(0, SeqCst);
+
+        let below = g.v(["c"]).descendants("org", None).ids().await;
+        assert_eq!(names(below.unwrap()), ["e"]);
+        assert_eq!(queries(), 1);
+        let from_c = g.v(["c"]).subtree_out_e("org", "weight").edges_with_paths();
+        let from_c = sourced(from_c.await.unwrap());
+        let expected = [
+            at("c", "m2", &path(&[1, 1])),
+            at("e", "m3", &path(&[1, 1, 1])),
+        ];
+        assert_eq!(from_c, expected);
+        assert_eq!(queries(), 1);
+        let from_r = g.v(["r"]).subtree_out_e("org", "weight").edges().await;
+        assert_eq!(from_r.unwrap().len(), 4);
+        assert_eq!(queries(), 3);
+    }
+
+    /// Given the weighted forest
     /// When c's weight edge is removed and its share updated on e's
     /// Then a's subtree has a's and e's weight edges, e's with the new share.
     #[tokio::test]
