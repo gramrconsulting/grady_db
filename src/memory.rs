@@ -420,6 +420,8 @@ impl Memory {
     }
 
     fn reindex_edges(&self, write: EdgeReindex) -> Result<(), StoreError> {
+        // The source's check and one update per edge.
+        transaction(1 + write.edges.len())?;
         let mut items = self.items();
         let path = match items.get(&write.source) {
             Some(Item::Vertex(_)) => place(&items, &write.source, &write.tree).path,
@@ -553,6 +555,40 @@ mod tests {
         .unwrap();
         found.sort();
         found
+    }
+
+    /// Given no items, when a re-index of 100 edges (101 operations with the source's check)
+    /// is applied, then it is refused before anything is read, as DynamoDB refuses it; 99 pass
+    /// that check and are refused only as the source is missing.
+    #[test]
+    fn a_reindex_over_100_operations_is_refused() {
+        let reindex = |n| EdgeReindex {
+            source: Key {
+                pk: "V#a".into(),
+                sk: "V".into(),
+            },
+            tree: "org".into(),
+            keys: None,
+            ancestors: Vec::new(),
+            edges: (0..n)
+                .map(|i| {
+                    let sk = format!("O#weight#m{i}");
+                    (
+                        Key {
+                            pk: "V#a".into(),
+                            sk,
+                        },
+                        None,
+                    )
+                })
+                .collect(),
+        };
+        let memory = Memory::new();
+        assert!(matches!(
+            memory.reindex_edges(reindex(100)),
+            Err(StoreError::Other(_))
+        ));
+        assert_eq!(memory.reindex_edges(reindex(99)), Err(StoreError::Moved));
     }
 
     /// Given a vertex a
