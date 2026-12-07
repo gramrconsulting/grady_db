@@ -371,7 +371,7 @@ impl Graph {
     /// Re-indexes a vertex's declared out-edges from its current place, as
     /// [`logic::reindex_out_edges`]: the repair after [`GraphError::ReindexIncomplete`].
     /// Each declared tree in turn: their chunks check one vertex item, so at once they would
-    /// cancel each other. Without a tree nothing is indexed, so there is nothing to do.
+    /// cancel each other. A tree without edge labels indexes no edge, so it is skipped unread.
     pub async fn reindex_out_edges(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
         let id = id.arg().map_err(GraphError::Invalid)?;
         for (tree, declared) in self.trees.iter() {

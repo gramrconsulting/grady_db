@@ -1012,6 +1012,10 @@ where
     R: Fn(EdgeReindex) -> RF,
     RF: Future<Output = Result<(), StoreError>>,
 {
+    // No label declared: no edge carries keys in this tree, so nothing is read.
+    if declared.edge_labels.is_none() {
+        return Ok(());
+    }
     let source = vertex_key(vertex);
     let record = get_vertex_fn(source.clone()).await.map_err(storage)?;
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
@@ -2750,6 +2754,26 @@ mod tests {
         let refused = update_vertex(&v("alice"), &changes, &equality, &two, count, no_write).await;
         assert_eq!(refused, Err(GraphError::TransactionTooLarge(101)));
         assert_eq!(calls.get(), 0);
+    }
+
+    /// Given a tree that declares no edge labels, when a vertex's out-edges are re-indexed in
+    /// it, then nothing is read or written.
+    #[tokio::test]
+    async fn reindexing_in_a_tree_without_edge_labels_makes_no_call() {
+        use std::future::Ready;
+        let declared = Tree {
+            edges: Labels::none(),
+            parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::none(),
+        };
+        let get = |_| -> Ready<Result<Option<Record>, StoreError>> { unreachable!("no read") };
+        let edges = |_| -> Ready<Result<Vec<EdgeItem>, StoreError>> { unreachable!("no query") };
+        let reindex = |_| -> Ready<Result<(), StoreError>> { unreachable!("no write") };
+
+        let done = reindex_out_edges(&v("a"), &org(), &declared, get, edges, reindex).await;
+
+        assert_eq!(done, Ok(()));
     }
 
     /// Given alice placed in org and site, with 49 equality-indexed properties, when all 49
