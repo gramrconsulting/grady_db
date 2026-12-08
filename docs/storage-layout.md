@@ -103,7 +103,7 @@ An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the five att
 - The item lands in the `labels` GSI, sorted by its source's path: the edges of one label from a partition are one query, from a vertex below the head `begins_with(tpth, <its path>)`, which includes the vertex's own. A vertex's `lblx` starts with `L`, an edge's with `E`, so the two never share a partition.
 - An edge item of no declaring tree, and one whose source has no index keys there (a root, a vertex outside the tree), carry neither attribute.
 - Both items carry the properties, so either answers `subtree_out_e` with them; `update_edge` leaves the keys alone; `remove_edge` deletes both items.
-- Declaring a label in a tree that sorts before the one already declaring it moves that tree to the in-edge item: run `reindex_out_edges` on the sources, as for any new declaration.
+- Declaring a label in a tree that sorts before the one already declaring it moves that tree to the in-edge item, and dropping it from the first tree moves the second to the out-edge item: run `reindex_out_edges` on the sources, as for any new declaration. The item a tree used before keeps its keys, but `subtree_out_e` reads only the item the tree uses now (`Trees::edge_item`), so they are never returned; they stay in the GSI until the edge is removed.
 - They follow the source in its attach and detach, below.
 
 ## Escaping

@@ -1375,10 +1375,11 @@ fn edge_query(tree: &TreeName, head: &VertexId, label: &Label, prefix: &str) -> 
 /// `tree`, from the labels index, as [`Step::Descendants`] finds vertices: the partition a
 /// start at the partition depth heads, guessed beside the read of the starts; below that depth
 /// the part of its head's partition under its path; above it, its own partition and that of
-/// each vertex below it down to the depth. Each source's path is cached.
+/// each vertex below it down to the depth. Only the edge item the tree indexes now (`used`)
+/// counts. Each source's path is cached.
 async fn subtree_edges<G, GF, X, XF>(
     frontier: &[(VertexId, Path)],
-    depth: usize,
+    (depth, used): (usize, Direction),
     tree: &TreeName,
     label: &Label,
     get_vertices_fn: &G,
@@ -1448,7 +1449,12 @@ where
                 properties: item.properties,
             };
             // A second tree declaring the label indexes the in-edge item.
-            let edge = logic::edge_with_properties(edge_item_direction(&stored.key), stored)?;
+            // An item the tree no longer uses keeps keys from an earlier declaration.
+            let on = edge_item_direction(&stored.key);
+            if on != used {
+                continue;
+            }
+            let edge = logic::edge_with_properties(on, stored)?;
             let paths = cache.paths.entry(edge.edge.source.clone()).or_default();
             paths.insert(tree.clone(), item.path);
             edges.push(edge);
@@ -1943,7 +1949,10 @@ where
             (Step::SubtreeOutE(tree, label), Vertices(ids)) => {
                 let found = subtree_edges(
                     &ids,
-                    self.declared(tree)?.partition_depth,
+                    (
+                        self.declared(tree)?.partition_depth,
+                        self.trees.edge_item(tree, label),
+                    ),
                     tree,
                     label,
                     get_vertices_fn,

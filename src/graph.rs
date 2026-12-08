@@ -2949,6 +2949,52 @@ mod tests {
         assert_eq!(weights("z", "zones").await, unplaced);
     }
 
+    /// Given org and zones both declaring weight edges, b placed in both with b weight m
+    /// When org stops declaring weight, so zones indexes it on the out-edge item, and b's
+    /// out-edges are re-indexed
+    /// Then zones finds the edge once, at b's path there (1): the in-edge item keeps its old
+    /// keys, but zones no longer reads that item.
+    #[tokio::test]
+    async fn a_tree_reads_only_the_edge_item_it_indexes_now() {
+        let declared = |edges: &str, weight: bool| Tree {
+            edges: Labels::from(Label::parse(edges).unwrap()),
+            parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: match weight {
+                true => Labels::from(Label::parse("weight").unwrap()),
+                false => Labels::none(),
+            },
+        };
+        let memory = Memory::new();
+        let handle = |org_weight| {
+            let trees = [
+                (tree("org"), declared("has", org_weight)),
+                (tree("zones"), declared("covers", true)),
+            ];
+            Graph::builder()
+                .storage(memory.storage())
+                .trees(Trees::parse(trees).unwrap())
+                .build()
+        };
+        let both = handle(true);
+        for id in ["a", "b", "z", "m"] {
+            both.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        let none = [] as [(&str, Value); 0];
+        both.add_edge("a", "has", "b", none.clone()).await.unwrap();
+        both.add_edge("z", "covers", "b", none).await.unwrap();
+        both.add_edge("b", "weight", "m", share(1)).await.unwrap();
+
+        let zones_only = handle(false);
+        zones_only.reindex_out_edges("b").await.unwrap();
+
+        let found = zones_only.v(["z"]).subtree_out_e("zones", "weight");
+        let found = sourced(found.edges_with_paths().await.unwrap());
+        assert_eq!(found, [at("b", "m", &path(&[1]))]);
+    }
+
     /// The properties of the i-th weight edge: share i / 4 and a split map.
     fn share(i: usize) -> [(&'static str, Value); 2] {
         let float = |f: f64| Value::Float(Float::parse(f).unwrap());
