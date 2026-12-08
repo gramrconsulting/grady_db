@@ -751,7 +751,8 @@ async fn a_reindex_backfills_and_drops_index_items_in_dynamodb() {
     let reindex = async |indexes: &Indexes| {
         let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
         let update = |w| db_update_vertex(&client, &table, w);
-        unthrottled(async || reindex_vertex(&v("alice"), indexes, get, update).await).await
+        unthrottled(async || reindex_vertex(&v("alice"), indexes, Writes::Split, get, update).await)
+            .await
     };
     let last = || Traversal::v_has(&indexes, key("k119"), Value::Int(1)).unwrap();
 

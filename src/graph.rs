@@ -354,15 +354,15 @@ impl Graph {
     }
 
     /// Rewrites a vertex's value index items to the declared indexes, as
-    /// [`logic::reindex_vertex`]: the backfill after a key is declared. Not atomic: after an
-    /// error, call it again.
+    /// [`logic::reindex_vertex`] with the handle's [`Writes`]: the backfill after a key is
+    /// declared. Not atomic: after an error, call it again.
     pub async fn reindex_vertex(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
         let id = id.arg().map_err(GraphError::Invalid)?;
         let (get, update) = (
             |k| (self.storage.get_vertex)((k, Read::Strong)),
             |w| (self.storage.update_vertex)(w),
         );
-        logic::reindex_vertex(&id, &self.indexes, get, update).await
+        logic::reindex_vertex(&id, &self.indexes, self.writes, get, update).await
     }
 
     /// Adds the edge (source, label, target), as [`logic::add_edge_indexed`] with the declared trees.
@@ -4723,5 +4723,20 @@ mod tests {
 
         assert_eq!(g.get_vertex("hub").await.unwrap(), None);
         assert_eq!(g.v(["leaf0", "leaf149"]).both(None).count().await, Ok(0));
+    }
+
+    /// The new handle operations are `Send`, so a multi-threaded runtime can spawn them.
+    #[test]
+    fn the_cascade_reindex_and_split_writes_are_send() {
+        fn is_send<T: Send>(_: T) {}
+        let g = Graph::builder()
+            .storage(Memory::new().storage())
+            .writes(Writes::Split)
+            .build();
+        is_send(g.delete_vertex_cascade("a"));
+        is_send(g.reindex_vertex("a"));
+        is_send(g.add_vertex("a", "x", Properties::new()));
+        is_send(g.update_vertex("a", [("k", None)]));
+        is_send(g.delete_vertex("a"));
     }
 }

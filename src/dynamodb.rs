@@ -1328,6 +1328,22 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// Given 100 property changes, the most a split vertex write makes at once, then their
+    /// update expression with the revision bump stays far below DynamoDB's 4 KB cap.
+    #[test]
+    fn a_split_write_of_100_changes_fits_one_update_expression() {
+        let changes = (0..100)
+            .map(|i| (format!("key{i}"), Some(Value::Int(1))))
+            .collect();
+        let mut clauses = Clauses::of(changes);
+        clauses.set.push(format!("#{REVISION} = :next"));
+        assert!(
+            clauses.expression().len() < 2048,
+            "{}",
+            clauses.expression().len()
+        );
+    }
+
     /// Given two ULIDs made one after the other
     /// Then they differ, and each starts with the time in milliseconds at which it was made.
     #[test]

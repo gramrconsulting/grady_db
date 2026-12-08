@@ -8,7 +8,7 @@
 |---|---|
 | Store vertices and edges with labels and properties: bool, 64-bit integer, finite float, string, list, map | Have two edges with the same source, label and target, or give an edge an id |
 | Update and delete with optimistic concurrency: a stale write fails as `Conflict`, nothing half-written | Make one atomic write of more than 100 operations (DynamoDB's transaction limit): by default it is refused |
-| Give a vertex any number of indexed or changed properties: `.writes(Writes::Split)` on the handle splits a write too big for one transaction | Have a split write be atomic: it may stop part way with `WriteIncomplete`; you repair it with `reindex_vertex` |
+| Give a vertex any number of indexed or changed properties (within DynamoDB's 400 KB item): `.writes(Writes::Split)` on the handle splits a write too big for one transaction | Have a split write be atomic: it may stop part way with `WriteIncomplete`; you repair it with `reindex_vertex` |
 | Delete a vertex with all its edges (`delete_vertex_cascade`) | Have that be atomic: it is one write per edge, then the vertex; if it stops, call it again |
 | Start a traversal from ids, or from a declared property index (exact value, or a range on numbers and strings) | Scan all vertices (`V()`), start from edges (`E()`), or look up by an undeclared property or an edge property |
 | Hop, filter (`has`, predicates, `where_`, `not`), `union`, repeat up to a bound (`emit`, `until`, `visit_once`), `order` by one key, `limit`, `dedup`, paths, counts and group counts | Write query text; repeat without a bound or nested; sum, mean or max; order by several keys; `choose`, `coalesce`, `select`/`as`, side effects |
@@ -224,7 +224,7 @@ DynamoDB writes at most 100 items in one transaction. By default a vertex write 
 - `update_vertex`: the old values' index items deleted (99 a transaction), then the properties changed (100 a write), then the new values' items put.
 - `delete_vertex`: the index items deleted, then the vertex with the last 99.
 
-The order never leaves an index item the vertex's values do not explain: a half-done write can make a lookup miss the vertex, never find it by a wrong value. A write that fits one transaction is still one. If a later part fails, the result is `WriteIncomplete`: run `reindex_vertex`, then repeat the write.
+The order never leaves an index item the vertex's values do not explain: a half-done write can make a lookup miss the vertex, never find it by a wrong value. A write within 100 operations and 100 changed properties is still one transaction. `reindex_vertex` follows the handle's setting too: with `Writes::Atomic` it refuses to give a vertex more than 99 index items (`TransactionTooLarge`), so the vertex stays deletable in one transaction. If a later part fails, the result is `WriteIncomplete`: run `reindex_vertex`, then repeat the write.
 
 ### Value indexes
 
@@ -577,7 +577,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Error handling
 
-All operations return `Result<_, GraphError>`. Two variants are retryable, and nothing was written when either is returned:
+All operations return `Result<_, GraphError>`. Two variants are retryable. From a single write, nothing was written when either is returned; from `delete_vertex_cascade` and `reindex_vertex`, the steps before it stay done, and calling again finishes:
 
 - `GraphError::Conflict`: another writer changed an item this write depends on (a vertex's revision or creation stamp, a tree position or a child's label, or a DynamoDB transaction conflict). Call the operation again; it reads again.
 - `GraphError::Throttled`: DynamoDB refused the request for capacity, after the SDK's own retries. Wait, then call again with backoff.
@@ -633,7 +633,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | `delete_vertex` | 1 strongly consistent read + 1 write (a transaction if the vertex has index items) |
 | `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach adds 1 UpdateItem per tree (the parent's count); an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges (a detach: other than the one removed) |
 | `update_edge` | 1 transaction, no read |
-| `reindex_vertex` | 1 strongly consistent read, then one transaction per 99 index items put or deleted (an absent item's delete is billed too) |
+| `reindex_vertex` | 1 strongly consistent read, then one transaction per 99 index items put or deleted. It deletes every key a property's value could have that the declaration does not ask for, present or not, and each is billed: per property 2 for a string, 4 for a number (2 of them the earlier encoding's), 1 for a bool, less those it puts. Backfilling one key on a vertex of 50 numeric properties is about 200 writes. |
 | `delete_vertex_cascade` | 2 strongly consistent edge queries (out and in), then one `remove_edge` per edge, one after another, then `delete_vertex` |
 | `logic::edges` | 1 query (all pages) |
 

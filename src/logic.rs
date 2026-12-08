@@ -6,7 +6,7 @@ use futures_util::future::try_join_all;
 
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Labels, Parent, ParseError, Predicate,
-    Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
+    Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId, Writes,
 };
 
 use crate::keys::{
@@ -188,7 +188,7 @@ where
     })
 }
 
-/// As [`add_vertex`], for [`Writes::Split`](crate::domain::Writes::Split): a vertex with more
+/// As [`add_vertex`], for [`Writes::Split`]: a vertex with more
 /// than 99 index items is put with the first 99, and the rest follow as in [`reindex_vertex`]
 /// (a strong read with `get_vertex_fn`, then updates of 99 with `update_vertex_fn`). If they
 /// fail, the vertex exists without them: [`GraphError::WriteIncomplete`], repaired by
@@ -215,7 +215,7 @@ where
         return Ok(());
     }
     let id = &vertex.id;
-    (reindex_vertex(id, indexes, get_vertex_fn, update_vertex_fn).await)
+    (reindex_vertex(id, indexes, Writes::Split, get_vertex_fn, update_vertex_fn).await)
         .map_err(|e| GraphError::WriteIncomplete(id.clone(), Box::new(e)))
 }
 
@@ -390,7 +390,7 @@ where
     Ok(revision)
 }
 
-/// As [`update_vertex`], for [`Writes::Split`](crate::domain::Writes::Split): a write that
+/// As [`update_vertex`], for [`Writes::Split`]: a write that
 /// does not fit one transaction is split, in an order that never leaves an index item its
 /// vertex's values do not explain: the old values' index items deleted (in updates of 99), the
 /// properties changed (100 a write, with the membership items), the new values' items put.
@@ -536,7 +536,7 @@ fn deleted(id: &VertexId, e: StoreError) -> GraphError {
     }
 }
 
-/// As [`delete_vertex`], for [`Writes::Split`](crate::domain::Writes::Split): a vertex with
+/// As [`delete_vertex`], for [`Writes::Split`]: a vertex with
 /// more than 99 index items has the others deleted first, in updates of 99 that change no
 /// property (`update_vertex_fn`), then the vertex with the last 99. A vertex with edges is
 /// refused from the read, before any write. If a write after the first fails, the vertex is
@@ -650,7 +650,9 @@ where
 /// strongly with `get_vertex_fn`, then for each of its properties puts the items the
 /// declaration asks for and deletes the other items its value could have, in updates of at most
 /// 99 items that change no property (`update_vertex_fn`, as in [`update_vertex`]), one after
-/// another, each on the revision the one before left. Not atomic, but every step leaves only
+/// another, each on the revision the one before left. With [`Writes::Atomic`] more than 99
+/// items are refused ([`GraphError::TransactionTooLarge`]), so the vertex can still be deleted in
+/// one transaction. Not atomic, but every step leaves only
 /// items the vertex's values explain; a [`GraphError::Conflict`] means another writer changed
 /// the vertex meanwhile: call again.
 ///
@@ -659,6 +661,7 @@ where
 pub async fn reindex_vertex<G, GF, W, WF>(
     id: &VertexId,
     indexes: &Indexes,
+    writes: Writes,
     get_vertex_fn: G,
     update_vertex_fn: W,
 ) -> Result<(), GraphError>
@@ -684,6 +687,10 @@ where
                 .chain(range_key(k, value, id))
                 .chain(earlier_index_keys(k, value, id)),
         );
+    }
+    // With atomic writes a vertex must stay deletable in one transaction.
+    if writes == Writes::Atomic && 1 + put.len() > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(1 + put.len()));
     }
     let delete: Vec<Key> = delete.difference(&put).cloned().collect();
     let put = put.into_iter().collect();
@@ -2683,9 +2690,15 @@ mod tests {
         let indexes = declare(&[("name", IndexKind::Equality), ("age", IndexKind::Range)]);
 
         let update = |w| store.update_vertex(w);
-        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
-            .await
-            .unwrap();
+        reindex_vertex(
+            &v("alice"),
+            &indexes,
+            Writes::Split,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
 
         let named = Traversal::v_has(&indexes, key("name"), Value::Str("Al".into()));
         let aged = Traversal::v_has_where(&indexes, key("age"), Predicate::Gte(Value::Int(40)));
@@ -2706,6 +2719,7 @@ mod tests {
         reindex_vertex(
             &v("alice"),
             &Indexes::new(),
+            Writes::Atomic,
             |k| store.get_vertex(k),
             update,
         )
@@ -2739,13 +2753,51 @@ mod tests {
             store.update_vertex(w)
         };
 
-        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
-            .await
-            .unwrap();
+        reindex_vertex(
+            &v("alice"),
+            &indexes,
+            Writes::Split,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(sizes.into_inner(), [99, 99, 99, 99, 84]);
         let last = Traversal::v_has(&indexes, key("k119"), Value::Int(1));
         assert_eq!(store.found(last).await, [v("alice")]);
+    }
+
+    /// Given alice with 120 properties and no index, when all are declared both-indexed and she
+    /// is re-indexed with atomic writes, then it is refused before any write (241 operations
+    /// could not be deleted in one transaction).
+    #[tokio::test]
+    async fn an_atomic_reindex_past_99_items_is_refused() {
+        let store = Store::default();
+        let keys: Vec<String> = (0..120).map(|i| format!("k{i:03}")).collect();
+        let props: Vec<(&str, Value)> = keys.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+        store
+            .add_vertex(&vertex("alice", "person", &props))
+            .await
+            .unwrap();
+        let indexes: Indexes = keys.iter().map(|k| (key(k), IndexKind::Both)).collect();
+        let calls = std::cell::Cell::new(0);
+        let update = |w| {
+            calls.set(calls.get() + 1);
+            store.update_vertex(w)
+        };
+
+        let got = reindex_vertex(
+            &v("alice"),
+            &indexes,
+            Writes::Atomic,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await;
+
+        assert_eq!(got, Err(GraphError::TransactionTooLarge(241)));
+        assert_eq!(calls.get(), 0);
     }
 
     /// Given alice with 120 both-declared properties, when another writer changes her between
@@ -2776,7 +2828,14 @@ mod tests {
             }
         };
 
-        let got = reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update).await;
+        let got = reindex_vertex(
+            &v("alice"),
+            &indexes,
+            Writes::Split,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await;
 
         assert_eq!(got, Err(GraphError::Conflict));
     }
@@ -2875,9 +2934,15 @@ mod tests {
         assert_eq!(got, Err(stopped));
 
         let update = |w| store.update_vertex(w);
-        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
-            .await
-            .unwrap();
+        reindex_vertex(
+            &v("alice"),
+            &indexes,
+            Writes::Split,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
         update_vertex_split(
             &v("alice"),
             &changes,
@@ -3002,9 +3067,15 @@ mod tests {
         let indexes = declare(&[("age", IndexKind::Both)]);
 
         let update = |w| store.update_vertex(w);
-        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
-            .await
-            .unwrap();
+        reindex_vertex(
+            &v("alice"),
+            &indexes,
+            Writes::Split,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
 
         for k in &earlier {
             assert!(!store.has_item(&k.pk, &k.sk), "{k:?}");
