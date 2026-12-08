@@ -13,8 +13,9 @@ use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
     IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Record, Reindex, Stay,
     TreePath, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
-    edge_from_key, edge_key, edge_partition_of, edge_prefix, index_key, label_partition,
-    membership_key, range_key, subtree_partition, vertex_from_membership_key, vertex_key,
+    earlier_index_keys, edge_from_key, edge_key, edge_partition_of, edge_prefix, index_key,
+    label_partition, membership_key, range_key, subtree_partition, vertex_from_membership_key,
+    vertex_key,
 };
 
 /// What a storage closure can report.
@@ -318,6 +319,11 @@ where
     if changed.is_empty() {
         return Ok(None);
     }
+    // A number that changes type only (20 to 20.0) keeps its index items: one transaction may
+    // not touch an item twice.
+    let kept: BTreeSet<Key> = delete.iter().filter(|k| put.contains(k)).cloned().collect();
+    delete.retain(|k| !kept.contains(k));
+    put.retain(|k| !kept.contains(k));
     let held: usize = (properties.iter())
         .map(|(k, v)| index_items(indexes, id, k, v).len())
         .sum();
@@ -675,7 +681,8 @@ where
         delete.extend(
             index_key(k, value, id)
                 .into_iter()
-                .chain(range_key(k, value, id)),
+                .chain(range_key(k, value, id))
+                .chain(earlier_index_keys(k, value, id)),
         );
     }
     let delete: Vec<Key> = delete.difference(&put).cloned().collect();
@@ -2098,7 +2105,7 @@ mod tests {
         );
         store.add_indexed(&alice, &["age", "height"]).await.unwrap();
 
-        assert!(store.has_item("P#age#I#42", "V#alice"));
+        assert!(store.has_item("P#age#N#42", "V#alice"));
         assert_eq!(store.0.borrow().len(), 2);
         assert_eq!(store.vertex("alice").await, Some(alice));
     }
@@ -2116,8 +2123,8 @@ mod tests {
             store.add_indexed(&other, &["age"]).await,
             Err(GraphError::VertexExists(v("alice")))
         );
-        assert!(!store.has_item("P#age#I#30", "V#alice"));
-        assert!(store.has_item("P#age#I#42", "V#alice"));
+        assert!(!store.has_item("P#age#N#30", "V#alice"));
+        assert!(store.has_item("P#age#N#42", "V#alice"));
     }
 
     fn declare(keys: &[(&str, IndexKind)]) -> Indexes {
@@ -2150,7 +2157,7 @@ mod tests {
         store.add_declared(&alice, &indexes).await.unwrap();
 
         assert!(store.has_item("P#name#S#Al", "V#alice"));
-        assert!(store.has_item("R#age#I", "800000000000002a\0alice"));
+        assert!(store.has_item("R#age#N", "c0450000000000008000\0alice"));
         assert!(store.has_item("R#name#S", "Al\0alice"));
         assert_eq!(store.0.borrow().len(), 4);
     }
@@ -2169,8 +2176,8 @@ mod tests {
             store.add_declared(&other, &indexes).await,
             Err(GraphError::VertexExists(v("alice")))
         );
-        assert!(!store.has_item("R#age#I", "800000000000001e\0alice"));
-        assert!(store.has_item("R#age#I", "800000000000002a\0alice"));
+        assert!(!store.has_item("R#age#N", "c03e0000000000008000\0alice"));
+        assert!(store.has_item("R#age#N", "c0450000000000008000\0alice"));
     }
 
     /// Given name has a range index, when a vertex whose name contains NUL is added,
@@ -2712,8 +2719,9 @@ mod tests {
         assert_eq!(store.found(ranged).await, []);
     }
 
-    /// Given alice with 120 properties and no index, when all 120 are declared both-indexed
-    /// and she is re-indexed, then her 240 items go in three updates of 99, 99 and 42, and the
+    /// Given alice with 120 integer properties and no index, when all 120 are declared
+    /// both-indexed and she is re-indexed, then her 240 items are put and the 240 keys the
+    /// earlier integer encoding gave them deleted, in updates of 99 (480 = 4 × 99 + 84), and the
     /// last key is found.
     #[tokio::test]
     async fn a_reindex_writes_in_chunks_of_99_items() {
@@ -2735,7 +2743,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(sizes.into_inner(), [99, 99, 42]);
+        assert_eq!(sizes.into_inner(), [99, 99, 99, 99, 84]);
         let last = Traversal::v_has(&indexes, key("k119"), Value::Int(1));
         assert_eq!(store.found(last).await, [v("alice")]);
     }
@@ -2949,6 +2957,62 @@ mod tests {
         assert_eq!(store.vertex("alice").await.unwrap().properties.len(), 250);
     }
 
+    /// Given alice aged 20 (both-indexed), when her age becomes the float 20.0, then the write
+    /// keeps her index items (the same keys: one transaction may not touch an item twice), and
+    /// both 20 and 20.0 find her.
+    #[tokio::test]
+    async fn a_number_that_only_changes_type_keeps_its_index_items() {
+        let store = Store::default();
+        let indexes = declare(&[("age", IndexKind::Both)]);
+        let alice = vertex("alice", "person", &[("age", Value::Int(20))]);
+        store.add_declared(&alice, &indexes).await.unwrap();
+
+        store
+            .update("alice", &[("age", Some(float(20.0)))], &indexes)
+            .await
+            .unwrap();
+
+        let aged = |n| Traversal::v_has(&indexes, key("age"), n);
+        assert_eq!(store.found(aged(Value::Int(20))).await, [v("alice")]);
+        assert_eq!(store.found(aged(float(20.0))).await, [v("alice")]);
+        let expected = vertex("alice", "person", &[("age", float(20.0))]);
+        assert_eq!(store.vertex("alice").await, Some(expected));
+    }
+
+    /// Given alice aged 42 with the index items an earlier encoding wrote (integers tagged
+    /// apart from floats), when she is re-indexed, then those are gone and the current ones
+    /// find her.
+    #[tokio::test]
+    async fn a_reindex_deletes_the_items_of_the_earlier_number_encoding() {
+        let store = Store::default();
+        let alice = vertex("alice", "person", &[("age", Value::Int(42))]);
+        store.add_vertex(&alice).await.unwrap();
+        let earlier = earlier_index_keys(&key("age"), &Value::Int(42), &v("alice"));
+        assert_eq!(
+            earlier[0],
+            Key {
+                pk: "P#age#I#42".into(),
+                sk: "V#alice".into()
+            }
+        );
+        store
+            .0
+            .borrow_mut()
+            .extend(earlier.iter().map(|k| (k.clone(), Item::Index)));
+        let indexes = declare(&[("age", IndexKind::Both)]);
+
+        let update = |w| store.update_vertex(w);
+        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
+            .await
+            .unwrap();
+
+        for k in &earlier {
+            assert!(!store.has_item(&k.pk, &k.sk), "{k:?}");
+        }
+        let aged = Traversal::v_has(&indexes, key("age"), Value::Int(42));
+        assert_eq!(store.found(aged).await, [v("alice")]);
+    }
+
     /// Given alice named Al, with name both-indexed, when her name is removed, then her vertex
     /// has no name and no index item for it is left.
     #[tokio::test]
@@ -3008,7 +3072,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(store.has_item("P#age#I#42", "V#alice"));
+        assert!(store.has_item("P#age#N#42", "V#alice"));
     }
 
     /// Given alice aged 42, when her age is set to 42 again, then nothing is written.
@@ -3060,7 +3124,7 @@ mod tests {
 
         assert_eq!(got, Err(GraphError::Conflict));
         assert_eq!(*store.0.borrow(), before.into_inner());
-        assert!(store.has_item("P#age#I#43", "V#alice"));
+        assert!(store.has_item("P#age#N#43", "V#alice"));
     }
 
     /// Given alice aged 42 (indexed) read for an update to 50, when she is deleted and added
@@ -3171,7 +3235,7 @@ mod tests {
 
         assert_eq!(got, Err(GraphError::Conflict));
         assert_eq!(*store.0.borrow(), before.into_inner());
-        assert!(store.has_item("P#age#I#30", "V#alice"));
+        assert!(store.has_item("P#age#N#30", "V#alice"));
     }
 
     /// Given alice knows bob, when an edge is added between the read and the write of an
@@ -3268,7 +3332,7 @@ mod tests {
         assert_eq!(got, Err(GraphError::TransactionTooLarge(101)));
         assert_eq!(calls.get(), 0);
         store.add_declared(&alice, &indexes).await.unwrap();
-        assert!(store.has_item("P#k49#I#1", "V#alice"));
+        assert!(store.has_item("P#k49#N#1", "V#alice"));
     }
 
     /// Given alice with 49 both-indexed keys (98 index items), when a 50th both-indexed key is
@@ -3306,7 +3370,7 @@ mod tests {
             .update("alice", &[("k49", Some(Value::Int(1)))], &equality)
             .await
             .unwrap();
-        assert!(store.has_item("P#k49#I#1", "V#alice"));
+        assert!(store.has_item("P#k49#N#1", "V#alice"));
     }
 
     /// Given alice added with 50 equality-indexed keys, when she is deleted with all 50 declared
@@ -3358,7 +3422,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!store.has_item("P#k0#I#1", "V#alice"));
+        assert!(!store.has_item("P#k0#N#1", "V#alice"));
     }
 
     /// Given 25 both-indexed keys and one path-indexed tree, when all are changed, then the
@@ -3415,7 +3479,7 @@ mod tests {
         let equality = all(IndexKind::Equality, 49);
         let allowed = update_vertex(&v("alice"), &changes, &equality, &one, get, update).await;
         assert_eq!(allowed, Ok(()));
-        assert!(store.has_item("P#k48#I#1", "V#alice"));
+        assert!(store.has_item("P#k48#N#1", "V#alice"));
         let two = Trees::parse([tree("org"), tree("site")]).unwrap();
         let no_write = |_| async { Ok(()) };
         let refused = update_vertex(&v("alice"), &changes, &equality, &two, count, no_write).await;
@@ -3831,7 +3895,7 @@ mod tests {
 
     /// Given meter m1 reading 0.5 (both-indexed) under hall by an edge with factor 1.25, when
     /// the reading becomes -0.0 and the factor f64::MAX, then both read back exactly (-0.0 as
-    /// 0.0), the index finds m1 at 0.0 and from -1e-300 up, and neither at 0.5 nor as integer 0.
+    /// 0.0), the index finds m1 at 0.0, as integer 0 and from -1e-300 up, but not at 0.5.
     #[tokio::test]
     async fn floats_are_stored_updated_and_indexed_on_vertices_and_edges() {
         let store = Store::default();
@@ -3871,7 +3935,7 @@ mod tests {
         let from = |p| Traversal::v_has_where(&indexes, key("reading"), p);
         assert_eq!(store.found(at(float(0.0))).await, [v("m1")]);
         assert_eq!(store.found(at(float(0.5))).await, []);
-        assert_eq!(store.found(at(Value::Int(0))).await, []);
+        assert_eq!(store.found(at(Value::Int(0))).await, [v("m1")]);
         assert_eq!(
             store.found(from(Predicate::Gte(float(-1e-300)))).await,
             [v("m1")]

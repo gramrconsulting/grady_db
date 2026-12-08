@@ -194,6 +194,12 @@ impl Memory {
 
     fn update_vertex(&self, write: VertexUpdate) -> Result<(), StoreError> {
         transaction(1 + write.membership.len() + write.delete.len() + write.put.len())?;
+        if let Some(twice) = write.delete.iter().find(|k| write.put.contains(k)) {
+            // As DynamoDB refuses a transaction touching one item twice.
+            return Err(StoreError::Other(format!(
+                "{twice:?} twice in one transaction"
+            )));
+        }
         let mut items = self.items();
         let Some(Item::Vertex(read)) = items.get(&write.key) else {
             return Err(StoreError::Missing(write.key));

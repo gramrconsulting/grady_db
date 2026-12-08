@@ -10,7 +10,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 - **Order rule.** Result order is unspecified, with one exception: after `order`, steps that move no traverser keep the relative order. Filters keep it, `dedup` keeps the first traverser per element, `limit(n)` the first n (so `order(..).limit(n)` is a top n), and the terminals return that order. A step that moves traversers (`out`, `in_v`, `repeat`, tree steps, `union`) makes it unspecified again. Without `order`, `limit` keeps any n and `dedup` any one.
 - **Paths.** `paths` returns, per traverser, the `Element`s (`Vertex(id)` or `Edge(edge)`) it visited from its start, as Gremlin's `path()`. A move appends what it reaches: `out_e` the edge, `*_v` the vertex, `out`/`in_`/`both` only the vertex (as Gremlin's `out().path()`), tree steps only the vertex reached. Filters, `dedup`, `limit` and `order` append nothing. Two traversers on one vertex with different paths are two results.
 - **Missing vertices.** `v` drops ids of vertices that do not exist. `v_unchecked` reads nothing: an unknown id flows on until a step reads it. A hop finds no edges for it, a vertex filter or `vertices` drops it, `ids` and `paths` return it. A vertex that does not exist passes no vertex filter.
-- **Predicates** (`domain::Predicate`): `Eq`, `Neq`, `Gt`, `Gte`, `Lt`, `Lte`, `Between` (lower inclusive, upper exclusive, as Gremlin's `P.between`). Only one type compares: int with int, float with float, string with string; bool, list and map only with `Eq`/`Neq`. Any other pairing, int with float included, and a missing property never match, `Neq` included.
+- **Predicates** (`domain::Predicate`): `Eq`, `Neq`, `Gt`, `Gte`, `Lt`, `Lte`, `Between` (lower inclusive, upper exclusive, as Gremlin's `P.between`). Numbers compare with numbers by exact value, an integer with a float too (`Eq(1)` matches `1.0`; `2^53 + 1` is above the float `2^53`); strings with strings; bool, list and map only with `Eq`/`Neq`. Any other pairing and a missing property never match, `Neq` included. `has(key, value)` is `Eq`. `order` sorts numbers together by value (an integer before an equal float); `group_count_by` keeps `1` and `1.0` apart, as stored values.
 - **Value order** for `order` (the derived `Ord` of `Value`): type first, bool < integer < float < string < list < map; then false before true, numbers numerically, strings byte-wise, lists and maps element by element.
 
 ## Cost model
@@ -43,7 +43,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 
 - The index starts use the handle's `Indexes` (the core's `Traversal::v_has` takes them as an argument and returns the refusal at once; the handle returns it from the terminal).
 - `v_has` is refused with `GraphError::NotIndexed` unless the indexes declare an equality index on the key, and `NotIndexable` for a list or map value.
-- `v_has_where` is refused with `NotIndexed` unless a range index is declared, and `NotRangeIndexable` for a predicate the index cannot answer: `Neq`, a bool, list or map, `Between` with mixed types, text containing NUL.
+- `v_has_where` is refused with `NotIndexed` unless a range index is declared, and `NotRangeIndexable` for a predicate the index cannot answer: `Neq`, a bool, list or map, `Between` of a number and a string, text containing NUL.
 - Index starts find only vertices written with the key declared. Range results are not in value order.
 
 ## Steps

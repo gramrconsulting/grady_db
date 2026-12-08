@@ -2,8 +2,8 @@
 //!
 //! - Vertex:   pk = `V#<id>`, sk = `V`, attributes `lbl`, `dgr`, `rev`, `crtd`,
 //!   per tree `up#<tree>`, `chldn#<tree>`, `pth#<tree>` and `nxt#<tree>`, and one per property
-//! - Index:    pk = `P#<property key>#<S|I|F|B>#<value>`, sk = `V#<id>`, for declared property keys
-//! - Range:    pk = `R#<property key>#<S|I|F>`, sk = `<ordered value>\0<id>`, for range-declared keys
+//! - Index:    pk = `P#<property key>#<S|N|B>#<value>`, sk = `V#<id>`, for declared property keys
+//! - Range:    pk = `R#<property key>#<S|N>`, sk = `<ordered value>\0<id>`, for range-declared keys
 //! - Out-edge: pk = `V#<source>`, sk = `O#<label>#<target>`, one attribute per property
 //! - In-edge:  pk = `V#<target>`, sk = `I#<label>#<source>`, the same attributes (a copy)
 //! - Membership: pk = `V#<id>`, sk = `T#<tree>`, per path-indexed tree a vertex is attached in
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use crate::domain::Float;
 use crate::domain::{
-    Direction, Edge, Label, Predicate, PropertyKey, SEP, TreeName, Value, VertexId,
+    Direction, Edge, Label, Predicate, PropertyKey, SEP, TreeName, Value, VertexId, whole,
 };
 
 /// A full item key, or a partition key plus sort-key prefix for a query.
@@ -350,9 +350,13 @@ fn index_partition(key: &PropertyKey, value: &Value) -> Option<String> {
     // The type tag keeps Int(42) and Str("42") apart; the value comes last, so it may contain `#`.
     let value = match value {
         Value::Str(s) => format!("S{SEP}{s}"),
-        Value::Int(i) => format!("I{SEP}{i}"),
-        // Shortest text that reads back as the same float: one text per value.
-        Value::Float(f) => format!("F{SEP}{:e}", f.get()),
+        // A whole number as its integer, an integer and a float alike; any other float as its
+        // shortest text that reads back as the same float: one text per numeric value.
+        Value::Int(i) => format!("N{SEP}{i}"),
+        Value::Float(f) => match whole(f.get()) {
+            Some(i) => format!("N{SEP}{i}"),
+            None => format!("N{SEP}{:e}", f.get()),
+        },
         Value::Bool(b) => format!("B{SEP}{b}"),
         Value::List(_) | Value::Map(_) => return None,
     };
@@ -395,23 +399,67 @@ fn range_partition(key: &PropertyKey, tag: char) -> String {
 /// Type tag and order-preserving text of `value`: byte-wise order of the text is value order.
 /// `None` for a bool, a list or a map, which have no range index.
 fn ordered(value: &Value) -> Option<(char, String)> {
+    // A number as the nearest float, then how far the exact value is from it: rounding never
+    // reverses order, and an i64 is at most 512 from its float, so the pair orders exactly.
+    let number = |rounded: f64, off: i16| {
+        format!(
+            "{:016x}{:04x}",
+            float_bits(rounded),
+            (off as u16) ^ (1 << 15)
+        )
+    };
     match value {
-        // Flipping the sign bit maps i64 order onto u64 order; fixed-width hex keeps it.
-        Value::Int(i) => Some(('I', format!("{:016x}", (*i as u64) ^ (1 << 63)))),
-        // Negative floats' bits run against their order, so flip them all; for the others the
-        // sign bit alone, as for integers.
-        Value::Float(f) => {
-            let bits = f.get().to_bits();
-            let ordered = if bits >> 63 == 1 {
-                !bits
-            } else {
-                bits ^ (1 << 63)
-            };
-            Some(('F', format!("{ordered:016x}")))
+        Value::Int(i) => {
+            let rounded = *i as f64;
+            let off = (*i as i128 - rounded as i128) as i16;
+            Some(('N', number(rounded, off)))
         }
+        Value::Float(f) => Some(('N', number(f.get(), 0))),
         Value::Str(s) => Some(('S', s.clone())),
         Value::Bool(_) | Value::List(_) | Value::Map(_) => None,
     }
+}
+
+/// The bits of `f` in an order that is its numeric order, for a float that is not -0.0.
+fn float_bits(f: f64) -> u64 {
+    // Negative floats' bits run against their order, so flip them all; for the others the
+    // sign bit alone, which maps two's complement order onto unsigned order.
+    let bits = f.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits ^ (1 << 63)
+    }
+}
+
+/// The value index keys an earlier encoding gave `vertex` for `key = value`, with integers and
+/// floats apart (tags `I` and `F`), so [`crate::logic::reindex_vertex`] can delete them.
+// shortcut: kept for tables written before 2026-12-08; delete once none is left.
+pub fn earlier_index_keys(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Vec<Key> {
+    let (tag, equal, ranged) = match value {
+        Value::Int(i) => (
+            'I',
+            i.to_string(),
+            format!("{:016x}", (*i as u64) ^ (1 << 63)),
+        ),
+        Value::Float(f) => (
+            'F',
+            format!("{:e}", f.get()),
+            format!("{:016x}", float_bits(f.get())),
+        ),
+        _ => return Vec::new(),
+    };
+    let k = key.as_str();
+    vec![
+        Key {
+            pk: format!("P{SEP}{k}{SEP}{tag}{SEP}{equal}"),
+            sk: partition(vertex),
+        },
+        Key {
+            pk: format!("R{SEP}{k}{SEP}{tag}"),
+            sk: format!("{ranged}{END}{}", escape(vertex.as_str())),
+        },
+    ]
 }
 
 /// The item that makes `vertex` findable by a range over `key`; `None` for a bool, list or map.
@@ -441,7 +489,7 @@ impl KeyRange {
 }
 
 /// The range index items of `key` whose value satisfies `predicate`. `None` if the range
-/// index cannot answer it: `Neq`, a bool, list or map, mixed types, or text containing [`END`].
+/// index cannot answer it: `Neq`, a bool, list or map, a number with a string, or text containing [`END`].
 pub fn range_of(key: &PropertyKey, predicate: &Predicate) -> Option<KeyRange> {
     // Every item of value v sorts strictly between "v\0" and "v\u{1}": its id is non-empty
     // and its value has no NUL, so neither bound is ever an item.
@@ -866,7 +914,7 @@ mod tests {
     fn an_index_item_is_keyed_by_property_and_value_then_vertex() {
         let alice = VertexId::parse("alice").unwrap();
         let item = index_key(&age(), &Value::Int(42), &alice).unwrap();
-        assert_eq!(item, key("P#age#I#42", "V#alice"));
+        assert_eq!(item, key("P#age#N#42", "V#alice"));
         let prefix = index_prefix(&age(), &Value::Int(42)).unwrap();
         assert_eq!(prefix.pk, item.pk);
         assert!(item.sk.starts_with(&prefix.sk));
@@ -895,10 +943,10 @@ mod tests {
     fn a_key_that_is_not_an_index_key_points_at_no_vertex() {
         assert_eq!(vertex_from_index_key(&key("V#alice", "V#bob")), None);
         assert_eq!(
-            vertex_from_index_key(&key("P#age#I#42", "O#knows#bob")),
+            vertex_from_index_key(&key("P#age#N#42", "O#knows#bob")),
             None
         );
-        assert_eq!(vertex_from_index_key(&key("P#age#I#42", "V#")), None);
+        assert_eq!(vertex_from_index_key(&key("P#age#N#42", "V#")), None);
     }
 
     /// Range items sorted by sort key, decoded back to their vertex ids.
@@ -961,7 +1009,7 @@ mod tests {
         let alice = VertexId::parse("alice").unwrap();
         assert_eq!(
             range_key(&age(), &Value::Int(-1), &alice),
-            Some(key("R#age#I", "7fffffffffffffff\0alice"))
+            Some(key("R#age#N", "400fffffffffffff8000\0alice"))
         );
         assert_eq!(
             range_key(&age(), &Value::Str("a#".into()), &alice),
@@ -972,7 +1020,7 @@ mod tests {
 
     #[test]
     fn a_key_that_is_not_a_range_key_points_at_no_vertex() {
-        assert_eq!(vertex_from_range_key(&key("P#age#I#42", "V#bob")), None);
+        assert_eq!(vertex_from_range_key(&key("P#age#N#42", "V#bob")), None);
         assert_eq!(vertex_from_range_key(&key("R#age#S", "bob")), None);
         assert_eq!(vertex_from_range_key(&key("R#age#S", "x\0")), None);
     }
@@ -1059,8 +1107,8 @@ mod tests {
     fn a_range_is_in_the_partition_of_its_type() {
         let open_above = range_of(&age(), &Predicate::Gte(Value::Int(-1))).unwrap();
         let expected = KeyRange {
-            pk: "R#age#I".into(),
-            from: Some("7fffffffffffffff\0".into()),
+            pk: "R#age#N".into(),
+            from: Some("400fffffffffffff8000\0".into()),
             to: None,
         };
         assert_eq!(open_above, expected);
@@ -1073,7 +1121,7 @@ mod tests {
         assert_eq!(open_below, expected);
     }
 
-    /// Neq, bools, mixed types and text containing the terminator have no range.
+    /// Neq, bools, a number with a string and text containing the terminator have no range.
     #[test]
     fn a_predicate_the_range_index_cannot_answer_has_no_range() {
         let int = Value::Int;
@@ -1423,39 +1471,76 @@ mod tests {
         ]
     }
 
-    /// Given 1 as an integer and as a float, then their index items differ; a float's index
-    /// value is its shortest text, its range value its ordered bits; -0.0 is 0.0 in both.
+    /// Given numbers of both types, then one numeric value has one index key whatever its type
+    /// (1 and 1.0; -0.0 is 0.0), unequal values never share one (2^53 + 1 and the float 2^53),
+    /// and a range value is the nearest float's ordered bits, then the offset from it.
     #[test]
-    fn a_float_is_indexed_apart_from_the_integer_of_the_same_value() {
+    fn a_number_is_indexed_by_its_value_whatever_its_type() {
         let alice = VertexId::parse("alice").unwrap();
+        let pk = |value: &Value| index_key(&age(), value, &alice).unwrap().pk;
+        assert_eq!(pk(&float(1.0)), "P#age#N#1");
+        assert_eq!(pk(&Value::Int(1)), "P#age#N#1");
+        assert_eq!(pk(&float(0.1)), "P#age#N#1e-1");
+        assert_eq!(pk(&float(1e300)), "P#age#N#1e300");
+        assert_eq!(pk(&float(-0.0)), "P#age#N#0");
+        assert_eq!(pk(&Value::Int((1 << 53) + 1)), "P#age#N#9007199254740993");
+        assert_eq!(pk(&float(9007199254740992.0)), "P#age#N#9007199254740992");
+        let sk = |value: &Value| range_key(&age(), value, &alice).unwrap();
         assert_eq!(
-            index_key(&age(), &float(1.0), &alice).unwrap(),
-            key("P#age#F#1e0", "V#alice")
+            sk(&float(1.0)),
+            key("R#age#N", "bff00000000000008000\0alice")
+        );
+        assert_eq!(sk(&Value::Int(1)), sk(&float(1.0)));
+        assert_eq!(
+            sk(&float(-1.0)),
+            key("R#age#N", "400fffffffffffff8000\0alice")
         );
         assert_eq!(
-            index_key(&age(), &Value::Int(1), &alice).unwrap().pk,
-            "P#age#I#1"
+            sk(&float(-0.0)),
+            key("R#age#N", "80000000000000008000\0alice")
         );
+        // 2^53 + 1 rounds to the float 2^53 (0x4340000000000000) and is 1 above it.
         assert_eq!(
-            index_prefix(&age(), &float(0.1)).unwrap().pk,
-            "P#age#F#1e-1"
+            sk(&Value::Int((1 << 53) + 1)),
+            key("R#age#N", "c3400000000000008001\0alice")
         );
-        assert_eq!(
-            index_key(&age(), &float(-0.0), &alice).unwrap(),
-            index_key(&age(), &float(0.0), &alice).unwrap()
-        );
-        assert_eq!(
-            range_key(&age(), &float(1.0), &alice),
-            Some(key("R#age#F", "bff0000000000000\0alice"))
-        );
-        assert_eq!(
-            range_key(&age(), &float(-1.0), &alice),
-            Some(key("R#age#F", "400fffffffffffff\0alice"))
-        );
-        assert_eq!(
-            range_key(&age(), &float(-0.0), &alice),
-            Some(key("R#age#F", "8000000000000000\0alice"))
-        );
+    }
+
+    /// Given integers and floats mixed, at the edges where an i64 is no float (2^53 and up,
+    /// i64::MIN and MAX) and beyond it, then every range holds exactly the matching items.
+    #[test]
+    fn mixed_number_ranges_hold_exactly_the_matching_items() {
+        let two_53: i64 = 1 << 53;
+        let ints = [
+            i64::MIN,
+            i64::MIN + 1,
+            -two_53 - 1,
+            -1,
+            0,
+            1,
+            two_53 - 1,
+            two_53,
+            two_53 + 1,
+            two_53 + 2,
+            two_53 + 3,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let floats = [
+            -1e300,
+            -(2f64.powi(63)),
+            -0.5,
+            0.0,
+            0.5,
+            1.0,
+            9007199254740992.0,
+            2f64.powi(63),
+            1e300,
+        ];
+        let values: Vec<Value> = (ints.into_iter().map(Value::Int))
+            .chain(floats.into_iter().map(float))
+            .collect();
+        assert_ranges_are_exact(&values);
     }
 
     /// Given floats in scrambled order, each on a vertex named after its rank, when their range
@@ -1478,13 +1563,11 @@ mod tests {
         assert_ranges_are_exact(&values);
     }
 
-    /// Given a between from an integer to a float, then the range index cannot answer it.
+    /// Given a between from an integer to a float, then it is one range of the number partition.
     #[test]
-    fn a_between_of_an_integer_and_a_float_has_no_range() {
+    fn a_between_of_an_integer_and_a_float_is_one_range() {
         let between = Predicate::Between(Value::Int(0), float(1.0));
-        assert_eq!(range_of(&age(), &between), None);
-        let both = Predicate::Between(float(0.0), float(1.0));
-        assert_eq!(range_of(&age(), &both).unwrap().pk, "R#age#F");
+        assert_eq!(range_of(&age(), &between).unwrap().pk, "R#age#N");
     }
 
     /// Given a list and a map, then neither has an equality or range index item, and the range

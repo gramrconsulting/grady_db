@@ -20,7 +20,7 @@ use grady_db::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_index, query_prefix, query_range,
     reindex_edges, update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
-use grady_db::graph::{Graph, Query, gte};
+use grady_db::graph::{Graph, Query, between, gt, gte};
 use grady_db::keys::{
     EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexKeys, IndexQuery, Key, Place, Read,
     TreeIndex, TreePath, VertexDelete, VertexUpdate, children_partition, edge_key, edge_partition,
@@ -645,6 +645,49 @@ async fn update(
 
 /// Given alice (age 42, name Al, nick A) knows bob in DynamoDB, with age range-indexed, name
 /// both and nick equality, when she becomes 50 and Alice and loses her nick, then index
+/// Given alice aged 20 and bob aged 2^53 + 1 in DynamoDB (both-indexed), when alice's age
+/// becomes the float 20.0, then the update is accepted (her index items stay), 20 and 20.0 both
+/// find her, and a range on floats finds bob above the float 2^53 though he rounds to it.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn integers_and_floats_index_as_one_number_in_dynamodb() {
+    let (client, table) = shared_table("numbers").await;
+    let age = ns("age");
+    let indexes: Indexes = [(key("age"), IndexKind::Both)].into();
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .indexes(indexes)
+        .build();
+    let (alice, bob) = (ns("alice"), ns("bob"));
+    let big = Value::Int((1 << 53) + 1);
+    for (id, value) in [(&alice, Value::Int(20)), (&bob, big)] {
+        let props = [(age.clone(), value.clone())];
+        unthrottled(async || g.add_vertex(id.as_str(), "person", props.clone()).await)
+            .await
+            .unwrap();
+    }
+
+    let twenty = Value::Float(Float::parse(20.0).unwrap());
+    let change = [(age.clone(), Some(twenty.clone()))];
+    unthrottled(async || g.update_vertex(alice.as_str(), change.clone()).await)
+        .await
+        .unwrap();
+
+    for value in [Value::Int(20), twenty] {
+        assert_eq!(
+            g.v_has(age.as_str(), value).ids().await.unwrap(),
+            vec![v("alice")]
+        );
+    }
+    let above = g
+        .v_has_where(age.as_str(), gt(9007199254740992.0))
+        .ids()
+        .await;
+    assert_eq!(above.unwrap(), vec![v("bob")]);
+    let between = g.v_has_where(age.as_str(), between(19.5, 21)).ids().await;
+    assert_eq!(between.unwrap(), vec![v("alice")]);
+}
+
 /// Given a handle that splits writes, when alice is added with 120 both-indexed properties
 /// (240 index items), all set to 2 along with 150 unindexed ones, and deleted, then DynamoDB
 /// takes each part: the indexes find her by the new values only, then not at all.
@@ -809,7 +852,7 @@ async fn a_stale_update_is_refused_by_the_adapter() {
         changes: [(key("age").as_str().to_owned(), Some(Value::Int(50)))].into(),
         delete: vec![],
         put: vec![Key {
-            pk: format!("P#{}#I#50", key("age").as_str()),
+            pk: format!("P#{}#N#50", key("age").as_str()),
             sk: format!("V#{}", v(id).as_str()),
         }],
         membership: vec![],
@@ -822,7 +865,7 @@ async fn a_stale_update_is_refused_by_the_adapter() {
     let expected = vertex("alice", "person", &[("age", Value::Int(43))]);
     assert_eq!(read_v(&client, &table, "alice").await, Some(expected));
     let index = Key {
-        pk: format!("P#{}#I#50", key("age").as_str()),
+        pk: format!("P#{}#N#50", key("age").as_str()),
         sk: "V#".into(),
     };
     assert_eq!(
@@ -4424,7 +4467,7 @@ fn float(f: f64) -> Value {
 /// Given meters reading f64's extremes, -0.0, the float 1.0 and the integer 1, all indexed
 /// both ways, and an edge carrying f64::MIN and the smallest subnormal, in DynamoDB, then each
 /// reads back exactly and as its own type (-0.0 as 0.0), and range and value starts find what
-/// the equivalent filter keeps.
+/// the equivalent filter keeps: the float 1.0 and the integer 1 alike.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn floats_round_trip_exactly_and_are_indexed() {
@@ -4472,14 +4515,14 @@ async fn floats_round_trip_exactly_and_are_indexed() {
     );
     let run = async |traversal: Traversal| run_ids(&client, &table, &traversal).await;
     let at = |value| Traversal::v_has(&indexes, key("reading"), value).unwrap();
-    assert_eq!(run(at(float(1.0))).await, [v("one")]);
-    assert_eq!(run(at(Value::Int(1))).await, [v("int-one")]);
+    assert_eq!(run(at(float(1.0))).await, [v("int-one"), v("one")]);
+    assert_eq!(run(at(Value::Int(1))).await, [v("int-one"), v("one")]);
     assert_eq!(run(at(float(0.0))).await, [v("zero")]);
     let all = || Traversal::v(readings.iter().map(|(id, _)| v(id)));
     for (predicate, expected) in [
         (
             Predicate::Gt(float(0.0)),
-            vec!["max", "normal", "one", "tiny"],
+            vec!["int-one", "max", "normal", "one", "tiny"],
         ),
         (Predicate::Lt(float(-0.0)), vec!["min", "neg-tiny"]),
         (

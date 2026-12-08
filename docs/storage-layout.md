@@ -11,8 +11,8 @@ Everything lives in one DynamoDB table with a string partition key `pk` and a st
 | Vertex | `V#<id>` | `V` | `lbl`, `dgr`, `rev`, `crtd`, per tree `up#<tree>`, `chldn#<tree>`, `nxt#<tree>` and `pth#<tree>`, one per property |
 | Out-edge | `V#<source>` | `O#<label>#<target>` | one per property; `lblx` and `tpth` for an edge label a tree declares (below) |
 | In-edge | `V#<target>` | `I#<label>#<source>` | one per property (a copy) |
-| Equality index | `P#<property key>#<S\|I\|F\|B>#<value>` | `V#<id>` | none |
-| Range index | `R#<property key>#<S\|I\|F>` | `<ordered value>\0<id>` | none |
+| Equality index | `P#<property key>#<S\|N\|B>#<value>` | `V#<id>` | none |
+| Range index | `R#<property key>#<S\|N>` | `<ordered value>\0<id>` | none |
 | Membership | `V#<id>` | `T#<tree>` | `lbl`, one per property (a copy, kept in step by `update_vertex`), `tpth`, `sbtr`, `lblx`, `prnt`, `chld`; one per tree the vertex is attached in |
 
 Every `<id>`, `<source>` and `<target>` is escaped (see below). In a vertex's partition the sort keys `V`, `O#...`, `I#...` and `T#<tree>` start apart, so an edge prefix query never reads the vertex or a membership item.
@@ -48,16 +48,16 @@ A float is binary, not a number: DynamoDB reads `1.0` back as `1` and its number
 ### Equality index
 
 - One item per declared property, written with the vertex. The partition key holds the value: all vertices with one key and value are one partition, and an index start reads it whole.
-- Value text by type tag: `S` the string itself, `I` the decimal integer, `F` the shortest round-trip text in `{:e}` form, `B` `true` or `false`. The type tag keeps `Int(42)` and `Str("42")` apart.
+- Value text by type tag: `S` the string itself, `N` a number, `B` `true` or `false`. A number that is whole and fits an i64 is its decimal integer, an `Int` and a `Float` alike (`20` and `20.0` are `N#20`); any other float is its shortest round-trip text in `{:e}` form (`N#5e-1`). So numerically equal values share one key and unequal ones never do. The type tag keeps `Int(42)` and `Str("42")` apart.
+- Tables written before 2026-12-08 have integers under `I` and floats under `F` (equality and range); `reindex_vertex` deletes those.
 - Lists and maps get no index item.
 
 ### Range index
 
 - One item per range-declared property of type integer, float or string. Bools, lists and maps get none.
-- All vertices with one key and value type share one partition.
+- All vertices with one key share one partition per value type: numbers (`N`, integers and floats together) or strings (`S`).
 - Ordered value text, so byte order is value order:
-  - integer: the value with its sign bit flipped, as 16 hex digits;
-  - float: the f64 bits with the sign bit flipped (all bits for a negative value), as 16 hex digits;
+  - number: the nearest f64 (the value itself for a float) as its bits with the sign bit flipped (all bits for a negative value), 16 hex digits, then how far the exact value is from that float, as a 16-bit integer with its sign bit flipped, 4 hex digits. Rounding to the nearest float never reverses order and an i64 is at most 512 from its float, so the pair orders every integer and float exactly: `2^53 + 1` is `c3400000000000008001`, just above the float `2^53` (`c3400000000000008000`);
   - string: itself (byte-wise UTF-8, DynamoDB's order).
 - NUL (`keys::END`) ends the value. It sorts below every other character, so a value sorts before its extensions, and the id is everything after the first NUL. Text under a range-declared key may not contain NUL: `add_vertex` and `update_vertex` refuse it with `NulInRangeText`.
 - Every item of value v sorts strictly between `v\0` and `v\u{1}`. `keys::range_of` maps each predicate to a `KeyRange` with inclusive, optionally open bounds that never equal an item: one key condition (`BETWEEN`, `>=`, `<=`). A range with lower bound above upper bound is answered with nothing and no query, as DynamoDB refuses it.

@@ -164,11 +164,11 @@ let sensor = Vertex {
 assert_eq!(sensor.properties.len(), 6);
 assert!(Label::parse("has#child").is_err()); // '#' separates key segments
 assert!(Float::parse(f64::NAN).is_err()); // NaN and the infinities are refused
-assert_ne!(Value::Int(1), Value::Float(Float::parse(1.0)?)); // separate types
+assert_ne!(Value::Int(1), Value::Float(Float::parse(1.0)?)); // stored as written
 # Ok::<(), ParseError>(())
 ```
 
-Integers and floats never compare with each other: `has(x, Value::Int(1))` does not match `1.0`.
+Integers and floats are stored as written (`1` reads back as `Int(1)`, `1.0` as a `Float`), but predicates, indexes and `order` treat them as one number type, by exact value: `has(x, 1)` matches `1.0`, and `2^53 + 1` is above the float `2^53` though it rounds to it.
 
 ### Edges and edge properties
 
@@ -668,7 +668,7 @@ Write amplification:
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one partition head, and all children of one parent are each one partition. A popular value or a big hub can throttle.
 - **Not suited to write-heavy systems.** By design the three GSIs copy every attribute of a membership item, so a property write to a vertex in one tree is written five times (the vertex, its membership item, three index entries) and stored as often; each further tree adds four. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the trees: they are in no GSI.
 - **Declare before writing.** Indexes and trees cover only what was written while they were declared. `Graph::reindex_vertex` backfills the value indexes and `Graph::reindex_out_edges` the edge index, one vertex per call; a tree edge written undeclared is removed and added again. Pass the same declarations everywhere.
-- **Numbers.** Integers and floats are separate types: predicates and indexes never match one against the other. A `Float` is stored as its 8 bytes (`B`) so every f64 round-trips exactly, so DynamoDB features that need a number cannot use it: a vector index, a numeric GSI sort key, a numeric condition or filter. Store such values as `Int` (a scaled integer where the scale does not matter, as for cosine distance).
+- **Numbers.** Integers and floats compare as one number type, but `group_count_by` counts `1` and `1.0` apart (they are different stored values). Index items written before 2026-12-08 kept them apart: run `reindex_vertex` on such vertices. A `Float` is stored as its 8 bytes (`B`) so every f64 round-trips exactly, so DynamoDB features that need a number cannot use it: a vector index, a numeric GSI sort key, a numeric condition or filter. Store such values as `Int` (a scaled integer where the scale does not matter, as for cosine distance).
 - **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. Tree reads through the path index cannot be made strongly consistent at all. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
 - **Edge index past 95 edges.** An attach or detach re-indexes up to 95 declared out-edges in its own transaction (fewer in a second tree); the rest follow in transactions of 99 afterwards, and until then keep their old index keys. A follow-up that cannot finish (throttling, a crash between the transactions) returns `ReindexIncomplete` or nothing at all; `Graph::reindex_out_edges(vertex)` repairs it.
 - **Edge index race.** The attach or detach is guarded by the child's `dgr` as read: a declared edge added and another removed between that read and the write can leave one edge unindexed until the vertex is next re-indexed (`// shortcut:` in `logic.rs`).

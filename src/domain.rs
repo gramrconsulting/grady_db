@@ -145,14 +145,14 @@ impl Ord for Float {
     }
 }
 
-/// Ordered totally, for sorting values of mixed types: by type first (bool, integer, float,
-/// string, list, map), then by value: false before true, numbers numerically, strings
-/// byte-wise, lists and maps element by element. The variant order defines the type order.
-/// Integers and floats are separate types: `Int(1)` and `Float(1.0)` are different values and
-/// never compare in a predicate. Lists and maps are payload: equal when equal throughout, never
+/// Ordered totally, for sorting values of mixed types: by type first (bool, number, string,
+/// list, map), then by value: false before true, integers and floats together by their exact
+/// numeric value (an integer before an equal float), strings byte-wise, lists and maps element
+/// by element. `Int(1)` and `Float(1.0)` are different stored values, but equal numbers to a
+/// predicate and an index. Lists and maps are payload: equal when equal throughout, never
 /// ordered by a predicate, never indexed.
 // shortcut: no depth limit and empty map keys allowed, DynamoDB refuses both (over 32 levels) as a storage error; check them in logic when data has them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Value {
     Bool(bool),
     Int(i64),
@@ -160,6 +160,67 @@ pub enum Value {
     Str(String),
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let rank = |v: &Value| match v {
+            Value::Bool(_) => 0,
+            Value::Int(_) | Value::Float(_) => 1,
+            Value::Str(_) => 2,
+            Value::List(_) => 3,
+            Value::Map(_) => 4,
+        };
+        let float = |v: &Value| matches!(v, Value::Float(_));
+        rank(self)
+            .cmp(&rank(other))
+            .then_with(|| match (self, other) {
+                (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+                (Value::Str(a), Value::Str(b)) => a.cmp(b),
+                (Value::List(a), Value::List(b)) => a.cmp(b),
+                (Value::Map(a), Value::Map(b)) => a.cmp(b),
+                // Numbers; the integer first among equals keeps the order total.
+                (a, b) => (numeric_cmp(a, b).expect("both numbers by rank"))
+                    .then_with(|| float(a).cmp(&float(b))),
+            })
+    }
+}
+
+/// The 64-bit integer the float `f` equals, if it is a whole number one holds.
+pub fn whole(f: f64) -> Option<i64> {
+    // ±2^63 are exact floats; an i64 holds [-2^63, 2^63).
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    (f.fract() == 0.0 && (-TWO_63..TWO_63).contains(&f)).then_some(f as i64)
+}
+
+/// Whether `a` and `b` are the same value to a predicate: equal numbers whatever their type,
+/// else equal values.
+pub fn same_value(a: &Value, b: &Value) -> bool {
+    numeric_cmp(a, b).map_or(a == b, |o| o.is_eq())
+}
+
+/// The exact numeric order of two numbers, an integer and a float too; `None` unless both are
+/// numbers. Never rounds: `2^53 + 1` is above the float `2^53`.
+pub fn numeric_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    // An integer against a float: by their whole parts, then by the float's fraction.
+    let int_float = |i: i64, f: f64| match whole(f.trunc()) {
+        Some(t) => i.cmp(&t).then(0.0_f64.total_cmp(&(f - f.trunc()))),
+        None if f > 0.0 => std::cmp::Ordering::Less,
+        None => std::cmp::Ordering::Greater,
+    };
+    match (a, b) {
+        (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+        (Value::Float(a), Value::Float(b)) => Some(a.cmp(b)),
+        (Value::Int(a), Value::Float(b)) => Some(int_float(*a, b.get())),
+        (Value::Float(a), Value::Int(b)) => Some(int_float(*b, a.get()).reverse()),
+        _ => None,
+    }
 }
 
 pub type Properties = BTreeMap<PropertyKey, Value>;
@@ -205,9 +266,9 @@ pub struct Vertex {
     pub properties: Properties,
 }
 
-/// Gremlin's comparison predicates. Only values of one type compare (int with int, float with
-/// float, string with string; bool, list and map with their own type for `Eq` and `Neq` only);
-/// any other pairing, int with float included, does not match.
+/// Gremlin's comparison predicates. Numbers compare with numbers by exact value (an integer
+/// with a float too, so `Eq(1)` matches `1.0`), strings with strings; bool, list and map with
+/// their own type for `Eq` and `Neq` only. Any other pairing does not match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Predicate {
     Eq(Value),
@@ -225,16 +286,17 @@ impl Predicate {
     pub fn test(&self, value: &Value) -> bool {
         use std::cmp::Ordering::{Equal, Greater, Less};
         let order = |bound: &Value| match (value, bound) {
-            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-            (Value::Float(a), Value::Float(b)) => Some(a.cmp(b)),
             (Value::Str(a), Value::Str(b)) => Some(a.cmp(b)),
-            _ => None,
+            (a, b) => numeric_cmp(a, b),
         };
-        let same_type =
-            |bound: &Value| std::mem::discriminant(value) == std::mem::discriminant(bound);
+        let equal = |bound: &Value| same_value(value, bound);
+        let comparable = |bound: &Value| {
+            numeric_cmp(value, bound).is_some()
+                || std::mem::discriminant(value) == std::mem::discriminant(bound)
+        };
         match self {
-            Self::Eq(b) => value == b,
-            Self::Neq(b) => same_type(b) && value != b,
+            Self::Eq(b) => equal(b),
+            Self::Neq(b) => comparable(b) && !equal(b),
             Self::Gt(b) => order(b) == Some(Greater),
             Self::Gte(b) => matches!(order(b), Some(Greater | Equal)),
             Self::Lt(b) => order(b) == Some(Less),
@@ -691,10 +753,11 @@ mod tests {
         }
     }
 
-    /// Given floats from the most negative to the largest, then they sort numerically, after
-    /// every integer and before every string; -0.0 and 0.0 are one value.
+    /// Given floats from the most negative to the largest and i64::MAX, then they sort together
+    /// numerically (i64::MAX between 1.0 and f64::MAX), before every string; -0.0 and 0.0 are
+    /// one value.
     #[test]
-    fn floats_sort_numerically_between_integers_and_strings() {
+    fn numbers_sort_numerically_before_strings() {
         let subnormal = f64::from_bits(1);
         let mut values = vec![
             float(1.0),
@@ -710,7 +773,6 @@ mod tests {
         ];
         values.sort();
         let expected = vec![
-            Value::Int(i64::MAX),
             float(f64::MIN),
             float(-1.5),
             float(-subnormal),
@@ -718,6 +780,7 @@ mod tests {
             float(subnormal),
             float(f64::MIN_POSITIVE),
             float(1.0),
+            Value::Int(i64::MAX),
             float(f64::MAX),
             Value::Str(String::new()),
         ];
@@ -725,9 +788,10 @@ mod tests {
     }
 
     /// Given a bound of 1.5, when floats just below, at and just above it are tested, then each
-    /// predicate matches exactly its side of the bound; an integer never compares with a float.
+    /// predicate matches exactly its side of the bound. Integers and floats compare by exact
+    /// value: 1 is 1.0, and 2^53 + 1 is above the float 2^53 though it rounds to it.
     #[test]
-    fn float_predicates_hold_at_their_bounds_and_ignore_integers() {
+    fn float_predicates_hold_at_their_bounds_and_compare_with_integers() {
         use Predicate::*;
         let below = f64::from_bits(1.5f64.to_bits() - 1);
         let above = f64::from_bits(1.5f64.to_bits() + 1);
@@ -749,11 +813,20 @@ mod tests {
         }
         assert!(Eq(float(-0.0)).test(&float(0.0)));
         for p in [Eq(Value::Int(1)), Neq(Value::Int(2)), Gte(Value::Int(0))] {
-            assert!(!p.test(&float(1.0)), "{p:?}");
+            assert!(p.test(&float(1.0)), "{p:?}");
         }
         for p in [Eq(float(1.0)), Neq(float(2.0)), Lt(float(9.0))] {
-            assert!(!p.test(&Value::Int(1)), "{p:?}");
+            assert!(p.test(&Value::Int(1)), "{p:?}");
         }
+        let (two_53, above) = (float(9007199254740992.0), Value::Int((1 << 53) + 1));
+        assert!(Gt(two_53.clone()).test(&above));
+        assert!(!Eq(two_53.clone()).test(&above));
+        assert!(Lt(above).test(&two_53));
+        let two_63 = float(2f64.powi(63));
+        assert!(!Eq(Value::Int(i64::MAX)).test(&two_63));
+        assert!(Lt(two_63).test(&Value::Int(i64::MAX)));
+        assert!(Gt(float(-0.5)).test(&Value::Int(0)) && Lt(float(0.5)).test(&Value::Int(0)));
+        assert!(!Neq(Value::Str("1".into())).test(&Value::Int(1)));
     }
 
     fn list(items: &[Value]) -> Value {

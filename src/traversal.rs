@@ -21,7 +21,7 @@ use futures_util::stream::FuturesUnordered;
 pub use crate::domain::Labels;
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Order, Predicate, Properties, PropertyKey,
-    Select, TreeName, Trees, Value, Vertex, VertexId,
+    Select, TreeName, Trees, Value, Vertex, VertexId, same_value,
 };
 use crate::keys::{
     EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
@@ -721,7 +721,7 @@ impl Traversal {
 
     /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
     /// index with one paged query. Refused unless `indexes` declares a range index on `key`,
-    /// and for a predicate the index cannot answer (`Neq`, a bool, mixed types, text with NUL):
+    /// and for a predicate the index cannot answer (`Neq`, a bool, a number with a string, text with NUL):
     /// there is no scan to fall back on.
     ///
     /// Finds only vertices added with `key` range-declared; results are not in value order.
@@ -1680,7 +1680,7 @@ where
 fn holds(step: &Step, label: &Label, properties: &Properties) -> bool {
     match step {
         Step::HasLabel(wanted) => label == wanted,
-        Step::Has(key, value) => properties.get(key) == Some(value),
+        Step::Has(key, value) => properties.get(key).is_some_and(|x| same_value(x, value)),
         Step::HasWhere(key, predicate) => properties.get(key).is_some_and(|x| predicate.test(x)),
         Step::HasKey(key) => properties.contains_key(key),
         Step::HasNot(key) => !properties.contains_key(key),
@@ -6178,22 +6178,23 @@ mod tests {
         start(&["f1", "f2", "f3", "f4", "i2", "s"])
     }
 
-    /// Given the meters, when a predicate on floats starts from the range index and filters
-    /// every meter, then both find the same meters: floats numerically, never the integer 2
-    /// or the text "2.5"; an integer predicate finds only the integer.
+    /// Given the meters, when a predicate on numbers starts from the range index and filters
+    /// every meter, then both find the same meters: the floats and the integer 2 by value,
+    /// never the text "2.5".
     #[tokio::test]
     async fn float_range_starts_find_what_the_equivalent_filter_keeps() {
         use Predicate::*;
         let indexes = Indexes::from([(reading(), IndexKind::Both)]);
         let cases = [
-            (Gt(float(0.0)), vec!["f3", "f4"]),
-            (Gte(float(-0.0)), vec!["f2", "f3", "f4"]),
-            (Gt(float(1.0)), vec!["f3", "f4"]),
-            (Lt(float(2.5)), vec!["f1", "f2"]),
-            (Lte(float(f64::MAX)), vec!["f1", "f2", "f3", "f4"]),
-            (Between(float(-1.5), float(2.5)), vec!["f1", "f2"]),
+            (Gt(float(0.0)), vec!["f3", "f4", "i2"]),
+            (Gte(float(-0.0)), vec!["f2", "f3", "f4", "i2"]),
+            (Gt(float(2.0)), vec!["f3", "f4"]),
+            (Lt(float(2.5)), vec!["f1", "f2", "i2"]),
+            (Lte(float(f64::MAX)), vec!["f1", "f2", "f3", "f4", "i2"]),
+            (Between(float(-1.5), float(2.5)), vec!["f1", "f2", "i2"]),
             (Eq(float(2.5)), vec!["f3"]),
-            (Gte(Value::Int(0)), vec!["i2"]),
+            (Gte(Value::Int(0)), vec!["f2", "f3", "f4", "i2"]),
+            (Between(Value::Int(-1), float(2.0)), vec!["f2"]),
         ];
         for (predicate, expected) in cases {
             let store = Store::with_floats();
@@ -6204,12 +6205,13 @@ mod tests {
         }
     }
 
-    /// Given the meters, when the value index and `has` look for -0.0 and 2.5, then both find
-    /// f2 (stored as -0.0) and f3, not the integer 2 or the text "2.5".
+    /// Given the meters, when the value index and `has` look for -0.0, 2.5 and the float 2.0,
+    /// then both find f2 (stored as -0.0), f3 and the integer 2, never the text "2.5".
     #[tokio::test]
     async fn a_float_index_start_finds_what_has_keeps() {
         let indexes = Indexes::from([(reading(), IndexKind::Both)]);
-        for (value, expected) in [(float(-0.0), "f2"), (float(2.5), "f3")] {
+        let cases = [(float(-0.0), "f2"), (float(2.5), "f3"), (float(2.0), "i2")];
+        for (value, expected) in cases {
             let store = Store::with_floats();
             let started = Traversal::v_has(&indexes, reading(), value.clone()).unwrap();
             assert_eq!(store.ids(started).await, [expected]);
@@ -6217,12 +6219,12 @@ mod tests {
         }
     }
 
-    /// Given the meters, when ordered by reading, then the integer comes first, the floats
-    /// follow numerically and the text last; descending reverses it.
+    /// Given the meters, when ordered by reading, then the numbers come first by value (the
+    /// integer 2 between 0.0 and 2.5) and the text last; descending reverses it.
     #[tokio::test]
     async fn order_sorts_floats_numerically_between_integers_and_text() {
         let store = Store::with_floats();
-        let ascending = ["i2", "f1", "f2", "f3", "f4", "s"];
+        let ascending = ["f1", "f2", "i2", "f3", "f4", "s"];
         assert_eq!(
             store
                 .ordered_ids(meters().order(reading(), Order::Asc))
