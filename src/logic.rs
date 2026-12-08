@@ -1475,8 +1475,10 @@ where
 /// no tree edge (`NotTreeEdge`) or is shared with another tree or an edge index
 /// (`MoveShared`), or the new path is too long. Each vertex's write holds only if it is as read,
 /// else `Conflict`. Once the top has moved, a stop is `MoveIncomplete`: call it again, which
-/// finds `vertex` under `parent` and finishes the walk. Until then the vertices not yet
-/// rewritten answer tree reads at their old place.
+/// finds `vertex` under `parent` and finishes the walk (after an inner
+/// `ReindexIncomplete`, also run [`reindex_out_edges`] on the vertex it names). Until then
+/// the vertices not yet rewritten answer tree reads at their old place. One move per tree at a
+/// time: the loop check reads ancestors that are stale below an unfinished move.
 #[allow(clippy::too_many_arguments)]
 pub async fn move_subtree<G, GF, E, EF, O, OF, M, MF, R, RF>(
     tree: &TreeName,
@@ -1639,6 +1641,7 @@ where
                 put: edge_keys(&new_edge),
                 properties,
             }),
+            under: None,
         };
         rehang_fn(write).await.map_err(moving)?;
         let follow = followed(&new_edge, trees, later, &query_edges_fn, &reindex_edges_fn);
@@ -1751,33 +1754,34 @@ where
             if (children.len() as u64) < place.children {
                 return Err(GraphError::Conflict);
             }
-            for (c, child, before) in children {
-                self.rehang(&c, &child, before, &ancestors, &above, tree_edge(&u, &c))
-                    .await?;
-                queue.push_back(c);
+            for found in children {
+                let edge = tree_edge(&u, &found.0);
+                queue.push_back(self.rehang(found, &ancestors, &above, edge, &u).await?);
             }
         }
         Ok(())
     }
 
-    /// Gives `c`, read as `child` with the ancestors `before`, the place under its moved
+    /// Gives `c`, `found` as read with its ancestors `before`, the place under its moved
     /// parent: the ancestors `ancestors` and its last path component below `above`.
+    /// Returns `c`.
     async fn rehang(
         &self,
-        c: &VertexId,
-        child: &Record,
-        before: Vec<VertexId>,
+        found: (VertexId, Record, Vec<VertexId>),
         ancestors: &[VertexId],
         above: &TreePath,
         edge: Edge,
-    ) -> Result<(), GraphError> {
+        parent: &VertexId,
+    ) -> Result<VertexId, GraphError> {
         let (tree, declared, trees) = (self.tree, self.declared, self.trees);
+        let (c, child, before) = found;
+        let (c, child) = (&c, &child);
         let corrupt = || GraphError::CorruptVertex(c.clone());
         let path =
             (child.trees.get(tree.as_str()).and_then(|p| p.path.clone())).ok_or_else(corrupt)?;
         let moved = path.moved_below(above);
         if before == ancestors && path == moved {
-            return Ok(());
+            return Ok(c.clone());
         }
         if moved.as_str().len() > MAX_PATH {
             return Err(GraphError::PathTooLong(moved.as_str().len()));
@@ -1801,11 +1805,11 @@ where
         );
         let mut reindex = with_keys(found.await?, Some(&index.keys), tree, trees)?;
         let ancestors: Vec<String> = ancestors.iter().map(|a| a.as_str().to_owned()).collect();
-        // The vertex and its membership item.
+        // The vertex, its membership item and the check of its parent.
         let later: Vec<EdgeReindex> = (reindex.as_mut())
             .map(|r| {
                 let at = Some((&index.keys, &ancestors));
-                overflow(r, &vertex_key(c), tree.as_str(), at, MAX_TRANSACTION - 2)
+                overflow(r, &vertex_key(c), tree.as_str(), at, MAX_TRANSACTION - 3)
             })
             .into_iter()
             .collect();
@@ -1819,6 +1823,7 @@ where
             index,
             reindex,
             edge: None,
+            under: Some(vertex_key(parent)),
         };
         (self.rehang_fn)(write).await.map_err(moving)?;
         followed(
@@ -1828,7 +1833,8 @@ where
             self.query_edges_fn,
             self.reindex_edges_fn,
         )
-        .await
+        .await?;
+        Ok(c.clone())
     }
 }
 

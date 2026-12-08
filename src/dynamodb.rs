@@ -814,6 +814,39 @@ pub async fn rehang(client: &Client, table: &str, write: Rehang) -> Result<(), S
     for (key, keys) in write.reindex.iter().flat_map(|r| &r.edges) {
         items.push(edge_reindex(table, key, keys.as_ref())?);
     }
+    if let Some(under) = &write.under {
+        let above = &write.ancestors[..write.ancestors.len() - 1];
+        let path = write.index.above.as_ref();
+        let check = ConditionCheck::builder()
+            .table_name(table)
+            .set_key(Some(key_item(under.clone())))
+            .expression_attribute_names("#up", format!("{UP}{tree}"))
+            .expression_attribute_names("#path", format!("{PTH}{tree}"));
+        let (up, check) = match above {
+            [] => ("attribute_not_exists(#up)", check),
+            above => {
+                let check = check
+                    .expression_attribute_values(":up", AttributeValue::S(ancestor_list(above)));
+                ("#up = :up", check)
+            }
+        };
+        let (at, check) = match path {
+            None => ("attribute_not_exists(#path)", check),
+            Some(path) => {
+                let check = check.expression_attribute_values(
+                    ":path",
+                    AttributeValue::S(path.as_str().to_owned()),
+                );
+                ("#path = :path", check)
+            }
+        };
+        let check = check.condition_expression(format!("{up} AND {at}"));
+        items.push(
+            TransactWriteItem::builder()
+                .condition_check(check.build().map_err(other)?)
+                .build(),
+        );
+    }
     if let Some(e) = &write.edge {
         if let Some(from) = &e.from {
             items.push(parent_update(table, tree, from, -1, None)?);

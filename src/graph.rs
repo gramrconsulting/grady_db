@@ -2777,6 +2777,52 @@ mod tests {
     }
 
     /// Given the weighted forest
+    /// When c is rewritten at its own place under a, once with a's path given as b's (12)
+    /// Then that write is refused as a conflict, and with a's own path (11) it holds.
+    #[tokio::test]
+    async fn a_moved_child_holds_only_while_its_parent_is_where_it_was_read() {
+        use crate::keys::{
+            IndexKeys, Indexed, children_partition, children_sort, label_partition, membership_key,
+            subtree_partition, vertex_key,
+        };
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+        let read = (g.storage.get_vertex)((vertex_key(&v("c")), Read::Strong));
+        let c = read.await.unwrap().unwrap();
+        let place = |above: &str| Rehang {
+            tree: "org".into(),
+            vertex: vertex_key(&v("c")),
+            label: "node".into(),
+            before: vec!["r".into(), "a".into()],
+            before_path: TreePath::parse("1111"),
+            ancestors: vec!["r".into(), "a".into()],
+            index: Indexed {
+                above: TreePath::parse(above),
+                keys: IndexKeys {
+                    path: TreePath::parse("1111").unwrap(),
+                    subtree: subtree_partition(&tree("org"), &v("a")),
+                    labels: label_partition(&tree("org"), &v("a"), &Label::parse("node").unwrap()),
+                    children: children_partition(&tree("org"), &v("a")),
+                    sibling: children_sort(&Label::parse("node").unwrap(), &v("c")),
+                },
+                revision: c.revision,
+                born: c.born.clone(),
+                membership: membership_key(&tree("org"), &v("c")),
+                properties: c.properties.clone(),
+            },
+            reindex: None,
+            edge: None,
+            under: Some(vertex_key(&v("a"))),
+        };
+
+        assert_eq!(
+            (g.storage.rehang)(place("12")).await,
+            Err(StoreError::Conflict)
+        );
+        assert_eq!((g.storage.rehang)(place("11")).await, Ok(()));
+    }
+
+    /// Given the weighted forest
     /// When a is moved under itself, under its grandchild e, by weight (no tree edge), or
     /// under a missing vertex
     /// Then each is refused before any write.

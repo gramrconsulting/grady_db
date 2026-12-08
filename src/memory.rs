@@ -430,7 +430,7 @@ impl Memory {
     fn rehang(&self, write: Rehang) -> Result<(), StoreError> {
         let edges = write.reindex.as_ref().map_or(0, |r| r.edges.len());
         let edge = write.edge.as_ref().map_or(0, |e| 2 + e.delete.len() + 2);
-        transaction(2 + edges + edge)?;
+        transaction(2 + edges + edge + usize::from(write.under.is_some()))?;
         let mut items = self.items();
         if !matches!(items.get(&write.vertex), Some(Item::Vertex(_))) {
             return Err(StoreError::Conflict);
@@ -446,6 +446,13 @@ impl Memory {
         }
         if (write.reindex.as_ref()).is_some_and(|r| !holds(&items, &write.vertex, r)) {
             return Err(StoreError::Conflict);
+        }
+        if let Some(under) = &write.under {
+            let parent = place(&items, under, &write.tree);
+            let above = &write.ancestors[..write.ancestors.len() - 1];
+            if parent.ancestors != above || parent.path != i.above {
+                return Err(StoreError::Conflict);
+            }
         }
         if let Some(e) = &write.edge {
             let to = place(&items, &e.to, &write.tree);

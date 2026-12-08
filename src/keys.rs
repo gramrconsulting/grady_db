@@ -212,6 +212,9 @@ pub struct Rehang {
     pub index: Indexed,
     pub reindex: Option<Reindex>,
     pub edge: Option<Rehung>,
+    /// Below the top: the parent, which must still have the ancestors `ancestors` less itself
+    /// and the path `index.above`, so a child never takes a place its parent has left.
+    pub under: Option<Key>,
 }
 
 /// Part of a [`Rehang`]: its tree edge from the parent `from` (`None` for a root) is

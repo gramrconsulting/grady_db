@@ -2656,9 +2656,10 @@ async fn two_trees_index_one_edge_label_in_dynamodb() {
 
 /// Given trees org (r has a, r has b, a has m; weight edges indexed) and site (m in h, b in h)
 /// in DynamoDB, and m weight x
-/// When a moves under b in org, then the root h moves under a new root h2 in site
+/// When a moves under b in org, then the root h moves under a new root h2 in site, then m
+/// moves under b in site
 /// Then a is 1211 and m 121111 under b, with m's weight edge at its new path; in site h is 11
-/// under h2, and m 1111 and b 1112 below it.
+/// under h2, and m 1111 and b 1112 below it; then m is 111211 under b.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]
 async fn a_subtree_moves_in_dynamodb() {
@@ -2731,6 +2732,14 @@ async fn a_subtree_moves_in_dynamodb() {
         vec![v("b"), v("h"), v("m")],
     )
     .await;
+
+    // site's parent is the edge's target: m in h becomes m in b.
+    unthrottled(async || g.move_subtree("site", ns("m"), ns("b"), "in").await)
+        .await
+        .unwrap();
+    assert_eq!(path_in("m", "site").await.as_deref(), Some("111211"));
+    assert_eventually(async || below("b", "site").await, vec![v("m")]).await;
+    assert_eventually(async || below("h", "site").await, vec![v("b"), v("m")]).await;
 }
 
 /// Given two path-indexed trees on the same GSIs in DynamoDB: org (r has a, r has b, a has m)
