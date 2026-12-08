@@ -7,7 +7,8 @@
 | You can | You cannot |
 |---|---|
 | Store vertices and edges with labels and properties: bool, 64-bit integer, finite float, string, list, map | Have two edges with the same source, label and target, or give an edge an id |
-| Update and delete with optimistic concurrency: a stale write fails as `Conflict`, nothing half-written | Exceed 100 operations in one write (DynamoDB's transaction limit) |
+| Update and delete with optimistic concurrency: a stale write fails as `Conflict`, nothing half-written | Make one atomic write of more than 100 operations (DynamoDB's transaction limit): by default it is refused |
+| Give a vertex any number of indexed or changed properties: `.writes(Writes::Split)` on the handle splits a write too big for one transaction | Have a split write be atomic: it may stop part way with `WriteIncomplete`; you repair it with `reindex_vertex` |
 | Delete a vertex with all its edges (`delete_vertex_cascade`) | Have that be atomic: it is one write per edge, then the vertex; if it stops, call it again |
 | Start a traversal from ids, or from a declared property index (exact value, or a range on numbers and strings) | Scan all vertices (`V()`), start from edges (`E()`), or look up by an undeclared property or an edge property |
 | Hop, filter (`has`, predicates, `where_`, `not`), `union`, repeat up to a bound (`emit`, `until`, `visit_once`), `order` by one key, `limit`, `dedup`, paths, counts and group counts | Write query text; repeat without a bound or nested; sum, mean or max; order by several keys; `choose`, `coalesce`, `select`/`as`, side effects |
@@ -214,6 +215,16 @@ async fn main() -> Result<(), GraphError> {
 - `delete_vertex_cascade` removes the edges first, one `remove_edge` after another (edges to tree children before the edge to its own parent), then the vertex. It is not atomic, but every step leaves a valid graph: if it fails, some edges are gone and the vertex is still there; call it again. An edge added meanwhile makes it fail with `VertexHasEdges`.
 - Refusals for missing or existing things: `VertexMissing`, `EdgeMissing`, `VertexExists`, `EdgeExists`.
 
+
+### Split writes
+
+DynamoDB writes at most 100 items in one transaction. By default a vertex write that needs more (over 99 index items, or very many changed properties) is refused, so every write is all or nothing. Build the handle with `.writes(Writes::Split)` to have it split instead:
+
+- `add_vertex`: the vertex with its first 99 index items, then the rest as `reindex_vertex` writes them.
+- `update_vertex`: the old values' index items deleted (99 a transaction), then the properties changed (100 a write), then the new values' items put.
+- `delete_vertex`: the index items deleted, then the vertex with the last 99.
+
+The order never leaves an index item the vertex's values do not explain: a half-done write can make a lookup miss the vertex, never find it by a wrong value. A write that fits one transaction is still one. If a later part fails, the result is `WriteIncomplete`: run `reindex_vertex`, then repeat the write.
 
 ### Value indexes
 
@@ -571,6 +582,8 @@ All operations return `Result<_, GraphError>`. Two variants are retryable, and n
 - `GraphError::Conflict`: another writer changed an item this write depends on (a vertex's revision or creation stamp, a tree position or a child's label, or a DynamoDB transaction conflict). Call the operation again; it reads again.
 - `GraphError::Throttled`: DynamoDB refused the request for capacity, after the SDK's own retries. Wait, then call again with backoff.
 
+`GraphError::WriteIncomplete` comes only from a handle built with `Writes::Split`: a vertex write split over several transactions stopped part way. Some of the vertex's index items are missing (a lookup may miss it, but never finds it by a value it does not hold), and an update may not have changed every property. Run `reindex_vertex` on it, then repeat the write: it writes only what still differs.
+
 `GraphError::ReindexIncomplete` is neither: the write is done, but some declared out-edges of the vertex it names keep stale index keys. Run `reindex_out_edges` on that vertex (it reads again, and is itself retryable); repeating the write is refused.
 
 Every other variant is final for the same input: an argument that does not parse (`Invalid`), a refusal by the graph rules (`VertexMissing`, `EdgeExists`, `VertexHasEdges`, `VertexInTree`, `TreeHasChildren`, `TransactionTooLarge`, ...), invalid stored data (`CorruptVertex`, `CorruptEdge`, `CorruptKey`), or `Storage` for any other DynamoDB error.
@@ -649,8 +662,8 @@ Write amplification:
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
 - **Item size per tree.** A membership item copies the vertex's properties, so a vertex near DynamoDB's 400 KB item limit cannot be attached (the membership put fails as `GraphError::Storage`).
 - **Tree depth.** A tree is limited by its 1,024-byte path (`PathTooLong`): a level takes 2 to 5 bytes (the ordinal among its parent's children, led by its digit count) up to about 1.68 million attaches under one parent (every attach counts, a failed one or a child detached since included), so 512 levels at best and 204 at worst; levels attached with ULIDs took 27 bytes and leave less room below them.
-- **Transaction size.** A vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. An update is also refused before its read when its changed keys could need more than 100 operations (2 per declared index kind each), even if the values turn out unchanged. `delete_vertex` refuses a vertex with edges; `delete_vertex_cascade` removes them first, in one transaction each.
-- **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
+- **Transaction size.** By default (`Writes::Atomic`) a vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. With `Writes::Split` there is no such limit: see [Split writes](#split-writes). An update is also refused before its read when its changed keys could need more than 100 operations (2 per declared index kind each), even if the values turn out unchanged. `delete_vertex` refuses a vertex with edges; `delete_vertex_cascade` removes them first, in one transaction each.
+- **One update expression per write.** All changes of an `update_edge`, and of an `update_vertex` by default, go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail. `Writes::Split` changes a vertex's properties 100 at a time.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one partition head, and all children of one parent are each one partition. A popular value or a big hub can throttle.
 - **Not suited to write-heavy systems.** By design the three GSIs copy every attribute of a membership item, so a property write to a vertex in one tree is written five times (the vertex, its membership item, three index entries) and stored as often; each further tree adds four. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the trees: they are in no GSI.

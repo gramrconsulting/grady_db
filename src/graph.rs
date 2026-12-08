@@ -10,7 +10,7 @@ use typed_builder::TypedBuilder;
 
 use crate::domain::{
     Edge, EdgeWithProperties, Float, Indexes, Label, Labels, Order, ParseError, Predicate,
-    Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId,
+    Properties, PropertyKey, TreeName, Trees, Value, Vertex, VertexId, Writes,
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange,
@@ -227,6 +227,9 @@ pub struct Graph {
     indexes: Indexes,
     #[builder(default)]
     trees: Trees,
+    /// Whether a vertex write too big for one transaction is refused or split.
+    #[builder(default)]
+    writes: Writes,
 }
 
 impl Graph {
@@ -282,7 +285,16 @@ impl Graph {
         })()
         .map_err(GraphError::Invalid)?;
         let put = |w| (self.storage.put_vertex)(w);
-        logic::add_vertex(&vertex, &self.indexes, put).await
+        match self.writes {
+            Writes::Atomic => logic::add_vertex(&vertex, &self.indexes, put).await,
+            Writes::Split => {
+                let (get, update) = (
+                    |k| (self.storage.get_vertex)((k, Read::Strong)),
+                    |w| (self.storage.update_vertex)(w),
+                );
+                logic::add_vertex_split(&vertex, &self.indexes, put, get, update).await
+            }
+        }
     }
 
     /// The vertex with this id, if there is one, as [`logic::get_vertex`].
@@ -303,7 +315,15 @@ impl Graph {
             |k| (self.storage.get_vertex)((k, Read::Strong)),
             |w| (self.storage.update_vertex)(w),
         );
-        logic::update_vertex(&id, &changes, &self.indexes, &self.trees, get, update).await
+        match self.writes {
+            Writes::Atomic => {
+                let trees = &self.trees;
+                logic::update_vertex(&id, &changes, &self.indexes, trees, get, update).await
+            }
+            Writes::Split => {
+                logic::update_vertex_split(&id, &changes, &self.indexes, get, update).await
+            }
+        }
     }
 
     /// Deletes a vertex without edges, as [`logic::delete_vertex`] with the declared indexes.
@@ -313,7 +333,13 @@ impl Graph {
             |k| (self.storage.get_vertex)((k, Read::Strong)),
             |w| (self.storage.delete_vertex)(w),
         );
-        logic::delete_vertex(&id, &self.indexes, get, delete).await
+        match self.writes {
+            Writes::Atomic => logic::delete_vertex(&id, &self.indexes, get, delete).await,
+            Writes::Split => {
+                let update = |w| (self.storage.update_vertex)(w);
+                logic::delete_vertex_split(&id, &self.indexes, get, update, delete).await
+            }
+        }
     }
 
     /// Deletes a vertex and all its edges, as [`logic::delete_vertex_cascade`] with the declared

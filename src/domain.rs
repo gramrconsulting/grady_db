@@ -185,6 +185,19 @@ impl IndexKind {
 /// The caller's index declaration: a plain value passed to each call, never stored.
 pub type Indexes = BTreeMap<PropertyKey, IndexKind>;
 
+/// How a vertex write too big for one DynamoDB transaction (100 operations, a 4 KB update
+/// expression) is made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Writes {
+    /// Refused with `GraphError::TransactionTooLarge`: every write is all or nothing.
+    #[default]
+    Atomic,
+    /// Made as several writes, in an order that never leaves an index item its vertex does not
+    /// explain. One may stop part way with `GraphError::WriteIncomplete`, which the caller
+    /// repairs with `reindex_vertex`.
+    Split,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vertex {
     pub id: VertexId,

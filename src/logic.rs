@@ -82,6 +82,12 @@ pub enum GraphError {
     /// Run `reindex_out_edges` on it; retrying the write itself is refused.
     #[error("the write is done, but out-edges of {0:?} were not all re-indexed: {1}")]
     ReindexIncomplete(VertexId, Box<GraphError>),
+    /// A split write stopped part way: some index items of the vertex are missing, and an
+    /// update may not have changed every property. Run `reindex_vertex`, then repeat the write.
+    #[error(
+        "the write of {0:?} stopped part way: run reindex_vertex on it, then repeat the write: {1}"
+    )]
+    WriteIncomplete(VertexId, Box<GraphError>),
     #[error("vertex {1:?} already has a parent in tree {0:?}")]
     TreeParentExists(TreeName, VertexId),
     #[error("vertex {1:?} has children in tree {0:?}; only a leaf is attached or detached")]
@@ -142,15 +148,33 @@ where
     F: FnOnce(VertexWrite) -> Fut,
     Fut: Future<Output = Result<(), StoreError>>,
 {
+    let index = new_index(vertex, indexes)?;
+    let operations = 1 + index.len();
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
+    put_new(vertex, index, put_vertex_fn).await
+}
+
+/// The index items a new `vertex` gets from `indexes`.
+fn new_index(vertex: &Vertex, indexes: &Indexes) -> Result<Vec<Key>, GraphError> {
     let mut index = Vec::new();
     for (key, value) in &vertex.properties {
         check_range_text(indexes, key, value)?;
         index.extend(index_items(indexes, &vertex.id, key, value));
     }
-    let operations = 1 + index.len();
-    if operations > MAX_TRANSACTION {
-        return Err(GraphError::TransactionTooLarge(operations));
-    }
+    Ok(index)
+}
+
+async fn put_new<F, Fut>(
+    vertex: &Vertex,
+    index: Vec<Key>,
+    put_vertex_fn: F,
+) -> Result<(), GraphError>
+where
+    F: FnOnce(VertexWrite) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+{
     let write = VertexWrite {
         key: vertex_key(&vertex.id),
         label: vertex.label.as_str().to_owned(),
@@ -161,6 +185,37 @@ where
         StoreError::AlreadyExists => GraphError::VertexExists(vertex.id.clone()),
         e => storage(e),
     })
+}
+
+/// As [`add_vertex`], for [`Writes::Split`](crate::domain::Writes::Split): a vertex with more
+/// than 99 index items is put with the first 99, and the rest follow as in [`reindex_vertex`]
+/// (a strong read with `get_vertex_fn`, then updates of 99 with `update_vertex_fn`). If they
+/// fail, the vertex exists without them: [`GraphError::WriteIncomplete`], repaired by
+/// [`reindex_vertex`].
+pub async fn add_vertex_split<F, Fut, G, GF, W, WF>(
+    vertex: &Vertex,
+    indexes: &Indexes,
+    put_vertex_fn: F,
+    get_vertex_fn: G,
+    update_vertex_fn: W,
+) -> Result<(), GraphError>
+where
+    F: FnOnce(VertexWrite) -> Fut,
+    Fut: Future<Output = Result<(), StoreError>>,
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    W: Fn(VertexUpdate) -> WF,
+    WF: Future<Output = Result<(), StoreError>>,
+{
+    let mut index = new_index(vertex, indexes)?;
+    let rest = index.split_off(index.len().min(REINDEX_CHUNK));
+    put_new(vertex, index, put_vertex_fn).await?;
+    if rest.is_empty() {
+        return Ok(());
+    }
+    let id = &vertex.id;
+    (reindex_vertex(id, indexes, get_vertex_fn, update_vertex_fn).await)
+        .map_err(|e| GraphError::WriteIncomplete(id.clone(), Box::new(e)))
 }
 
 /// Sets (`Some`) or removes (`None`) properties of vertex `id`; its label stays. Reads the vertex
@@ -205,6 +260,35 @@ where
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
+    let Some((write, held)) = planned_update(id, changes, indexes, get_vertex_fn).await? else {
+        return Ok(());
+    };
+    let (delete, put) = (write.delete.len(), write.put.len());
+    // The vertex must stay deletable in one transaction; an update that shrinks it may pass.
+    let operations = 1 + held - delete + put;
+    if operations > MAX_TRANSACTION && put > delete {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
+    // Exact now: the stored places may name trees the caller no longer declares.
+    let operations = 1 + write.membership.len() + delete + put;
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
+    update_vertex_fn(write).await.map_err(|e| updated(id, e))
+}
+
+/// The write that applies `changes` to vertex `id` as read with `get_vertex_fn`, with the
+/// number of index items the vertex holds before it; `None` when no value changes.
+async fn planned_update<G, GF>(
+    id: &VertexId,
+    changes: &BTreeMap<PropertyKey, Option<Value>>,
+    indexes: &Indexes,
+    get_vertex_fn: G,
+) -> Result<Option<(VertexUpdate, usize)>, GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+{
     for (key, value) in changes {
         if let Some(value) = value {
             check_range_text(indexes, key, value)?;
@@ -232,21 +316,11 @@ where
     }
     // Nothing to write: a revision bump alone would only make concurrent writers conflict.
     if changed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    // The vertex must stay deletable in one transaction; an update that shrinks it may pass.
     let held: usize = (properties.iter())
         .map(|(k, v)| index_items(indexes, id, k, v).len())
         .sum();
-    let operations = 1 + held - delete.len() + put.len();
-    if operations > MAX_TRANSACTION && put.len() > delete.len() {
-        return Err(GraphError::TransactionTooLarge(operations));
-    }
-    // Exact now: the stored places may name trees the caller no longer declares.
-    let operations = 1 + membership.len() + delete.len() + put.len();
-    if operations > MAX_TRANSACTION {
-        return Err(GraphError::TransactionTooLarge(operations));
-    }
     let write = VertexUpdate {
         key,
         revision,
@@ -256,10 +330,127 @@ where
         put,
         membership,
     };
-    update_vertex_fn(write).await.map_err(|e| match e {
+    Ok(Some((write, held)))
+}
+
+fn updated(id: &VertexId, e: StoreError) -> GraphError {
+    match e {
         StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
         e => storage(e),
-    })
+    }
+}
+
+/// The most property changes in one update of a split write: DynamoDB caps an update
+/// expression at 4 KB, and each change takes about 15 bytes of it.
+const CHANGES_PER_WRITE: usize = 100;
+
+/// Index items of vertex `key` deleted, then put, in updates of at most 99 that change no
+/// property, the first at `revision`, each on the revision the one before left; the revision
+/// after them, or the one a failed update was made at.
+async fn index_chunks<W, WF>(
+    key: &Key,
+    born: &str,
+    revision: u64,
+    delete: Vec<Key>,
+    put: Vec<Key>,
+    update_vertex_fn: &W,
+) -> Result<u64, (u64, StoreError)>
+where
+    W: Fn(VertexUpdate) -> WF,
+    WF: Future<Output = Result<(), StoreError>>,
+{
+    let items: Vec<(Key, bool)> = (delete.into_iter().map(|k| (k, false)))
+        .chain(put.into_iter().map(|k| (k, true)))
+        .collect();
+    let mut revision = revision;
+    for chunk in items.chunks(REINDEX_CHUNK) {
+        let pick = |kept: bool| {
+            (chunk.iter())
+                .filter(move |(_, p)| *p == kept)
+                .map(|(k, _)| k.clone())
+        };
+        let write = VertexUpdate {
+            key: key.clone(),
+            revision,
+            born: born.to_owned(),
+            changes: BTreeMap::new(),
+            delete: pick(false).collect(),
+            put: pick(true).collect(),
+            membership: Vec::new(),
+        };
+        update_vertex_fn(write).await.map_err(|e| (revision, e))?;
+        revision += 1;
+    }
+    Ok(revision)
+}
+
+/// As [`update_vertex`], for [`Writes::Split`](crate::domain::Writes::Split): a write that
+/// does not fit one transaction is split, in an order that never leaves an index item its
+/// vertex's values do not explain: the old values' index items deleted (in updates of 99), the
+/// properties changed (100 a write, with the membership items), the new values' items put.
+/// A write that fits is one transaction, as in [`update_vertex`].
+///
+/// If a write after the first fails, the result is [`GraphError::WriteIncomplete`]: some
+/// index items are missing, and some changes may not be written. Run [`reindex_vertex`], then
+/// call this again; it writes only what still differs.
+pub async fn update_vertex_split<G, GF, W, WF>(
+    id: &VertexId,
+    changes: &BTreeMap<PropertyKey, Option<Value>>,
+    indexes: &Indexes,
+    get_vertex_fn: G,
+    update_vertex_fn: W,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    W: Fn(VertexUpdate) -> WF,
+    WF: Future<Output = Result<(), StoreError>>,
+{
+    let Some((write, _)) = planned_update(id, changes, indexes, get_vertex_fn).await? else {
+        return Ok(());
+    };
+    let operations = 1 + write.membership.len() + write.delete.len() + write.put.len();
+    if operations <= MAX_TRANSACTION && write.changes.len() <= CHANGES_PER_WRITE {
+        return update_vertex_fn(write).await.map_err(|e| updated(id, e));
+    }
+    let VertexUpdate {
+        key,
+        revision,
+        born,
+        changes,
+        delete,
+        put,
+        membership,
+    } = write;
+    // A failure at the first write leaves nothing written; any later one leaves the vertex
+    // part way.
+    let incomplete = |(at, e): (u64, StoreError)| match at == revision {
+        true => updated(id, e),
+        false => GraphError::WriteIncomplete(id.clone(), Box::new(updated(id, e))),
+    };
+    let mut at = index_chunks(&key, &born, revision, delete, Vec::new(), &update_vertex_fn)
+        .await
+        .map_err(incomplete)?;
+    let changes: Vec<(String, Option<Value>)> = changes.into_iter().collect();
+    for group in changes.chunks(CHANGES_PER_WRITE) {
+        let write = VertexUpdate {
+            key: key.clone(),
+            revision: at,
+            born: born.clone(),
+            changes: group.iter().cloned().collect(),
+            delete: Vec::new(),
+            put: Vec::new(),
+            membership: membership.clone(),
+        };
+        update_vertex_fn(write)
+            .await
+            .map_err(|e| incomplete((at, e)))?;
+        at += 1;
+    }
+    index_chunks(&key, &born, at, Vec::new(), put, &update_vertex_fn)
+        .await
+        .map_err(incomplete)?;
+    Ok(())
 }
 
 /// Deletes vertex `id` and its index items. Reads the vertex with `get_vertex_fn`, strongly
@@ -285,11 +476,29 @@ where
     D: FnOnce(VertexDelete) -> DF,
     DF: Future<Output = Result<(), StoreError>>,
 {
+    let (write, _) = planned_delete(id, indexes, get_vertex_fn).await?;
+    let operations = 1 + write.index.len();
+    if operations > MAX_TRANSACTION {
+        return Err(GraphError::TransactionTooLarge(operations));
+    }
+    delete_vertex_fn(write).await.map_err(|e| deleted(id, e))
+}
+
+/// The delete of vertex `id` as read with `get_vertex_fn`, and its degree as read.
+async fn planned_delete<G, GF>(
+    id: &VertexId,
+    indexes: &Indexes,
+    get_vertex_fn: G,
+) -> Result<(VertexDelete, u64), GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+{
     let key = vertex_key(id);
     let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
         return Err(GraphError::VertexMissing(id.clone()));
     };
-    let (revision, born) = (record.revision, record.born.clone());
+    let (revision, born, degree) = (record.revision, record.born.clone(), record.degree);
     // A place left behind would keep its index items. Refused from the read even with edges,
     // so an undeclared edge removal racing this delete cannot let it through.
     let placed = (record.trees.iter()).find(|(_, p)| !p.ancestors.is_empty() || p.children > 0);
@@ -304,21 +513,73 @@ where
     let index: Vec<Key> = (vertex.properties.iter())
         .flat_map(|(k, value)| index_items(indexes, id, k, value))
         .collect();
-    let operations = 1 + index.len();
-    if operations > MAX_TRANSACTION {
-        return Err(GraphError::TransactionTooLarge(operations));
-    }
     let write = VertexDelete {
         key,
         revision,
         born,
         index,
     };
-    delete_vertex_fn(write).await.map_err(|e| match e {
+    Ok((write, degree))
+}
+
+fn deleted(id: &VertexId, e: StoreError) -> GraphError {
+    match e {
         StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
         StoreError::HasEdges => GraphError::VertexHasEdges(id.clone()),
         e => storage(e),
-    })
+    }
+}
+
+/// As [`delete_vertex`], for [`Writes::Split`](crate::domain::Writes::Split): a vertex with
+/// more than 99 index items has the others deleted first, in updates of 99 that change no
+/// property (`update_vertex_fn`), then the vertex with the last 99. A vertex with edges is
+/// refused from the read, before any write. If a write after the first fails, the vertex is
+/// left with some index items missing: [`GraphError::WriteIncomplete`]; call this again (or
+/// [`reindex_vertex`] to keep the vertex).
+pub async fn delete_vertex_split<G, GF, W, WF, D, DF>(
+    id: &VertexId,
+    indexes: &Indexes,
+    get_vertex_fn: G,
+    update_vertex_fn: W,
+    delete_vertex_fn: D,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    W: Fn(VertexUpdate) -> WF,
+    WF: Future<Output = Result<(), StoreError>>,
+    D: FnOnce(VertexDelete) -> DF,
+    DF: Future<Output = Result<(), StoreError>>,
+{
+    let (mut write, degree) = planned_delete(id, indexes, get_vertex_fn).await?;
+    if write.index.len() < MAX_TRANSACTION {
+        return delete_vertex_fn(write).await.map_err(|e| deleted(id, e));
+    }
+    // The index deletes come first, so the vertex must be deletable when they are done.
+    if degree > 0 {
+        return Err(GraphError::VertexHasEdges(id.clone()));
+    }
+    let revision = write.revision;
+    let incomplete = |at: u64, e: GraphError| match at == revision {
+        true => e,
+        false => GraphError::WriteIncomplete(id.clone(), Box::new(e)),
+    };
+    let last = write.index.split_off(write.index.len() - REINDEX_CHUNK);
+    let first = std::mem::replace(&mut write.index, last);
+    let at = (index_chunks(
+        &write.key,
+        &write.born,
+        revision,
+        first,
+        Vec::new(),
+        &update_vertex_fn,
+    )
+    .await)
+        .map_err(|(at, e)| incomplete(at, updated(id, e)))?;
+    write.revision = at;
+    delete_vertex_fn(write)
+        .await
+        .map_err(|e| incomplete(at, deleted(id, e)))
 }
 
 /// Deletes vertex `id` with all its edges, one edge removal after another, then the vertex. Not
@@ -418,29 +679,10 @@ where
         );
     }
     let delete: Vec<Key> = delete.difference(&put).cloned().collect();
-    let items: Vec<(Key, bool)> = (delete.into_iter().map(|k| (k, false)))
-        .chain(put.into_iter().map(|k| (k, true)))
-        .collect();
-    for (i, chunk) in items.chunks(REINDEX_CHUNK).enumerate() {
-        let pick = |kept: bool| {
-            (chunk.iter())
-                .filter(move |(_, p)| *p == kept)
-                .map(|(k, _)| k.clone())
-        };
-        let write = VertexUpdate {
-            key: key.clone(),
-            revision: revision + i as u64,
-            born: born.clone(),
-            changes: BTreeMap::new(),
-            delete: pick(false).collect(),
-            put: pick(true).collect(),
-            membership: Vec::new(),
-        };
-        update_vertex_fn(write).await.map_err(|e| match e {
-            StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
-            e => storage(e),
-        })?;
-    }
+    let put = put.into_iter().collect();
+    index_chunks(&key, &born, revision, delete, put, &update_vertex_fn)
+        .await
+        .map_err(|(_, e)| updated(id, e))?;
     Ok(())
 }
 
@@ -2529,6 +2771,182 @@ mod tests {
         let got = reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update).await;
 
         assert_eq!(got, Err(GraphError::Conflict));
+    }
+
+    /// Alice with 120 properties k000..k119 all 1, both-indexed: 240 index items, added split.
+    async fn split_alice(store: &Store) -> Indexes {
+        let keys: Vec<String> = (0..120).map(|i| format!("k{i:03}")).collect();
+        let props: Vec<(&str, Value)> = keys.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+        let indexes: Indexes = keys.iter().map(|k| (key(k), IndexKind::Both)).collect();
+        let alice = vertex("alice", "person", &props);
+        let (put, get) = (|w| store.put_vertex(w), |k| store.get_vertex(k));
+        add_vertex_split(&alice, &indexes, put, get, |w| store.update_vertex(w))
+            .await
+            .unwrap();
+        indexes
+    }
+
+    /// Given 120 both-indexed properties (240 items), when alice is added split, then both
+    /// indexes find her by every key, the first and the last.
+    #[tokio::test]
+    async fn a_split_add_writes_more_than_99_index_items() {
+        let store = Store::default();
+        let indexes = split_alice(&store).await;
+
+        for k in ["k000", "k119"] {
+            let named = Traversal::v_has(&indexes, key(k), Value::Int(1));
+            let ranged = Traversal::v_has_where(&indexes, key(k), Predicate::Gte(Value::Int(1)));
+            assert_eq!(store.found(named).await, [v("alice")]);
+            assert_eq!(store.found(ranged).await, [v("alice")]);
+        }
+    }
+
+    /// Given split alice, when all 120 values become 2 in a split update, then the old items
+    /// go in updates of 99 that change nothing, the values change in two writes of 100 and 20,
+    /// the new items follow, and only the new values find her.
+    #[tokio::test]
+    async fn a_split_update_deletes_old_items_changes_then_puts_new_ones() {
+        let store = Store::default();
+        let indexes = split_alice(&store).await;
+        let changes: BTreeMap<PropertyKey, Option<Value>> = (0..120)
+            .map(|i| (key(&format!("k{i:03}")), Some(Value::Int(2))))
+            .collect();
+        let writes = std::cell::RefCell::new(Vec::new());
+        let update = |w: VertexUpdate| {
+            let shape = (w.delete.len(), w.changes.len(), w.put.len());
+            writes.borrow_mut().push(shape);
+            store.update_vertex(w)
+        };
+
+        update_vertex_split(
+            &v("alice"),
+            &changes,
+            &indexes,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
+
+        let expected = [(99, 0, 0), (99, 0, 0), (42, 0, 0), (0, 100, 0), (0, 20, 0)];
+        let expected: Vec<_> = expected
+            .into_iter()
+            .chain([(0, 0, 99), (0, 0, 99), (0, 0, 42)])
+            .collect();
+        assert_eq!(writes.into_inner(), expected);
+        let at = |n| Traversal::v_has(&indexes, key("k119"), Value::Int(n));
+        assert_eq!(store.found(at(1)).await, []);
+        assert_eq!(store.found(at(2)).await, [v("alice")]);
+    }
+
+    /// Given split alice, when her second split-update write fails, then the result is
+    /// `WriteIncomplete`; a re-index and the same update again leave her found by the new
+    /// values only.
+    #[tokio::test]
+    async fn a_stopped_split_update_is_repaired_by_a_reindex_then_the_update() {
+        let store = Store::default();
+        let indexes = split_alice(&store).await;
+        let changes: BTreeMap<PropertyKey, Option<Value>> = (0..120)
+            .map(|i| (key(&format!("k{i:03}")), Some(Value::Int(2))))
+            .collect();
+        let calls = std::cell::Cell::new(0);
+        let failing = |w: VertexUpdate| {
+            calls.set(calls.get() + 1);
+            let (store, second) = (&store, calls.get() == 2);
+            async move {
+                match second {
+                    true => Err(StoreError::Throttled),
+                    false => store.update_vertex(w).await,
+                }
+            }
+        };
+        let get = |k| store.get_vertex(k);
+
+        let got = update_vertex_split(&v("alice"), &changes, &indexes, get, failing).await;
+        let stopped = GraphError::WriteIncomplete(v("alice"), Box::new(GraphError::Throttled));
+        assert_eq!(got, Err(stopped));
+
+        let update = |w| store.update_vertex(w);
+        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
+            .await
+            .unwrap();
+        update_vertex_split(
+            &v("alice"),
+            &changes,
+            &indexes,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
+        let at = |n| Traversal::v_has(&indexes, key("k000"), Value::Int(n));
+        assert_eq!(store.found(at(1)).await, []);
+        assert_eq!(store.found(at(2)).await, [v("alice")]);
+    }
+
+    /// Given split alice, when she is deleted split, then 141 items go in updates of 99 and 42
+    /// first, then the vertex with the last 99, and no index finds her.
+    #[tokio::test]
+    async fn a_split_delete_removes_the_index_items_before_the_vertex() {
+        let store = Store::default();
+        let indexes = split_alice(&store).await;
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let update = |w: VertexUpdate| {
+            sizes.borrow_mut().push(w.delete.len());
+            store.update_vertex(w)
+        };
+        let delete = |w: VertexDelete| {
+            sizes.borrow_mut().push(w.index.len());
+            store.delete_vertex(w)
+        };
+
+        delete_vertex_split(
+            &v("alice"),
+            &indexes,
+            |k| store.get_vertex(k),
+            update,
+            delete,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sizes.into_inner(), [99, 42, 99]);
+        assert_eq!(store.vertex("alice").await, None);
+        let ranged = Traversal::v_has_where(&indexes, key("k000"), Predicate::Gte(Value::Int(0)));
+        assert_eq!(store.found(ranged).await, []);
+    }
+
+    /// Given alice with 250 unindexed properties, when all change in one split update, then
+    /// they go in writes of 100, 100 and 50 (an update expression is capped at 4 KB).
+    #[tokio::test]
+    async fn a_split_update_changes_at_most_100_properties_a_write() {
+        let store = Store::default();
+        store
+            .add_vertex(&vertex("alice", "person", &[]))
+            .await
+            .unwrap();
+        let changes: BTreeMap<PropertyKey, Option<Value>> = (0..250)
+            .map(|i| (key(&format!("p{i:03}")), Some(Value::Int(1))))
+            .collect();
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let update = |w: VertexUpdate| {
+            sizes.borrow_mut().push(w.changes.len());
+            store.update_vertex(w)
+        };
+        let none = Indexes::new();
+
+        update_vertex_split(
+            &v("alice"),
+            &changes,
+            &none,
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sizes.into_inner(), [100, 100, 50]);
+        assert_eq!(store.vertex("alice").await.unwrap().properties.len(), 250);
     }
 
     /// Given alice named Al, with name both-indexed, when her name is removed, then her vertex

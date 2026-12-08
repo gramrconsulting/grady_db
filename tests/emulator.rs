@@ -13,7 +13,7 @@ use aws_sdk_dynamodb::types::{AttributeValue, PutRequest, WriteRequest};
 use futures_util::{StreamExt, stream};
 use grady_db::domain::{
     Direction, Edge, EdgeWithProperties, Float, IndexKind, Indexes, Label, Order, Parent,
-    Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId,
+    Predicate, Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId, Writes,
 };
 use grady_db::dynamodb::{
     self, delete_edge, delete_vertex as db_delete_vertex, get_edges, get_vertex as db_get_vertex,
@@ -645,6 +645,51 @@ async fn update(
 
 /// Given alice (age 42, name Al, nick A) knows bob in DynamoDB, with age range-indexed, name
 /// both and nick equality, when she becomes 50 and Alice and loses her nick, then index
+/// Given a handle that splits writes, when alice is added with 120 both-indexed properties
+/// (240 index items), all set to 2 along with 150 unindexed ones, and deleted, then DynamoDB
+/// takes each part: the indexes find her by the new values only, then not at all.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn split_writes_go_past_one_transaction_in_dynamodb() {
+    let (client, table) = shared_table("split-writes").await;
+    let names: Vec<String> = (0..120).map(|i| ns(&format!("k{i:03}"))).collect();
+    let indexes: Indexes = names
+        .iter()
+        .map(|k| (PropertyKey::parse(k).unwrap(), IndexKind::Both))
+        .collect();
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .indexes(indexes)
+        .writes(Writes::Split)
+        .build();
+    let alice = ns("alice");
+    let ones = names.iter().map(|k| (k.clone(), Value::Int(1)));
+    unthrottled(async || g.add_vertex(alice.as_str(), "person", ones.clone()).await)
+        .await
+        .unwrap();
+    let extra = (0..150).map(|i| (ns(&format!("p{i:03}")), Some(Value::Int(1))));
+    let changes: Vec<(String, Option<Value>)> = (names.iter())
+        .map(|k| (k.clone(), Some(Value::Int(2))))
+        .chain(extra)
+        .collect();
+    unthrottled(async || g.update_vertex(alice.as_str(), changes.clone()).await)
+        .await
+        .unwrap();
+
+    let last = names.last().unwrap().as_str();
+    let found = async |n: i64| g.v_has(last, n).ids().await.unwrap();
+    assert_eq!(found(1).await, vec![]);
+    assert_eq!(found(2).await, vec![v("alice")]);
+    let stored = g.get_vertex(alice.as_str()).await.unwrap().unwrap();
+    assert_eq!(stored.properties.len(), 270);
+
+    unthrottled(async || g.delete_vertex(alice.as_str()).await)
+        .await
+        .unwrap();
+    assert_eq!(found(2).await, vec![]);
+    assert_eq!(g.v_has_where(last, gte(0)).ids().await.unwrap(), vec![]);
+}
+
 /// Given alice in DynamoDB with 120 properties and no index, when all are declared
 /// both-indexed and she is re-indexed, then the last key finds her (240 items in three
 /// updates that change no property); re-indexed with none declared, it no longer does.
