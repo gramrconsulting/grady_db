@@ -28,7 +28,7 @@ use grady_db::keys::{
 };
 use grady_db::logic::{
     GraphError, StoreError, add_edge_indexed, add_vertex, delete_vertex, edges, get_vertex,
-    remove_edge_indexed, update_edge, update_vertex,
+    reindex_vertex, remove_edge_indexed, update_edge, update_vertex,
 };
 use grady_db::traversal::{self, Element, Labels, Repeat, Traversal, ids, vertices};
 
@@ -645,6 +645,35 @@ async fn update(
 
 /// Given alice (age 42, name Al, nick A) knows bob in DynamoDB, with age range-indexed, name
 /// both and nick equality, when she becomes 50 and Alice and loses her nick, then index
+/// Given alice in DynamoDB with 120 properties and no index, when all are declared
+/// both-indexed and she is re-indexed, then the last key finds her (240 items in three
+/// updates that change no property); re-indexed with none declared, it no longer does.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_reindex_backfills_and_drops_index_items_in_dynamodb() {
+    let (client, table) = shared_table("reindex-vertex").await;
+    let names: Vec<String> = (0..120).map(|i| format!("k{i:03}")).collect();
+    let props: Vec<(&str, Value)> = names.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+    let alice = vertex("alice", "person", &props);
+    let none = Indexes::new();
+    unthrottled(async || add_vertex(&alice, &none, |w| put_vertex(&client, &table, w)).await)
+        .await
+        .unwrap();
+    let indexes: Indexes = names.iter().map(|k| (key(k), IndexKind::Both)).collect();
+    let reindex = async |indexes: &Indexes| {
+        let get = |k| db_get_vertex(&client, &table, k, Read::Strong);
+        let update = |w| db_update_vertex(&client, &table, w);
+        unthrottled(async || reindex_vertex(&v("alice"), indexes, get, update).await).await
+    };
+    let last = || Traversal::v_has(&indexes, key("k119"), Value::Int(1)).unwrap();
+
+    reindex(&indexes).await.unwrap();
+    assert_eq!(run_ids(&client, &table, &last()).await, vec![v("alice")]);
+
+    reindex(&none).await.unwrap();
+    assert_eq!(run_ids(&client, &table, &last()).await, vec![]);
+}
+
 /// starts find her by the new values only, and her edge count and revision are kept apart.
 #[tokio::test]
 #[ignore = "needs the AWS Emulator: run emulator/test.sh"]

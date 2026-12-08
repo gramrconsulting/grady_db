@@ -378,6 +378,72 @@ where
     delete_vertex_fn().await
 }
 
+/// Rewrites the value index items of vertex `id` to what `indexes` asks for now: the backfill
+/// after a key is declared, and the repair of a write that stopped halfway. Reads the vertex
+/// strongly with `get_vertex_fn`, then for each of its properties puts the items the
+/// declaration asks for and deletes the other items its value could have, in updates of at most
+/// 99 items that change no property (`update_vertex_fn`, as in [`update_vertex`]), one after
+/// another, each on the revision the one before left. Not atomic, but every step leaves only
+/// items the vertex's values explain; a [`GraphError::Conflict`] means another writer changed
+/// the vertex meanwhile: call again.
+///
+/// Deleting an item that is not there costs a write as well. Items for values the vertex no
+/// longer holds (changed while their key was not declared) are not found, so they stay.
+pub async fn reindex_vertex<G, GF, W, WF>(
+    id: &VertexId,
+    indexes: &Indexes,
+    get_vertex_fn: G,
+    update_vertex_fn: W,
+) -> Result<(), GraphError>
+where
+    G: FnOnce(Key) -> GF,
+    GF: Future<Output = Result<Option<Record>, StoreError>>,
+    W: Fn(VertexUpdate) -> WF,
+    WF: Future<Output = Result<(), StoreError>>,
+{
+    let key = vertex_key(id);
+    let Some(record) = get_vertex_fn(key.clone()).await.map_err(storage)? else {
+        return Err(GraphError::VertexMissing(id.clone()));
+    };
+    let (revision, born) = (record.revision, record.born.clone());
+    let vertex = parse_vertex(id, record)?;
+    let (mut put, mut delete) = (BTreeSet::new(), BTreeSet::new());
+    for (k, value) in &vertex.properties {
+        check_range_text(indexes, k, value)?;
+        put.extend(index_items(indexes, id, k, value));
+        delete.extend(
+            index_key(k, value, id)
+                .into_iter()
+                .chain(range_key(k, value, id)),
+        );
+    }
+    let delete: Vec<Key> = delete.difference(&put).cloned().collect();
+    let items: Vec<(Key, bool)> = (delete.into_iter().map(|k| (k, false)))
+        .chain(put.into_iter().map(|k| (k, true)))
+        .collect();
+    for (i, chunk) in items.chunks(REINDEX_CHUNK).enumerate() {
+        let pick = |kept: bool| {
+            (chunk.iter())
+                .filter(move |(_, p)| *p == kept)
+                .map(|(k, _)| k.clone())
+        };
+        let write = VertexUpdate {
+            key: key.clone(),
+            revision: revision + i as u64,
+            born: born.clone(),
+            changes: BTreeMap::new(),
+            delete: pick(false).collect(),
+            put: pick(true).collect(),
+            membership: Vec::new(),
+        };
+        update_vertex_fn(write).await.map_err(|e| match e {
+            StoreError::Missing(_) => GraphError::VertexMissing(id.clone()),
+            e => storage(e),
+        })?;
+    }
+    Ok(())
+}
+
 /// The vertex with `id`, if there is one.
 pub async fn get_vertex<F, Fut>(
     id: &VertexId,
@@ -2352,6 +2418,117 @@ mod tests {
         );
         let expected = vertex("alice", "person", &changes.map(|(k, v)| (k, v.unwrap())));
         assert_eq!(store.vertex("alice").await, Some(expected));
+    }
+
+    /// Given alice (name Al, age 42) added with no index declared, when name is declared
+    /// equality-indexed and age range-indexed and she is re-indexed, then both indexes find her.
+    #[tokio::test]
+    async fn a_reindex_backfills_a_newly_declared_index() {
+        let store = Store::default();
+        let alice = vertex(
+            "alice",
+            "person",
+            &[("age", Value::Int(42)), ("name", Value::Str("Al".into()))],
+        );
+        store.add_vertex(&alice).await.unwrap();
+        let indexes = declare(&[("name", IndexKind::Equality), ("age", IndexKind::Range)]);
+
+        let update = |w| store.update_vertex(w);
+        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
+            .await
+            .unwrap();
+
+        let named = Traversal::v_has(&indexes, key("name"), Value::Str("Al".into()));
+        let aged = Traversal::v_has_where(&indexes, key("age"), Predicate::Gte(Value::Int(40)));
+        assert_eq!(store.found(named).await, [v("alice")]);
+        assert_eq!(store.found(aged).await, [v("alice")]);
+    }
+
+    /// Given alice indexed by name (both kinds), when name is no longer declared and she is
+    /// re-indexed, then neither index item is left.
+    #[tokio::test]
+    async fn a_reindex_removes_the_items_of_a_dropped_declaration() {
+        let store = Store::default();
+        let both = declare(&[("name", IndexKind::Both)]);
+        let alice = vertex("alice", "person", &[("name", Value::Str("Al".into()))]);
+        store.add_declared(&alice, &both).await.unwrap();
+
+        let update = |w| store.update_vertex(w);
+        reindex_vertex(
+            &v("alice"),
+            &Indexes::new(),
+            |k| store.get_vertex(k),
+            update,
+        )
+        .await
+        .unwrap();
+
+        let named = Traversal::v_has(&both, key("name"), Value::Str("Al".into()));
+        let ranged =
+            Traversal::v_has_where(&both, key("name"), Predicate::Gte(Value::Str("A".into())));
+        assert_eq!(store.found(named).await, []);
+        assert_eq!(store.found(ranged).await, []);
+    }
+
+    /// Given alice with 120 properties and no index, when all 120 are declared both-indexed
+    /// and she is re-indexed, then her 240 items go in three updates of 99, 99 and 42, and the
+    /// last key is found.
+    #[tokio::test]
+    async fn a_reindex_writes_in_chunks_of_99_items() {
+        let store = Store::default();
+        let keys: Vec<String> = (0..120).map(|i| format!("k{i:03}")).collect();
+        let props: Vec<(&str, Value)> = keys.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+        store
+            .add_vertex(&vertex("alice", "person", &props))
+            .await
+            .unwrap();
+        let indexes: Indexes = keys.iter().map(|k| (key(k), IndexKind::Both)).collect();
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let update = |w: VertexUpdate| {
+            sizes.borrow_mut().push(w.delete.len() + w.put.len());
+            store.update_vertex(w)
+        };
+
+        reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update)
+            .await
+            .unwrap();
+
+        assert_eq!(sizes.into_inner(), [99, 99, 42]);
+        let last = Traversal::v_has(&indexes, key("k119"), Value::Int(1));
+        assert_eq!(store.found(last).await, [v("alice")]);
+    }
+
+    /// Given alice with 120 both-declared properties, when another writer changes her between
+    /// the first and the second update of a re-index, then it stops with `Conflict`.
+    #[tokio::test]
+    async fn a_reindex_stops_when_the_vertex_changes_meanwhile() {
+        let store = Store::default();
+        let keys: Vec<String> = (0..120).map(|i| format!("k{i:03}")).collect();
+        let props: Vec<(&str, Value)> = keys.iter().map(|k| (k.as_str(), Value::Int(1))).collect();
+        store
+            .add_vertex(&vertex("alice", "person", &props))
+            .await
+            .unwrap();
+        let indexes: Indexes = keys.iter().map(|k| (key(k), IndexKind::Both)).collect();
+        let calls = std::cell::Cell::new(0);
+        let update = |w: VertexUpdate| {
+            calls.set(calls.get() + 1);
+            let (store, second) = (&store, calls.get() == 2);
+            async move {
+                if second {
+                    let changed = [("other", Some(Value::Int(2)))];
+                    store
+                        .update("alice", &changed, &Indexes::new())
+                        .await
+                        .unwrap();
+                }
+                store.update_vertex(w).await
+            }
+        };
+
+        let got = reindex_vertex(&v("alice"), &indexes, |k| store.get_vertex(k), update).await;
+
+        assert_eq!(got, Err(GraphError::Conflict));
     }
 
     /// Given alice named Al, with name both-indexed, when her name is removed, then her vertex

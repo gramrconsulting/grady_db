@@ -327,6 +327,18 @@ impl Graph {
         logic::delete_vertex_cascade(&id, &self.trees, edges, remove, delete).await
     }
 
+    /// Rewrites a vertex's value index items to the declared indexes, as
+    /// [`logic::reindex_vertex`]: the backfill after a key is declared. Not atomic: after an
+    /// error, call it again.
+    pub async fn reindex_vertex(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
+        let id = id.arg().map_err(GraphError::Invalid)?;
+        let (get, update) = (
+            |k| (self.storage.get_vertex)((k, Read::Strong)),
+            |w| (self.storage.update_vertex)(w),
+        );
+        logic::reindex_vertex(&id, &self.indexes, get, update).await
+    }
+
     /// Adds the edge (source, label, target), as [`logic::add_edge_indexed`] with the declared trees.
     pub async fn add_edge<K: Arg<PropertyKey>>(
         &self,

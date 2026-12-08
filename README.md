@@ -12,7 +12,7 @@
 | Start a traversal from ids, or from a declared property index (exact value, or a range on numbers and strings) | Scan all vertices (`V()`), start from edges (`E()`), or look up by an undeclared property or an edge property |
 | Hop, filter (`has`, predicates, `where_`, `not`), `union`, repeat up to a bound (`emit`, `until`, `visit_once`), `order` by one key, `limit`, `dedup`, paths, counts and group counts | Write query text; repeat without a bound or nested; sum, mean or max; order by several keys; `choose`, `coalesce`, `select`/`as`, side effects |
 | Declare hierarchies (trees): ancestors in one read, a whole subtree or the children with their properties in one query, edges of a subtree (`subtree_out_e`) | Move a subtree (only leaves attach and detach), or read a tree index strongly consistent (it is a GSI) |
-| Run the same code against an in-memory store, or pass your own storage closures | Index data written before its index or tree was declared: there is no backfill (except `reindex_out_edges` for the edge index) |
+| Run the same code against an in-memory store, or pass your own storage closures | Have a newly declared index or tree cover old data by itself: call `reindex_vertex` per vertex (value indexes) or `reindex_out_edges` (edge index); a tree edge added undeclared must be removed and added again |
 | Use one handle from many tasks at once (`Arc<Graph>`, no lock) | Expect it to suit write-heavy graphs: a property write to a vertex in a tree is written five times |
 | Run big traversals safely: each sends at most 16 DynamoDB requests at a time | Set a limit across all traversals together: 16 is per traversal, so 10 at once can send 160 |
 
@@ -246,7 +246,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- No backfill: a vertex written before a key was declared, or by a writer with another declaration, is not in the index, and a lookup cannot tell.
+- No automatic backfill: a vertex written before a key was declared, or by a writer with another declaration, is not in the index, and a lookup cannot tell. `g.reindex_vertex(id)` rewrites one vertex's index items to the handle's declaration: it puts the items it asks for and deletes the other items the vertex's values could have, in updates of 99 items, one after another. Run it over every vertex the declaration change concerns; you supply the ids, as there is no scan. Not atomic: on an error (`Conflict` if the vertex changed meanwhile) call it again.
 - Lists and maps are never indexed (`v_has` refuses them with `NotIndexable`); bools have no range index.
 - Text under a range-declared key may not contain NUL (`NulInRangeText`).
 
@@ -620,6 +620,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | `delete_vertex` | 1 strongly consistent read + 1 write (a transaction if the vertex has index items) |
 | `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach adds 1 UpdateItem per tree (the parent's count); an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges (a detach: other than the one removed) |
 | `update_edge` | 1 transaction, no read |
+| `reindex_vertex` | 1 strongly consistent read, then one transaction per 99 index items put or deleted (an absent item's delete is billed too) |
 | `delete_vertex_cascade` | 2 strongly consistent edge queries (out and in), then one `remove_edge` per edge, one after another, then `delete_vertex` |
 | `logic::edges` | 1 query (all pages) |
 
@@ -653,7 +654,7 @@ Write amplification:
 - **No subtree move.** Only leaves attach and detach in a declared tree.
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one partition head, and all children of one parent are each one partition. A popular value or a big hub can throttle.
 - **Not suited to write-heavy systems.** By design the three GSIs copy every attribute of a membership item, so a property write to a vertex in one tree is written five times (the vertex, its membership item, three index entries) and stored as often; each further tree adds four. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the trees: they are in no GSI.
-- **Declare before writing.** Indexes and trees cover only what was written while they were declared, and there is no backfill, except `Graph::reindex_out_edges` for the edge index. Pass the same declarations everywhere.
+- **Declare before writing.** Indexes and trees cover only what was written while they were declared. `Graph::reindex_vertex` backfills the value indexes and `Graph::reindex_out_edges` the edge index, one vertex per call; a tree edge written undeclared is removed and added again. Pass the same declarations everywhere.
 - **Numbers.** Integers and floats are separate types: predicates and indexes never match one against the other. A `Float` is stored as its 8 bytes (`B`) so every f64 round-trips exactly, so DynamoDB features that need a number cannot use it: a vector index, a numeric GSI sort key, a numeric condition or filter. Store such values as `Int` (a scaled integer where the scale does not matter, as for cosine distance).
 - **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. Tree reads through the path index cannot be made strongly consistent at all. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
 - **Edge index past 95 edges.** An attach or detach re-indexes up to 95 declared out-edges in its own transaction (fewer in a second tree); the rest follow in transactions of 99 afterwards, and until then keep their old index keys. A follow-up that cannot finish (throttling, a crash between the transactions) returns `ReindexIncomplete` or nothing at all; `Graph::reindex_out_edges(vertex)` repairs it.
