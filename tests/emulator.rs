@@ -495,7 +495,7 @@ async fn a_refused_pair_writes_neither_item() {
         sk: "O#x#y".into(),
     };
     let write = |put| EdgeWrite {
-        indexed: None,
+        indexed: Vec::new(),
         put,
         properties: BTreeMap::new(),
         degree: vec![],

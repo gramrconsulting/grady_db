@@ -80,8 +80,8 @@ pub struct EdgeIndexKeys {
 }
 
 /// Part of an [`EdgeWrite`] of a label a path index declares: the vertex `source` still has
-/// the path of the index keys it was `read` with (`None`: outside the tree), and the out-edge item carries
-/// `keys` (`None`: its source is outside the tree).
+/// the path of the index keys it was `read` with (`None`: outside the tree), and the edge item
+/// `item` carries `keys` (`None`: its source is outside the tree).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedEdge {
     pub source: Key,
@@ -90,6 +90,8 @@ pub struct IndexedEdge {
     pub read: Option<IndexKeys>,
     /// The source's ancestors as read, which must still hold: a path repeats across roots.
     pub ancestors: Vec<String>,
+    /// One of the two edge items written.
+    pub item: Key,
     pub keys: Option<EdgeIndexKeys>,
 }
 
@@ -173,8 +175,8 @@ pub struct EdgeWrite {
     pub properties: BTreeMap<String, Value>,
     pub degree: Vec<(Key, u64)>,
     pub attach: Vec<Attach>,
-    /// Set when the edge's label is indexed by its source's path.
-    pub indexed: Option<IndexedEdge>,
+    /// One per tree whose path index declares the edge's label.
+    pub indexed: Vec<IndexedEdge>,
 }
 
 /// Part of an edge write: `child` goes under `parent` in `tree`. The child still has no

@@ -300,7 +300,7 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
         }
-        if let Some(i) = &write.indexed {
+        for i in &write.indexed {
             let at = place(&items, &i.source, &i.tree);
             if at.path != i.read.as_ref().map(|k| k.path.clone()) || at.ancestors != i.ancestors {
                 return Err(StoreError::Conflict);
@@ -312,10 +312,11 @@ impl Memory {
         for (k, n) in write.degree {
             record(&mut items, &k).degree += n;
         }
-        let [out, into] = write.put;
-        let keys = write.indexed.and_then(|i| i.keys);
-        items.insert(out, Item::Edge(write.properties.clone(), keys));
-        items.insert(into, Item::Edge(write.properties, None));
+        for key in write.put {
+            let indexed = write.indexed.iter().find(|i| i.item == key);
+            let keys = indexed.and_then(|i| i.keys.clone());
+            items.insert(key, Item::Edge(write.properties.clone(), keys));
+        }
         // One revision step for the child however many path-indexed trees it moves in.
         let mut bumped = BTreeSet::new();
         for a in write.attach {

@@ -272,7 +272,7 @@ fn vertex_update(
     attach: &[Attach],
     detach: &[Detach],
     stay: &[Stay],
-    indexed: Option<&IndexedEdge>,
+    indexed: &[IndexedEdge],
 ) -> Result<TransactWriteItem, StoreError> {
     let (mut set, mut add, mut remove) = (Vec::new(), vec![format!("#{DEGREE} :n")], Vec::new());
     let mut conditions = vec!["attribute_exists(#pk)".to_owned()];
@@ -408,21 +408,22 @@ fn vertex_update(
         }
         names.insert(up, format!("{UP}{}", s.tree));
     }
-    // The source of an indexed edge still has the path it was read with.
-    if let Some(i) = indexed.filter(|i| i.source == *key) {
-        names.insert("#ep".into(), format!("{PTH}{}", i.tree));
+    // The source of an indexed edge still has the path it was read with, in each tree.
+    for (n, i) in indexed.iter().enumerate().filter(|(_, i)| i.source == *key) {
+        let (ep, eu) = (format!("#ep{n}"), format!("#eu{n}"));
+        names.insert(ep.clone(), format!("{PTH}{}", i.tree));
         match &i.read {
-            None => conditions.push("attribute_not_exists(#ep)".into()),
+            None => conditions.push(format!("attribute_not_exists({ep})")),
             Some(keys) => {
                 // A path repeats across roots; the ancestors pin the partition.
-                conditions.push("#ep = :ep AND #eu = :eu".into());
-                names.insert("#eu".into(), format!("{UP}{}", i.tree));
+                conditions.push(format!("{ep} = :ep{n} AND {eu} = :eu{n}"));
+                names.insert(eu, format!("{UP}{}", i.tree));
                 values.insert(
-                    ":ep".into(),
+                    format!(":ep{n}"),
                     AttributeValue::S(keys.path.as_str().to_owned()),
                 );
                 let up = AttributeValue::S(ancestor_list(&i.ancestors));
-                values.insert(":eu".into(), up);
+                values.insert(format!(":eu{n}"), up);
             }
         }
     }
@@ -485,15 +486,14 @@ pub async fn put_edge(client: &Client, table: &str, write: EdgeWrite) -> Result<
             &write.attach,
             &[],
             &[],
-            write.indexed.as_ref(),
+            &write.indexed,
         )?);
     }
-    let keys = write.indexed.as_ref().and_then(|i| i.keys.as_ref());
-    for (i, key) in write.put.iter().enumerate() {
+    for key in &write.put {
         let mut item = key_item(key.clone());
         item.extend(attributes(write.properties.clone()));
-        // Only the out-edge item, the first, is in the labels index.
-        if let Some(keys) = keys.filter(|_| i == 0) {
+        let indexed = write.indexed.iter().find(|i| i.item == *key);
+        if let Some(keys) = indexed.and_then(|i| i.keys.as_ref()) {
             item.insert(LABELS.into(), AttributeValue::S(keys.labels.clone()));
             item.insert(
                 PATH.into(),
@@ -681,7 +681,7 @@ pub async fn delete_edge(
             &[],
             detach,
             stay,
-            None,
+            &[],
         )?);
     }
     for key in (write.detach.iter()).map(|d| &d.membership.key) {

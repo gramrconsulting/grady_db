@@ -896,10 +896,9 @@ where
         true => Vec::new(),
         false => attaching(edge, &roles, &read, &query_edges_fn, &next_ordinal_fn).await?,
     };
-    let indexed = match declaring {
-        Some((tree, declared)) => Some(indexed_edge(tree, declared, edge, &read, &attach)?),
-        None => None,
-    };
+    let indexed = (declaring.into_iter())
+        .map(|(tree, declared)| indexed_edge(tree, declared, edge, &read, &attach))
+        .collect::<Result<_, _>>()?;
     // The two edge items and two vertex updates, plus the
     // membership item; the child's out-edges given keys fill the rest, and those beyond follow.
     let operations = 4 + attach.len();
@@ -1118,6 +1117,7 @@ fn indexed_edge(
         tree: tree.as_str().to_owned(),
         read,
         ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
+        item: edge_key(Direction::Out, edge),
     })
 }
 
