@@ -2577,6 +2577,83 @@ fn two_trees(client: &Client, table: &str, org_edge: &str) -> Graph {
         .build()
 }
 
+/// Given trees org (a has b) and zones (z covers b) in DynamoDB, both declaring weight edges,
+/// and b weight m (share 1)
+/// When the share becomes 2, then b is detached from zones
+/// Then org reads the edge from the out-edge item and zones from the in-edge item, each at b's
+/// path there (11) with the new share, and zones loses it with the detach while org keeps it.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn two_trees_index_one_edge_label_in_dynamodb() {
+    let (client, table) = shared_table("two-trees-one-label").await;
+    let declared = |edges: &str| Tree {
+        edges: Labels::from(Label::parse(edges).unwrap()),
+        parent: Parent::Source,
+        partition_depth: 0,
+        edge_labels: Labels::from(Label::parse("weight").unwrap()),
+    };
+    let trees = Trees::parse([
+        (TreeName::parse("org").unwrap(), declared("has")),
+        (TreeName::parse("zones").unwrap(), declared("covers")),
+    ])
+    .unwrap();
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .trees(trees)
+        .build();
+    let none = [] as [(&str, Value); 0];
+    for id in ["a", "b", "z", "m"] {
+        unthrottled(async || g.add_vertex(ns(id), "node", none.clone()).await)
+            .await
+            .unwrap();
+    }
+    for (source, label, target) in [("a", "has", "b"), ("z", "covers", "b")] {
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    unthrottled(async || {
+        g.add_edge(ns("b"), "weight", ns("m"), [("share", Value::from(1))])
+            .await
+    })
+    .await
+    .unwrap();
+    unthrottled(async || {
+        g.update_edge(
+            ns("b"),
+            "weight",
+            ns("m"),
+            [("share", Some(Value::from(2)))],
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    let from = async |id: &str, tree: &str| {
+        let found = g.v_unchecked([ns(id)]).subtree_out_e(tree, "weight");
+        (found.edges_with_paths().await.unwrap().into_iter())
+            .map(|(e, path)| {
+                let share = e.properties.values().next().cloned();
+                (e.edge.source, share, path.map(|p| p.as_str().to_owned()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let placed = vec![(v("b"), Some(Value::from(2)), Some("11".to_owned()))];
+
+    // A GSI lags its table on real DynamoDB.
+    assert_eventually(async || from("a", "org").await, placed.clone()).await;
+    assert_eventually(async || from("z", "zones").await, placed.clone()).await;
+
+    unthrottled(async || g.remove_edge(ns("z"), "covers", ns("b")).await)
+        .await
+        .unwrap();
+    assert_eventually(async || from("z", "zones").await, vec![]).await;
+    assert_eventually(async || from("a", "org").await, placed).await;
+}
+
 /// Given two path-indexed trees on the same GSIs in DynamoDB: org (r has a, r has b, a has m)
 /// and site (m in h, b in h), m and b in both, m with a weight and a feeds edge to x
 /// When m's name is updated, then m is detached from site

@@ -25,9 +25,9 @@ use crate::domain::{
 };
 use crate::keys::{
     EdgeItem, IndexItem, IndexQuery, Key, KeyRange, Record, TreeIndex, TreePath,
-    children_partition, children_prefix, edge_key, edge_label_prefix, edge_partition, edge_prefix,
-    index_prefix, label_partition, range_of, subtree_partition, vertex_from_index_key,
-    vertex_from_membership_key, vertex_from_range_key,
+    children_partition, children_prefix, edge_item_direction, edge_key, edge_label_prefix,
+    edge_partition, edge_prefix, index_prefix, label_partition, range_of, subtree_partition,
+    vertex_from_index_key, vertex_from_membership_key, vertex_from_range_key,
 };
 use crate::logic::{self, Ancestry, GraphError, StoreError, get_vertices, storage};
 
@@ -1447,7 +1447,8 @@ where
                 key: item.key,
                 properties: item.properties,
             };
-            let edge = logic::edge_with_properties(Direction::Out, stored)?;
+            // A second tree declaring the label indexes the in-edge item.
+            let edge = logic::edge_with_properties(edge_item_direction(&stored.key), stored)?;
             let paths = cache.paths.entry(edge.edge.source.clone()).or_default();
             paths.insert(tree.clone(), item.path);
             edges.push(edge);
@@ -2377,9 +2378,10 @@ where
     let (found, cache) = stores.run(traversal, query_range_fn, false).await?;
     Ok((found.edges().into_iter())
         .map(|((edge, _), _)| {
-            let tree = traversal.trees.of_edge_label(&edge.edge.label);
+            // The path in the first tree declaring the label that placed the source.
             let paths = cache.paths.get(&edge.edge.source);
-            let path = tree.and_then(|(name, _)| paths?.get(name)).cloned();
+            let mut trees = traversal.trees.of_edge_label(&edge.edge.label);
+            let path = trees.find_map(|(name, _)| paths?.get(name)).cloned();
             (edge, path)
         })
         .collect())

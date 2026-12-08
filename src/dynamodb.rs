@@ -744,7 +744,7 @@ pub async fn reindex_edges(
     })
 }
 
-/// Sets an existing out-edge item's keys in the labels index (`Some`) or removes them.
+/// Sets an existing edge item's keys in the labels index (`Some`) or removes them.
 fn edge_reindex(
     table: &str,
     key: &Key,
@@ -794,7 +794,7 @@ pub async fn query_prefix(
 }
 
 /// Every vertex a tree index holds in the partition whose sort key starts with the prefix, with
-/// its label, properties and path, or for `TreeIndex::Edges` every out-edge item with its
+/// its label, properties and path, or for `TreeIndex::Edges` every edge item with its
 /// properties and its source's path, across all pages. A GSI read: eventually consistent only.
 /// The table needs the GSIs `subtree` (`sbtr`, `tpth`), `labels` (`lblx`, `tpth`) and
 /// `children` (`prnt`, `chld`), each projecting every attribute.

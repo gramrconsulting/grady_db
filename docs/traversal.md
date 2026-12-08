@@ -122,7 +122,7 @@ All terminals are `async` methods on the traversal, with no storage argument (th
 | `ids` | vertex | `Vec<VertexId>` | none |
 | `vertices` | vertex | `Vec<Vertex>` | batch read of vertices not yet cached; missing ones dropped |
 | `edges` | edge | `Vec<EdgeWithProperties>` | none |
-| `edges_with_paths` | edge | `Vec<(EdgeWithProperties, Option<TreePath>)>`: each edge with its source's path in the tree whose `edge_labels` declares the edge's label, where the run learnt it (from `subtree_out_e` or a read of the source), else `None` | none |
+| `edges_with_paths` | edge | `Vec<(EdgeWithProperties, Option<TreePath>)>`: each edge with its source's path in the first tree by name whose `edge_labels` declares the edge's label and that placed the source, where the run learnt it (from `subtree_out_e` or a read of the source), else `None` | none |
 | `paths` | both | `Vec<Vec<Element>>` | none |
 | `count` | both | `usize` | none |
 | `values(key)` | both | `Vec<Value>` of elements that have the key | vertices: batch read |

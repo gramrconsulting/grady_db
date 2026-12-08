@@ -31,7 +31,7 @@ pub struct Memory(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Item {
     Vertex(Record),
-    /// Its properties, and on an out-edge item of a declared label its keys in the labels index.
+    /// Its properties, and on the edge item a declaring tree indexes its keys in the labels index.
     Edge(BTreeMap<String, Value>, Option<EdgeIndexKeys>),
     Index,
     /// A vertex's place in the path-indexed tree, with copies of its label and properties.

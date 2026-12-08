@@ -886,18 +886,28 @@ where
     if let Some((tree, ..)) = roles.first().filter(|_| edge.source == edge.target) {
         return Err(GraphError::TreeLoop((*tree).clone(), edge.source.clone()));
     }
-    let declaring = trees.of_edge_label(&edge.label);
-    let read = match (roles.is_empty(), declaring.is_some()) {
+    let declaring: Vec<_> = trees.of_edge_label(&edge.label).collect();
+    let read = match (roles.is_empty(), !declaring.is_empty()) {
         (true, false) => HashMap::new(),
         // Outside any tree only the source's place is needed.
         (source_only, _) => read_ends(edge, source_only, get_vertices_fn).await?,
     };
     let mut attach = match roles.is_empty() {
         true => Vec::new(),
-        false => attaching(edge, &roles, &read, &query_edges_fn, &next_ordinal_fn).await?,
+        false => {
+            attaching(
+                edge,
+                &roles,
+                trees,
+                &read,
+                &query_edges_fn,
+                &next_ordinal_fn,
+            )
+            .await?
+        }
     };
     let indexed = (declaring.into_iter())
-        .map(|(tree, declared)| indexed_edge(tree, declared, edge, &read, &attach))
+        .map(|(tree, declared)| indexed_edge(tree, declared, trees, edge, &read, &attach))
         .collect::<Result<_, _>>()?;
     // The two edge items and two vertex updates, plus the
     // membership item; the child's out-edges given keys fill the rest, and those beyond follow.
@@ -973,7 +983,7 @@ where
     let roles = tree_roles(edge, trees);
     let (mut detach, stay) = match roles.is_empty() {
         true => (Vec::new(), Vec::new()),
-        false => detaching(edge, &roles, get_vertices_fn, &query_edges_fn).await?,
+        false => detaching(edge, &roles, trees, get_vertices_fn, &query_edges_fn).await?,
     };
     // As in an attach.
     let operations = 4 + detach.len();
@@ -1100,6 +1110,7 @@ where
 fn indexed_edge(
     tree: &TreeName,
     declared: &Tree,
+    trees: &Trees,
     edge: &Edge,
     read: &HashMap<Key, Record>,
     attach: &[Attach],
@@ -1117,7 +1128,7 @@ fn indexed_edge(
         tree: tree.as_str().to_owned(),
         read,
         ancestors: ancestors.iter().map(|a| a.as_str().to_owned()).collect(),
-        item: edge_key(Direction::Out, edge),
+        item: edge_key(trees.edge_item(tree, &edge.label), edge),
     })
 }
 
@@ -1177,6 +1188,7 @@ fn edge_index_keys(keys: &IndexKeys, edge: &Edge) -> Result<EdgeIndexKeys, Graph
 async fn attaching<E, EF, O, OF>(
     edge: &Edge,
     roles: &[Role<'_>],
+    trees: &Trees,
     read: &HashMap<Key, Record>,
     query_edges_fn: &E,
     next_ordinal_fn: &O,
@@ -1264,7 +1276,7 @@ where
             child,
             ordinal,
         )?;
-        let reindex = with_keys(found, Some(&indexed.keys))?;
+        let reindex = with_keys(found, Some(&indexed.keys), tree, trees)?;
         attach.push(Attach {
             tree: tree.as_str().to_owned(),
             parent: vertex_key(parent),
@@ -1335,29 +1347,37 @@ where
     Ok(Some((record.degree, edges)))
 }
 
-/// What [`reindexing`] `found`, each edge with the keys it gets from the child's `keys`
-/// (`None`: it loses them).
+/// What [`reindexing`] `found`, each edge with the keys it gets in `tree` from the child's
+/// `keys` (`None`: it loses them).
 fn with_keys(
     found: Option<(u64, Vec<(Key, Edge)>)>,
     keys: Option<&IndexKeys>,
+    tree: &TreeName,
+    trees: &Trees,
 ) -> Result<Option<Reindex>, GraphError> {
     found
         .map(|(degree, edges)| {
             Ok(Reindex {
                 degree,
-                edges: keyed(edges, keys)?,
+                edges: keyed(edges, keys, tree, trees)?,
             })
         })
         .transpose()
 }
 
-/// Each edge with the keys it gets from its source's `keys` (`None`: it loses them).
+/// Each edge's item in `tree`'s labels index with the keys it gets from its source's `keys`
+/// (`None`: it loses them).
 fn keyed(
     edges: Vec<(Key, Edge)>,
     keys: Option<&IndexKeys>,
+    tree: &TreeName,
+    trees: &Trees,
 ) -> Result<Vec<(Key, Option<EdgeIndexKeys>)>, GraphError> {
     (edges.into_iter())
-        .map(|(key, edge)| Ok((key, keys.map(|k| edge_index_keys(k, &edge)).transpose()?)))
+        .map(|(_, edge)| {
+            let item = edge_key(trees.edge_item(tree, &edge.label), &edge);
+            Ok((item, keys.map(|k| edge_index_keys(k, &edge)).transpose()?))
+        })
         .collect()
 }
 
@@ -1395,7 +1415,7 @@ where
 pub async fn reindex_out_edges<G, GF, E, EF, R, RF>(
     vertex: &VertexId,
     tree: &TreeName,
-    declared: &Tree,
+    trees: &Trees,
     get_vertex_fn: G,
     query_edges_fn: E,
     reindex_edges_fn: R,
@@ -1409,16 +1429,16 @@ where
     RF: Future<Output = Result<(), StoreError>>,
 {
     // No label declared: no edge carries keys in this tree, so nothing is read.
-    if declared.edge_labels.is_none() {
+    let Some(declared) = trees.get(tree).filter(|d| !d.edge_labels.is_none()) else {
         return Ok(());
-    }
+    };
     let source = vertex_key(vertex);
     let record = get_vertex_fn(source.clone()).await.map_err(storage)?;
     let record = record.ok_or_else(|| GraphError::VertexMissing(vertex.clone()))?;
     let keys = index_keys(tree, declared, vertex, &record)?;
     let labels = &declared.edge_labels;
     let found = reindexing(labels, vertex, &record, None, 0, &query_edges_fn).await?;
-    let found = with_keys(found, keys.as_ref())?;
+    let found = with_keys(found, keys.as_ref(), tree, trees)?;
     let ancestors = ancestors_in(vertex, &record, tree)?;
     let write = EdgeReindex {
         source,
@@ -1508,7 +1528,8 @@ where
     let mut failed = None;
     for write in later {
         // Each write re-indexes its source in the tree that made it.
-        let Some((_, declared)) = trees.iter().find(|(name, _)| name.as_str() == write.tree) else {
+        let Some((tree, declared)) = trees.iter().find(|(name, _)| name.as_str() == write.tree)
+        else {
             continue;
         };
         let source = vertex_key(&edge.source) == write.source;
@@ -1517,7 +1538,7 @@ where
             let keys = write.keys.as_ref();
             let labels = &declared.edge_labels;
             let edges = declared_out_edges(labels, child, None, query_edges_fn).await?;
-            let edges = keyed(edges, keys)?;
+            let edges = keyed(edges, keys, tree, trees)?;
             let all = write.with(edges);
             settled(in_chunks(&all, reindex_edges_fn).await)
         };
@@ -1546,6 +1567,7 @@ fn settled(result: Result<bool, StoreError>) -> Result<(), GraphError> {
 async fn detaching<G, GF, E, EF>(
     edge: &Edge,
     roles: &[Role<'_>],
+    trees: &Trees,
     get_vertices_fn: G,
     query_edges_fn: &E,
 ) -> Result<(Vec<Detach>, Vec<Stay>), GraphError>
@@ -1619,7 +1641,8 @@ where
     }
     // Each tree's edge query at once.
     for (detach, found) in detach.iter_mut().zip(try_join_all(queries).await?) {
-        detach.reindex = with_keys(found, None)?;
+        let tree = TreeName::parse(&detach.tree).map_err(|_| GraphError::Conflict)?;
+        detach.reindex = with_keys(found, None, &tree, trees)?;
     }
     Ok((detach, stay))
 }
@@ -3655,7 +3678,9 @@ mod tests {
         let edges = |_| -> Ready<Result<Vec<EdgeItem>, StoreError>> { unreachable!("no query") };
         let reindex = |_| -> Ready<Result<(), StoreError>> { unreachable!("no write") };
 
-        let done = reindex_out_edges(&v("a"), &org(), &declared, get, edges, reindex).await;
+        let trees = Trees::parse([(org(), declared)]).unwrap();
+
+        let done = reindex_out_edges(&v("a"), &org(), &trees, get, edges, reindex).await;
 
         assert_eq!(done, Ok(()));
     }

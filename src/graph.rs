@@ -423,13 +423,13 @@ impl Graph {
     /// cancel each other. A tree without edge labels indexes no edge, so it is skipped unread.
     pub async fn reindex_out_edges(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
         let id = id.arg().map_err(GraphError::Invalid)?;
-        for (tree, declared) in self.trees.iter() {
+        for (tree, _) in self.trees.iter() {
             let (get, edges, reindex) = (
                 |k| (self.storage.get_vertex)((k, Read::Strong)),
                 |k| (self.storage.query_edges)((k, Read::Strong)),
                 |w| (self.storage.reindex_edges)(w),
             );
-            logic::reindex_out_edges(&id, tree, declared, get, edges, reindex).await?;
+            logic::reindex_out_edges(&id, tree, &self.trees, get, edges, reindex).await?;
         }
         Ok(())
     }
@@ -2673,6 +2673,63 @@ mod tests {
         g
     }
 
+    /// Given trees org (a has b) and zones (z covers b) that both declare weight edges, and b
+    /// weight m added while b is in org only
+    /// When b is attached in zones, detached there, and the edge removed
+    /// Then each tree's subtree of weight edges holds b weight m (with its share) exactly while
+    /// b is placed in that tree, at b's path there (1 in both).
+    #[tokio::test]
+    async fn two_trees_index_one_edge_label() {
+        let declared = |edges: &str| Tree {
+            edges: Labels::from(Label::parse(edges).unwrap()),
+            parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::from(Label::parse("weight").unwrap()),
+        };
+        let trees = [
+            (tree("org"), declared("has")),
+            (tree("zones"), declared("covers")),
+        ];
+        let g = Graph::builder()
+            .storage(Memory::new().storage())
+            .trees(Trees::parse(trees).unwrap())
+            .build();
+        for id in ["a", "b", "z", "m"] {
+            g.add_vertex(id, "node", [] as [(&str, Value); 0])
+                .await
+                .unwrap();
+        }
+        let none = [] as [(&str, Value); 0];
+        g.add_edge("a", "has", "b", none.clone()).await.unwrap();
+        g.add_edge("b", "weight", "m", share(1)).await.unwrap();
+        let weights = async |start: &str, tree: &str| {
+            let found = g.v([start]).subtree_out_e(tree, "weight");
+            let found = found.edges_with_paths().await.unwrap();
+            let shares = found
+                .iter()
+                .map(|(e, _)| e.properties.len())
+                .collect::<Vec<_>>();
+            (sourced(found), shares)
+        };
+        let placed = (vec![at("b", "m", &path(&[1]))], vec![2]);
+        let unplaced = (vec![], vec![]);
+        assert_eq!(weights("a", "org").await, placed);
+        assert_eq!(weights("z", "zones").await, unplaced);
+
+        g.add_edge("z", "covers", "b", none.clone()).await.unwrap();
+        assert_eq!(weights("a", "org").await, placed);
+        assert_eq!(weights("z", "zones").await, placed);
+
+        g.remove_edge("z", "covers", "b").await.unwrap();
+        assert_eq!(weights("a", "org").await, placed);
+        assert_eq!(weights("z", "zones").await, unplaced);
+
+        g.add_edge("z", "covers", "b", none).await.unwrap();
+        g.remove_edge("b", "weight", "m").await.unwrap();
+        assert_eq!(weights("a", "org").await, unplaced);
+        assert_eq!(weights("z", "zones").await, unplaced);
+    }
+
     /// The properties of the i-th weight edge: share i / 4 and a split map.
     fn share(i: usize) -> [(&'static str, Value); 2] {
         let float = |f: f64| Value::Float(Float::parse(f).unwrap());
@@ -3572,7 +3629,7 @@ mod tests {
         let late = logic::reindex_out_edges(
             &v("x"),
             &tree("org"),
-            g.trees.get(&tree("org")).unwrap(),
+            &g.trees,
             |_| std::future::ready(Ok(stale)),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.reindex_edges)(w),
@@ -3616,7 +3673,7 @@ mod tests {
         let reindexed = logic::reindex_out_edges(
             &v("c"),
             &tree("org"),
-            g.trees.get(&tree("org")).unwrap(),
+            &g.trees,
             |_| std::future::ready(Ok(Some(stale))),
             |k| (g.storage.query_edges)((k, Read::Strong)),
             |w| (g.storage.reindex_edges)(w),

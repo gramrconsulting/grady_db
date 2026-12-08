@@ -96,8 +96,8 @@ pub struct IndexedEdge {
 }
 
 /// Part of an [`Attach`] or [`Detach`] in the path-indexed tree whose index declares edge
-/// labels: the child still counts `degree` edge items as read, and each of its out-edge items
-/// of those labels in `edges` still exists and gets its keys in the labels index (`Some`) or
+/// labels: the child still counts `degree` edge items as read, and each item of its out-edges
+/// of those labels in `edges` (the one the tree indexes) still exists and gets its keys in the labels index (`Some`) or
 /// loses them (`None`). Only the edges that fit in the transaction; the rest follow as
 /// [`EdgeReindex`] writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,7 +108,7 @@ pub struct Reindex {
 
 /// One atomic write after an attach or detach, for out-edges its transaction had no room for:
 /// the vertex `source` still has the path of `keys` in `tree` (`None`: no path there),
-/// and each out-edge item in `edges` exists and gets its keys in the labels index (`Some`) or
+/// and each edge item in `edges` exists and gets its keys in the labels index (`Some`) or
 /// loses them (`None`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeReindex {
@@ -593,6 +593,15 @@ pub fn edge_label_prefix(direction: Direction, vertex: &VertexId, prefix: &Label
     }
 }
 
+/// Which of an edge's two items `key` names, if it names one: the in-edge item's sort key is
+/// tagged `I`.
+pub fn edge_item_direction(key: &Key) -> Direction {
+    match key.sk.starts_with(&format!("{}{SEP}", tag(Direction::In))) {
+        true => Direction::In,
+        false => Direction::Out,
+    }
+}
+
 /// The edge an item key stands for; `None` if the key is not an edge key of `direction`.
 pub fn edge_from_key(direction: Direction, key: &Key) -> Option<Edge> {
     let own = id_of(key.pk.strip_prefix("V#")?)?;
@@ -626,7 +635,7 @@ pub enum TreeIndex {
     Labels,
     /// By parent, then label and id.
     Children,
-    /// Out-edge items in the `labels` index: by edge partition, then their source's path.
+    /// Edge items in the `labels` index: by edge partition, then their source's path.
     Edges,
 }
 
@@ -640,7 +649,7 @@ pub struct IndexQuery {
 }
 
 /// A vertex as an index holds it: its membership item's key, its label, properties and path, not
-/// yet validated; or an out-edge item, with no label (its label is in its key) and its source's
+/// yet validated; or an edge item, with no label (its label is in its key) and its source's
 /// path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexItem {

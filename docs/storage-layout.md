@@ -10,7 +10,7 @@ Everything lives in one DynamoDB table with a string partition key `pk` and a st
 |---|---|---|---|
 | Vertex | `V#<id>` | `V` | `lbl`, `dgr`, `rev`, `crtd`, per tree `up#<tree>`, `chldn#<tree>`, `nxt#<tree>` and `pth#<tree>`, one per property |
 | Out-edge | `V#<source>` | `O#<label>#<target>` | one per property; `lblx` and `tpth` for an edge label a tree declares (below) |
-| In-edge | `V#<target>` | `I#<label>#<source>` | one per property (a copy) |
+| In-edge | `V#<target>` | `I#<label>#<source>` | one per property (a copy); `lblx` and `tpth` for an edge label a second tree declares (below) |
 | Equality index | `P#<property key>#<S\|N\|B>#<value>` | `V#<id>` | none |
 | Range index | `R#<property key>#<S\|N>` | `<ordered value>\0<id>` | none |
 | Membership | `V#<id>` | `T#<tree>` | `lbl`, one per property (a copy, kept in step by `update_vertex`), `tpth`, `sbtr`, `lblx`, `prnt`, `chld`; one per tree the vertex is attached in |
@@ -93,7 +93,7 @@ An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the five att
 
 #### Edges in the labels index
 
-`Tree::edge_labels` declares edge labels whose out-edges are indexed by their source's place in that tree. An out-edge item holds one place, so an edge label may be declared by one tree only: `Trees::parse` refuses two that share one (`ParseError::EdgeLabelsOverlap`), as it refuses a tree named twice (`ParseError::TreeTwice`). An out-edge item of such a label whose source has index keys in the declaring tree carries:
+`Tree::edge_labels` declares edge labels whose out-edges are indexed by their source's place in that tree. An edge item holds one place, and an edge has two items, so an edge label may be declared by two trees: the first by name indexes it on the out-edge item, the second on the in-edge item (`Trees::edge_item`). `Trees::parse` refuses three that share one (`ParseError::EdgeLabelInThreeTrees`), as it refuses a tree named twice (`ParseError::TreeTwice`). The edge item of such a label whose source has index keys in the declaring tree carries:
 
 | Attribute | Value |
 |---|---|
@@ -101,8 +101,9 @@ An attached vertex's membership item (`V#<id>`, `T#<tree>`) carries the five att
 | `tpth` | the source's path |
 
 - The item lands in the `labels` GSI, sorted by its source's path: the edges of one label from a partition are one query, from a vertex below the head `begins_with(tpth, <its path>)`, which includes the vertex's own. A vertex's `lblx` starts with `L`, an edge's with `E`, so the two never share a partition.
-- The in-edge item, and an out-edge whose source has no index keys (a root, a vertex outside the tree), carry neither attribute.
-- `update_edge` leaves them alone; `remove_edge` deletes the item.
+- An edge item of no declaring tree, and one whose source has no index keys there (a root, a vertex outside the tree), carry neither attribute.
+- Both items carry the properties, so either answers `subtree_out_e` with them; `update_edge` leaves the keys alone; `remove_edge` deletes both items.
+- Declaring a label in a tree that sorts before the one already declaring it moves that tree to the in-edge item: run `reindex_out_edges` on the sources, as for any new declaration.
 - They follow the source in its attach and detach, below.
 
 ## Escaping
@@ -127,7 +128,7 @@ Every write is one request, but for an attach, which first takes its parent's co
 | index update (`reindex_vertex`; the parts of a `Writes::Split` write) | TransactWriteItems, one after another | Update of the vertex changing no property (`SET rev`, condition `rev = <the one before> AND crtd = <read>`), Delete and Put of up to 99 index items |
 
 With `Writes::Split`, a vertex write over 100 operations or 100 changed properties is made in parts, each an index update or an ordinary one: `add_vertex` puts the vertex with its first 99 index items, then `reindex_vertex` follows; `update_vertex` deletes the old values' index items, changes the properties 100 at a time (with the membership items), then puts the new values' items; `delete_vertex` deletes the index items, then the vertex with the last 99. No part leaves an index item the stored values do not explain.
-| `add_edge` | TransactWriteItems | one Update per vertex (`ADD dgr`, condition `attribute_exists(pk)`, plus the tree changes below), Put of both edge items (condition `attribute_not_exists(pk)`, each with the properties; the out-edge with `lblx` and `tpth` for a declared edge label), Put of the child's membership item in each tree it attaches in (no condition), Update of each declared out-edge of an attached child (below) |
+| `add_edge` | TransactWriteItems | one Update per vertex (`ADD dgr`, condition `attribute_exists(pk)`, plus the tree changes below), Put of both edge items (condition `attribute_not_exists(pk)`, each with the properties; with `lblx` and `tpth` on the item each declaring tree indexes), Put of the child's membership item in each tree it attaches in (no condition), Update of each declared out-edge of an attached child (below) |
 | `add_edge` that attaches | UpdateItem per tree, before the transaction | the parent's `ADD nxt#<tree> 1`, condition `attribute_exists(pk)`, `UPDATED_NEW` (below) |
 | `update_edge` | TransactWriteItems | Update of both edge items: one `SET #pN` or `REMOVE #pN` per changed key, condition `attribute_exists(pk)`; no changes is a ConditionCheck of both (still checks the edge exists) |
 | `reindex_edges` (out-edges an attach or detach had no room for) | TransactWriteItems | ConditionCheck of the source vertex (`pth#<tree>` and `up#<tree>` as given, or `attribute_exists(pk) AND attribute_not_exists(pth#<tree>)`), then per out-edge, at most 99, `SET lblx, tpth` or `REMOVE lblx, tpth` under `attribute_exists(pk)`; refused as `Moved` (the source) or `Missing` (the first absent edge) |

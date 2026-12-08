@@ -12,7 +12,7 @@
 | Delete a vertex with all its edges (`delete_vertex_cascade`) | Have that be atomic: it is one write per edge, then the vertex; if it stops, call it again |
 | Start a traversal from ids, or from a declared property index (exact value, or a range on numbers and strings) | Scan all vertices (`V()`), start from edges (`E()`), or look up by an undeclared property or an edge property |
 | Hop, filter (`has`, predicates, `where_`, `not`), `union`, repeat up to a bound (`emit`, `until`, `visit_once`), `order` by one key, `limit`, `dedup`, paths, counts and group counts | Write query text; repeat without a bound or nested; sum, mean or max; order by several keys; `choose`, `coalesce`, `select`/`as`, side effects |
-| Declare hierarchies (trees): ancestors in one read, a whole subtree or the children with their properties in one query, edges of a subtree (`subtree_out_e`) | Move a subtree (only leaves attach and detach), or read a tree index strongly consistent (it is a GSI) |
+| Declare hierarchies (trees): ancestors in one read, a whole subtree or the children with their properties in one query, edges of a subtree (`subtree_out_e`; one edge label in up to two trees) | Move a subtree (only leaves attach and detach), or read a tree index strongly consistent (it is a GSI) |
 | Run the same code against an in-memory store, or pass your own storage closures | Have a newly declared index or tree cover old data by itself: call `reindex_vertex` per vertex (value indexes) or `reindex_out_edges` (edge index); a tree edge added undeclared must be removed and added again |
 | Use one handle from many tasks at once (`Arc<Graph>`, no lock) | Expect it to suit write-heavy graphs: a property write to a vertex in a tree is written five times |
 | Run big traversals safely: each sends at most 16 DynamoDB requests at a time | Set a limit across all traversals together: 16 is per traversal, so 10 at once can send 160 |
@@ -402,7 +402,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- Only out-edges of a declared label whose source has a path are indexed: not those of a root, nor of a vertex outside the tree. The in-edge item carries nothing.
+- Only edges of a declared label whose source has a path are indexed: not those of a root, nor of a vertex outside the tree.
+- Up to two trees may declare one edge label: the first by name indexes it on the out-edge item, the second on the in-edge item. A third is refused (`EdgeLabelInThreeTrees`). Declaring the label in a tree that sorts before the one already declaring it moves that one to the in-edge item: run `g.reindex_out_edges` on the sources.
 - Adding such an edge reads its source first (strongly consistent) and is a `Conflict` if the source moved since.
 - Attaching or detaching a vertex rewrites its declared out-edges: one strong query per declared label prefix, one update per edge. Up to 95 go in the attach's own transaction (fewer when the edge attaches its child in a second tree); the rest follow in transactions of 99 once it is done, and keep their old keys until then. A follow-up never writes keys for a place the vertex has left since. If one fails, the attach or detach is done and returns `ReindexIncomplete`: run `g.reindex_out_edges(vertex)`, not the write again.
 - `subtree_out_e` costs what `descendants` costs and is eventually consistent like it. A label not declared is refused (`NotEdgeIndexed`), as is a tree the handle does not declare (`NotPathIndexed`, as for `descendants` and `children`).
