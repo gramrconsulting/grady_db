@@ -601,7 +601,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | `add_vertex` | 1 write (a transaction if the vertex has index items) |
 | `update_vertex` | 1 strongly consistent read + 1 write (a transaction if index items change; none if no value changes) |
 | `delete_vertex` | 1 strongly consistent read + 1 write (a transaction if the vertex has index items) |
-| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach adds 1 UpdateItem per tree (the parent's count); an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges |
+| `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach adds 1 UpdateItem per tree (the parent's count); an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges (a detach: other than the one removed) |
 | `update_edge` | 1 transaction, no read |
 | `logic::edges` | 1 query (all pages) |
 
@@ -617,7 +617,7 @@ Traversals:
 - `descendants`: see [The path index](#the-path-index); the vertices come with the query.
 - `children`: one query per distinct start, with the vertices.
 - `subtree_out_e`: as `descendants`, with the edges' properties: from a vertex at the partition depth the start's read and one query.
-- At most 16 requests are in flight at once.
+- At most 16 requests of one traversal are in flight at once, however its steps fan out; two traversals run at once each have their own 16.
 
 Write amplification:
 
