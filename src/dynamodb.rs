@@ -23,7 +23,7 @@ use crate::domain::{Float, RESERVED, SEP, Value};
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexQuery, Indexed, IndexedEdge, Key, KeyRange, Place, Read, Record, Stay,
+    IndexItem, IndexQuery, Indexed, IndexedEdge, Key, KeyRange, Place, Read, Record, Rehang, Stay,
     TreeIndex, TreePath, Ulid, VertexDelete, VertexUpdate, VertexWrite, ancestor_list,
     ancestors_from_list,
 };
@@ -75,6 +75,7 @@ pub fn storage(client: Client, table: impl Into<String>) -> Storage {
         .delete_edge(port!(delete_edge))
         .reindex_edges(port!(reindex_edges))
         .next_ordinal(port!(next_ordinal))
+        .rehang(port!(rehang))
         .build()
 }
 
@@ -745,6 +746,166 @@ pub async fn reindex_edges(
 }
 
 /// Sets an existing edge item's keys in the labels index (`Some`) or removes them.
+/// Applies a move in one transaction: the vertex's update and membership item, its re-indexed
+/// out-edges and, at the top of a moved subtree, its tree edge and both parents. Nothing is
+/// written when a condition fails: `Conflict`.
+pub async fn rehang(client: &Client, table: &str, write: Rehang) -> Result<(), StoreError> {
+    let tree = &write.tree;
+    let number = |n: i64| AttributeValue::N(n.to_string());
+    let text = |s: &str| AttributeValue::S(s.to_owned());
+    let mut names = HashMap::from([
+        ("#up".to_owned(), format!("{UP}{tree}")),
+        ("#path".to_owned(), format!("{PTH}{tree}")),
+        (placeholder(LABEL), LABEL.to_owned()),
+    ]);
+    let mut values = HashMap::from([
+        (":up".to_owned(), text(&ancestor_list(&write.ancestors))),
+        (":path".to_owned(), text(write.index.keys.path.as_str())),
+        (":one".to_owned(), number(1)),
+        (":l".to_owned(), text(&write.label)),
+    ]);
+    let mut conditions = vec![format!("#{LABEL} = :l")];
+    match write.before.is_empty() {
+        true => conditions.push("attribute_not_exists(#up)".into()),
+        false => {
+            conditions.push("#up = :bu".into());
+            values.insert(":bu".into(), text(&ancestor_list(&write.before)));
+        }
+    }
+    match &write.before_path {
+        None => conditions.push("attribute_not_exists(#path)".into()),
+        Some(path) => {
+            conditions.push("#path = :bp".into());
+            values.insert(":bp".into(), text(path.as_str()));
+        }
+    }
+    let (i, mut add) = (&write.index, format!("#{REVISION} :one"));
+    unchanged(
+        &mut conditions,
+        &mut names,
+        &mut values,
+        "m",
+        i.revision,
+        &i.born,
+    );
+    if let Some(r) = &write.reindex {
+        conditions.push(format!("#{DEGREE} = :d"));
+        names.insert(placeholder(DEGREE), DEGREE.to_owned());
+        values.insert(":d".into(), number(r.degree as i64));
+    }
+    // A root gains the new edge's item in its partition; a moved child loses one and gains one.
+    if write.edge.as_ref().is_some_and(|e| e.from.is_none()) {
+        add.push_str(&format!(", #{DEGREE} :one"));
+        names.insert(placeholder(DEGREE), DEGREE.to_owned());
+    }
+    let update = Update::builder()
+        .table_name(table)
+        .set_key(Some(key_item(write.vertex.clone())))
+        .update_expression(format!("SET #up = :up, #path = :path ADD {add}"))
+        .condition_expression(conditions.join(" AND "))
+        .set_expression_attribute_names(Some(names))
+        .set_expression_attribute_values(Some(values))
+        .build()
+        .map_err(other)?;
+    let mut items = vec![
+        TransactWriteItem::builder().update(update).build(),
+        membership_put(table, &write.label, &write.index)?,
+    ];
+    for (key, keys) in write.reindex.iter().flat_map(|r| &r.edges) {
+        items.push(edge_reindex(table, key, keys.as_ref())?);
+    }
+    if let Some(e) = &write.edge {
+        if let Some(from) = &e.from {
+            items.push(parent_update(table, tree, from, -1, None)?);
+        }
+        let above = &write.ancestors[..write.ancestors.len() - 1];
+        let to = (above, write.index.above.as_ref());
+        items.push(parent_update(table, tree, &e.to, 1, Some(to))?);
+        for key in &e.delete {
+            let delete = Delete::builder()
+                .table_name(table)
+                .set_key(Some(key_item(key.clone())))
+                .condition_expression("attribute_exists(#pk)")
+                .expression_attribute_names("#pk", PK)
+                .build()
+                .map_err(other)?;
+            items.push(TransactWriteItem::builder().delete(delete).build());
+        }
+        for key in &e.put {
+            let mut item = key_item(key.clone());
+            item.extend(attributes(e.properties.clone()));
+            let put = Put::builder()
+                .table_name(table)
+                .set_item(Some(item))
+                .condition_expression("attribute_not_exists(#pk)")
+                .expression_attribute_names("#pk", PK)
+                .build()
+                .map_err(other)?;
+            items.push(TransactWriteItem::builder().put(put).build());
+        }
+    }
+    transact(client, items).await.map_err(|r| match r {
+        Refusal::Condition(..) => StoreError::Conflict,
+        Refusal::Store(e) => e,
+    })
+}
+
+/// A parent's update in a move: its degree and child count move by `n`; the new parent must
+/// still have the ancestors and path `at` (absent for a root).
+fn parent_update(
+    table: &str,
+    tree: &str,
+    key: &Key,
+    n: i64,
+    at: Option<(&[String], Option<&TreePath>)>,
+) -> Result<TransactWriteItem, StoreError> {
+    let update = Update::builder()
+        .table_name(table)
+        .set_key(Some(key_item(key.clone())))
+        .update_expression(format!("ADD #{DEGREE} :n, #kids :n"))
+        .expression_attribute_names(placeholder(DEGREE), DEGREE)
+        .expression_attribute_names("#kids", format!("{KIDS}{tree}"))
+        .expression_attribute_names("#pk", PK)
+        .expression_attribute_values(":n", AttributeValue::N(n.to_string()));
+    let update = match at {
+        None => update.condition_expression("attribute_exists(#pk)"),
+        Some((above, path)) => {
+            let mut conditions = vec!["attribute_exists(#pk)".to_owned()];
+            let update = update
+                .expression_attribute_names("#up", format!("{UP}{tree}"))
+                .expression_attribute_names("#path", format!("{PTH}{tree}"));
+            let update = match above {
+                [] => {
+                    conditions.push("attribute_not_exists(#up)".into());
+                    update
+                }
+                above => {
+                    conditions.push("#up = :up".into());
+                    update
+                        .expression_attribute_values(":up", AttributeValue::S(ancestor_list(above)))
+                }
+            };
+            let update = match path {
+                None => {
+                    conditions.push("attribute_not_exists(#path)".into());
+                    update
+                }
+                Some(path) => {
+                    conditions.push("#path = :path".into());
+                    update.expression_attribute_values(
+                        ":path",
+                        AttributeValue::S(path.as_str().to_owned()),
+                    )
+                }
+            };
+            update.condition_expression(conditions.join(" AND "))
+        }
+    };
+    Ok(TransactWriteItem::builder()
+        .update(update.build().map_err(other)?)
+        .build())
+}
+
 fn edge_reindex(
     table: &str,
     key: &Key,

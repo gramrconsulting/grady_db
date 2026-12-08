@@ -11,11 +11,11 @@ use crate::domain::{
 
 use crate::keys::{
     Attach, Detach, END, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Record, Reindex, Stay,
-    TreePath, VertexDelete, VertexUpdate, VertexWrite, children_partition, children_sort,
-    earlier_index_keys, edge_from_key, edge_key, edge_partition_of, edge_prefix, index_key,
-    label_partition, membership_key, range_key, subtree_partition, vertex_from_membership_key,
-    vertex_key,
+    IndexItem, IndexKeys, Indexed, IndexedEdge, Key, MAX_PATH, Membership, Record, Rehang, Rehung,
+    Reindex, Stay, TreePath, VertexDelete, VertexUpdate, VertexWrite, children_partition,
+    children_sort, earlier_index_keys, edge_from_key, edge_key, edge_partition_of, edge_prefix,
+    index_key, label_partition, membership_key, range_key, subtree_partition,
+    vertex_from_membership_key, vertex_key,
 };
 
 /// What a storage closure can report.
@@ -105,6 +105,17 @@ pub enum GraphError {
     NotEdgeIndexed(Label),
     #[error("an edge from vertex {1:?} to itself cannot be an edge of tree {0:?}")]
     TreeLoop(TreeName, VertexId),
+    #[error("edge label {1:?} is not one of tree {0:?}'s edges")]
+    NotTreeEdge(TreeName, Label),
+    /// shortcut: a move rewrites the tree edge as a plain edge.
+    #[error(
+        "edge label {0:?} is in another tree or an edge index too, so a move cannot rewrite it"
+    )]
+    MoveShared(Label),
+    /// The top of the subtree has moved, but some vertices below it have not yet: call
+    /// `move_subtree` again with the same arguments to finish.
+    #[error("the move of {0:?} stopped part way: call move_subtree again to finish it: {1}")]
+    MoveIncomplete(VertexId, Box<GraphError>),
     #[error("storage: {0}")]
     Storage(String),
     /// A plain argument of the graph handle did not parse; nothing was read or written.
@@ -1454,6 +1465,371 @@ where
             StoreError::Moved => GraphError::Conflict,
             e => storage(e),
         })
+}
+
+/// Moves `vertex`, with everything under it in `tree`, under `parent`: its tree edge from its
+/// parent (none for a root) is replaced by one of `label` from `parent`, keeping the old
+/// one's properties, in one transaction that also gives `vertex` its new path; then each vertex
+/// below gets its new path, top-down, one transaction each. Both ends are read strongly first;
+/// refused before any write when `parent` is `vertex` or below it (`TreeLoop`), the label is
+/// no tree edge (`NotTreeEdge`) or is shared with another tree or an edge index
+/// (`MoveShared`), or the new path is too long. Each vertex's write holds only if it is as read,
+/// else `Conflict`. Once the top has moved, a stop is `MoveIncomplete`: call it again, which
+/// finds `vertex` under `parent` and finishes the walk. Until then the vertices not yet
+/// rewritten answer tree reads at their old place.
+#[allow(clippy::too_many_arguments)]
+pub async fn move_subtree<G, GF, E, EF, O, OF, M, MF, R, RF>(
+    tree: &TreeName,
+    vertex: &VertexId,
+    parent: &VertexId,
+    label: &Label,
+    trees: &Trees,
+    get_vertices_fn: G,
+    query_edges_fn: E,
+    next_ordinal_fn: O,
+    rehang_fn: M,
+    reindex_edges_fn: R,
+) -> Result<(), GraphError>
+where
+    // Fn: the walk reads each level.
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    O: FnOnce((Key, String)) -> OF,
+    OF: Future<Output = Result<u64, StoreError>>,
+    M: Fn(Rehang) -> MF,
+    MF: Future<Output = Result<(), StoreError>>,
+    R: Fn(EdgeReindex) -> RF,
+    RF: Future<Output = Result<(), StoreError>>,
+{
+    let declared = (trees.get(tree)).ok_or_else(|| GraphError::NotPathIndexed(tree.clone()))?;
+    let movable = |l: &Label| {
+        let other = |(name, t): (&TreeName, &Tree)| {
+            (name != tree && t.edges.contains(l)) || t.edge_labels.contains(l)
+        };
+        match trees.iter().any(other) {
+            true => Err(GraphError::MoveShared(l.clone())),
+            false => Ok(()),
+        }
+    };
+    if !declared.edges.contains(label) {
+        return Err(GraphError::NotTreeEdge(tree.clone(), label.clone()));
+    }
+    movable(label)?;
+    if vertex == parent {
+        return Err(GraphError::TreeLoop(tree.clone(), vertex.clone()));
+    }
+    let keys = vec![vertex_key(vertex), vertex_key(parent)];
+    let read: HashMap<Key, Record> = (get_vertices_fn(keys).await.map_err(storage)?)
+        .into_iter()
+        .collect();
+    let record = |id: &VertexId| {
+        (read.get(&vertex_key(id))).ok_or_else(|| GraphError::VertexMissing(id.clone()))
+    };
+    let (moved, under) = (record(vertex)?, record(parent)?);
+    let above = ancestors_in(parent, under, tree)?;
+    if above.contains(vertex) {
+        return Err(GraphError::TreeLoop(tree.clone(), parent.clone()));
+    }
+    let before = ancestors_in(vertex, moved, tree)?;
+    let (toward, down) = match declared.parent {
+        Parent::Source => (Direction::In, Direction::Out),
+        Parent::Target => (Direction::Out, Direction::In),
+    };
+    // The tree edge between a parent and a child of this tree.
+    let tree_edge = |parent: &VertexId, label: &Label, child: &VertexId| {
+        let (source, target) = match declared.parent {
+            Parent::Source => (parent.clone(), child.clone()),
+            Parent::Target => (child.clone(), parent.clone()),
+        };
+        Edge {
+            source,
+            label: label.clone(),
+            target,
+        }
+    };
+    let new_edge = tree_edge(parent, label, vertex);
+    if before.last() != Some(parent) {
+        // The edge to its old parent, with its properties; gone since the read is a conflict.
+        let old = match before.last() {
+            None => None,
+            Some(old_parent) => {
+                let prefixes = declared.edges.prefixes(toward, vertex);
+                let found = try_join_all(prefixes.into_iter().map(&query_edges_fn));
+                let found = (found.await.map_err(storage)?.into_iter().flatten()).find_map(|i| {
+                    let edge = edge_from_key(toward, &i.key)?;
+                    let other = if toward == Direction::In {
+                        &edge.source
+                    } else {
+                        &edge.target
+                    };
+                    (other == old_parent && declared.edges.contains(&edge.label))
+                        .then_some((edge, i.properties))
+                });
+                let (edge, properties) = found.ok_or(GraphError::Conflict)?;
+                movable(&edge.label)?;
+                Some((old_parent, edge, properties))
+            }
+        };
+        let child_label =
+            Label::parse(&moved.label).map_err(|_| GraphError::CorruptVertex(vertex.clone()))?;
+        let mut ancestors = above.clone();
+        ancestors.push(parent.clone());
+        let ordinal = next_ordinal_fn((vertex_key(parent), tree.as_str().to_owned()));
+        let ordinal = ordinal.await.map_err(|e| match e {
+            StoreError::Missing(_) => GraphError::VertexMissing(parent.clone()),
+            e => storage(e),
+        })?;
+        let index = indexed(
+            tree,
+            declared,
+            under,
+            moved,
+            &ancestors,
+            &child_label,
+            vertex,
+            ordinal,
+        )?;
+        let found = reindexing(
+            &declared.edge_labels,
+            vertex,
+            moved,
+            None,
+            0,
+            &query_edges_fn,
+        );
+        let mut reindex = with_keys(found.await?, Some(&index.keys), tree, trees)?;
+        let ancestors: Vec<String> = ancestors.iter().map(|a| a.as_str().to_owned()).collect();
+        // The vertex, its membership item, both parents, two edge items out and two in.
+        let later: Vec<EdgeReindex> = (reindex.as_mut())
+            .map(|r| {
+                let at = Some((&index.keys, &ancestors));
+                overflow(
+                    r,
+                    &vertex_key(vertex),
+                    tree.as_str(),
+                    at,
+                    MAX_TRANSACTION - 8,
+                )
+            })
+            .into_iter()
+            .collect();
+        let (from, delete, properties) = match old {
+            None => (None, Vec::new(), BTreeMap::new()),
+            Some((old_parent, edge, properties)) => (
+                Some(vertex_key(old_parent)),
+                edge_keys(&edge).to_vec(),
+                properties,
+            ),
+        };
+        let write = Rehang {
+            tree: tree.as_str().to_owned(),
+            vertex: vertex_key(vertex),
+            label: moved.label.clone(),
+            before: before.iter().map(|a| a.as_str().to_owned()).collect(),
+            before_path: moved.trees.get(tree.as_str()).and_then(|p| p.path.clone()),
+            ancestors,
+            index,
+            reindex,
+            edge: Some(Rehung {
+                from,
+                delete,
+                to: vertex_key(parent),
+                put: edge_keys(&new_edge),
+                properties,
+            }),
+        };
+        rehang_fn(write).await.map_err(moving)?;
+        let follow = followed(&new_edge, trees, later, &query_edges_fn, &reindex_edges_fn);
+        follow
+            .await
+            .map_err(|e| GraphError::MoveIncomplete(vertex.clone(), Box::new(e)))?;
+    }
+    let walk = Walk {
+        tree,
+        declared,
+        trees,
+        down,
+        get_vertices_fn: &get_vertices_fn,
+        query_edges_fn: &query_edges_fn,
+        rehang_fn: &rehang_fn,
+        reindex_edges_fn: &reindex_edges_fn,
+    };
+    let walked = walk.below(vertex, |p, c| tree_edge(p, label, c)).await;
+    walked.map_err(|e| GraphError::MoveIncomplete(vertex.clone(), Box::new(e)))
+}
+
+fn moving(e: StoreError) -> GraphError {
+    match e {
+        StoreError::Conflict => GraphError::Conflict,
+        e => storage(e),
+    }
+}
+
+/// The rewrite of everything below a moved vertex, with the storage it needs.
+struct Walk<'a, G, E, M, R> {
+    tree: &'a TreeName,
+    declared: &'a Tree,
+    trees: &'a Trees,
+    /// From a parent's edge items to its children's.
+    down: Direction,
+    get_vertices_fn: &'a G,
+    query_edges_fn: &'a E,
+    rehang_fn: &'a M,
+    reindex_edges_fn: &'a R,
+}
+
+impl<G, GF, E, EF, M, MF, R, RF> Walk<'_, G, E, M, R>
+where
+    G: Fn(Vec<Key>) -> GF,
+    GF: Future<Output = Result<Vec<(Key, Record)>, StoreError>>,
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    M: Fn(Rehang) -> MF,
+    MF: Future<Output = Result<(), StoreError>>,
+    R: Fn(EdgeReindex) -> RF,
+    RF: Future<Output = Result<(), StoreError>>,
+{
+    /// Gives each vertex below `top` the path and ancestors its parent's give it, top-down,
+    /// one vertex after another: siblings' writes would race on nothing, but each level is
+    /// read only after the one above has landed, so a child attached meanwhile is found.
+    /// A vertex already at its place is left as it is.
+    async fn below(
+        &self,
+        top: &VertexId,
+        tree_edge: impl Fn(&VertexId, &VertexId) -> Edge,
+    ) -> Result<(), GraphError> {
+        let (tree, declared) = (self.tree, self.declared);
+        let mut queue = std::collections::VecDeque::from([top.clone()]);
+        while let Some(u) = queue.pop_front() {
+            let read = (self.get_vertices_fn)(vec![vertex_key(&u)]).await;
+            let Some((_, record)) = read.map_err(storage)?.into_iter().next() else {
+                return Err(GraphError::VertexMissing(u));
+            };
+            let place = record.trees.get(tree.as_str()).cloned().unwrap_or_default();
+            if place.children == 0 {
+                continue;
+            }
+            let above = place
+                .path
+                .clone()
+                .ok_or(GraphError::CorruptVertex(u.clone()))?;
+            let mut ancestors = ancestors_in(&u, &record, tree)?;
+            ancestors.push(u.clone());
+            let prefixes = declared.edges.prefixes(self.down, &u);
+            let found = try_join_all(prefixes.into_iter().map(self.query_edges_fn));
+            let candidates: BTreeSet<VertexId> = (found.await.map_err(storage)?.into_iter())
+                .flatten()
+                .filter_map(|i| edge_from_key(self.down, &i.key))
+                .filter(|e| declared.edges.contains(&e.label))
+                .map(|e| match self.down {
+                    Direction::Out => e.target,
+                    Direction::In => e.source,
+                })
+                .collect();
+            let candidates: Vec<VertexId> = candidates.into_iter().collect();
+            let mut children = Vec::new();
+            for chunk in candidates.chunks(100) {
+                let keys = chunk.iter().map(vertex_key).collect();
+                let read: HashMap<Key, Record> =
+                    ((self.get_vertices_fn)(keys).await.map_err(storage)?)
+                        .into_iter()
+                        .collect();
+                for c in chunk {
+                    let Some(child) = read.get(&vertex_key(c)) else {
+                        continue;
+                    };
+                    let before = ancestors_in(c, child, tree)?;
+                    if before.last() == Some(&u) {
+                        children.push((c.clone(), child.clone(), before));
+                    }
+                }
+            }
+            // A child the edges do not show (detached since the read, or its edge removed)
+            // would be missed: read again.
+            if (children.len() as u64) < place.children {
+                return Err(GraphError::Conflict);
+            }
+            for (c, child, before) in children {
+                self.rehang(&c, &child, before, &ancestors, &above, tree_edge(&u, &c))
+                    .await?;
+                queue.push_back(c);
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives `c`, read as `child` with the ancestors `before`, the place under its moved
+    /// parent: the ancestors `ancestors` and its last path component below `above`.
+    async fn rehang(
+        &self,
+        c: &VertexId,
+        child: &Record,
+        before: Vec<VertexId>,
+        ancestors: &[VertexId],
+        above: &TreePath,
+        edge: Edge,
+    ) -> Result<(), GraphError> {
+        let (tree, declared, trees) = (self.tree, self.declared, self.trees);
+        let corrupt = || GraphError::CorruptVertex(c.clone());
+        let path =
+            (child.trees.get(tree.as_str()).and_then(|p| p.path.clone())).ok_or_else(corrupt)?;
+        let moved = path.moved_below(above);
+        if before == ancestors && path == moved {
+            return Ok(());
+        }
+        if moved.as_str().len() > MAX_PATH {
+            return Err(GraphError::PathTooLong(moved.as_str().len()));
+        }
+        let label = Label::parse(&child.label).map_err(|_| corrupt())?;
+        let index = Indexed {
+            above: Some(above.clone()),
+            keys: keys_at(tree, declared, ancestors, &label, c, moved),
+            revision: child.revision,
+            born: child.born.clone(),
+            membership: membership_key(tree, c),
+            properties: child.properties.clone(),
+        };
+        let found = reindexing(
+            &declared.edge_labels,
+            c,
+            child,
+            None,
+            0,
+            self.query_edges_fn,
+        );
+        let mut reindex = with_keys(found.await?, Some(&index.keys), tree, trees)?;
+        let ancestors: Vec<String> = ancestors.iter().map(|a| a.as_str().to_owned()).collect();
+        // The vertex and its membership item.
+        let later: Vec<EdgeReindex> = (reindex.as_mut())
+            .map(|r| {
+                let at = Some((&index.keys, &ancestors));
+                overflow(r, &vertex_key(c), tree.as_str(), at, MAX_TRANSACTION - 2)
+            })
+            .into_iter()
+            .collect();
+        let write = Rehang {
+            tree: tree.as_str().to_owned(),
+            vertex: vertex_key(c),
+            label: child.label.clone(),
+            before: before.iter().map(|a| a.as_str().to_owned()).collect(),
+            before_path: Some(path),
+            ancestors,
+            index,
+            reindex,
+            edge: None,
+        };
+        (self.rehang_fn)(write).await.map_err(moving)?;
+        followed(
+            &edge,
+            trees,
+            later,
+            self.query_edges_fn,
+            self.reindex_edges_fn,
+        )
+        .await
+    }
 }
 
 /// Applies `write` in chunks of 99 edges, each holding only while its source is still at

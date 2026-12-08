@@ -196,6 +196,37 @@ pub struct Attach {
     pub reindex: Option<Reindex>,
 }
 
+/// One atomic write moving `vertex` to another place in `tree`. It still has the ancestors
+/// and path it was read with (`before`, `before_path`), its label `label`, the revision and
+/// stamp of `index`, and with `reindex` its degree; then its ancestors become `ancestors`, its
+/// path and membership item those of `index`, its revision moves on, and its out-edges in
+/// `reindex` get their keys as in an attach. `edge` is set for the top of a moved subtree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rehang {
+    pub tree: String,
+    pub vertex: Key,
+    pub label: String,
+    pub before: Vec<String>,
+    pub before_path: Option<TreePath>,
+    pub ancestors: Vec<String>,
+    pub index: Indexed,
+    pub reindex: Option<Reindex>,
+    pub edge: Option<Rehung>,
+}
+
+/// Part of a [`Rehang`]: its tree edge from the parent `from` (`None` for a root) is
+/// deleted (`delete`, both items existing), the one to `to` put (`put`, both new, with
+/// `properties`). `to` still has the ancestors `Rehang::ancestors` less itself, and the
+/// path `Indexed::above`; each parent's degree and child count move by one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rehung {
+    pub from: Option<Key>,
+    pub delete: Vec<Key>,
+    pub to: Key,
+    pub put: [Key; 2],
+    pub properties: BTreeMap<String, Value>,
+}
+
 /// One atomic write: both `keys` exist, and on each the properties in `changes` are set
 /// (`Some`) or removed (`None`) one by one; other properties stay as they are.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -732,6 +763,19 @@ impl TreePath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The path of the same last component under `above`: where a child keeps its place
+    /// among its siblings when its parent moves.
+    pub fn moved_below(&self, above: &TreePath) -> Self {
+        let mut last = 0;
+        let mut at = 0;
+        while at < self.0.len() {
+            last = at;
+            let count = (self.0.as_bytes()[at] as char).to_digit(36).unwrap_or(0) as usize;
+            at += 1 + count;
+        }
+        Self(format!("{}{}", above.as_str(), &self.0[last..]))
+    }
 }
 
 // A tree name holds no separator and the vertex id is escaped, so the pair is recoverable.
@@ -1234,6 +1278,22 @@ mod tests {
         let mixed = TreePath::below(Some(&ulid), 36);
         assert_eq!(mixed.as_str(), "q01aryz6s410000000000000001210");
         assert_eq!(TreePath::parse(mixed.as_str()), Some(mixed));
+    }
+
+    /// Given paths whose last component is 1, 36 or a ULID
+    /// When each moves below 15
+    /// Then it keeps its last component (11, 210, the ULID) after 15.
+    #[test]
+    fn a_moved_path_keeps_its_last_component() {
+        let path = |p: &str| TreePath::parse(p).unwrap();
+        let ulid = below_ulid(Some(&path("12")), Ulid::new(1_469_918_176_385, 1));
+        for (moved, last) in [
+            (path("1311"), "11"),
+            (path("13210"), "210"),
+            (ulid, "q01aryz6s410000000000000001"),
+        ] {
+            assert_eq!(moved.moved_below(&path("15")).as_str(), format!("15{last}"));
+        }
     }
 
     /// Given two heads, one with a separator in its id

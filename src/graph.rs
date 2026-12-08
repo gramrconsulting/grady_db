@@ -14,7 +14,7 @@ use crate::domain::{
 };
 use crate::keys::{
     EdgeDelete, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite, IndexItem, IndexQuery, Key, KeyRange,
-    Read, Record, TreePath, VertexDelete, VertexUpdate, VertexWrite,
+    Read, Record, Rehang, TreePath, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::{self, GraphError, StoreError};
 use crate::traversal::{self, Body, Element, OnEdge, OnVertex, Repeat, Traversal, Union, Until};
@@ -82,6 +82,10 @@ pub struct Storage {
     /// path component (`dynamodb::next_ordinal`).
     #[builder(setter(transform = |f: impl Fn((Key, String)) -> Stored<u64> + Send + Sync + 'static| Box::new(f) as Port<(Key, String), u64>))]
     pub next_ordinal: Port<(Key, String), u64>,
+    /// Moves a vertex to another place in a tree, the top of a moved subtree with its tree
+    /// edge (`dynamodb::rehang`).
+    #[builder(setter(transform = |f: impl Fn(Rehang) -> Stored<()> + Send + Sync + 'static| Box::new(f) as Port<Rehang, ()>))]
+    pub rehang: Port<Rehang, ()>,
 }
 
 /// A plain argument: text, a Rust literal or an already parsed value, parsed when it is used.
@@ -415,6 +419,31 @@ impl Graph {
             |w| (self.storage.reindex_edges)(w),
         );
         logic::remove_edge_indexed(&edge, &self.trees, get, edges, delete, reindex).await
+    }
+
+    /// Moves `vertex` with its subtree in `tree` under `parent` by an edge of `label`, as
+    /// [`logic::move_subtree`]. Not atomic: after [`GraphError::MoveIncomplete`], call it again.
+    pub async fn move_subtree(
+        &self,
+        tree: impl Arg<TreeName>,
+        vertex: impl Arg<VertexId>,
+        parent: impl Arg<VertexId>,
+        label: impl Arg<Label>,
+    ) -> Result<(), GraphError> {
+        let args = || Ok((tree.arg()?, vertex.arg()?, parent.arg()?, label.arg()?));
+        let (tree, vertex, parent, label) = args().map_err(GraphError::Invalid)?;
+        let (get, edges, next, rehang, reindex) = (
+            |k| (self.storage.get_vertices)((k, Read::Strong)),
+            |k| (self.storage.query_edges)((k, Read::Strong)),
+            |k| (self.storage.next_ordinal)(k),
+            |w| (self.storage.rehang)(w),
+            |w| (self.storage.reindex_edges)(w),
+        );
+        let trees = &self.trees;
+        logic::move_subtree(
+            &tree, &vertex, &parent, &label, trees, get, edges, next, rehang, reindex,
+        )
+        .await
     }
 
     /// Re-indexes a vertex's declared out-edges from its current place, as
@@ -1211,6 +1240,7 @@ mod tests {
                 })
             },
             next_ordinal: counting(s.next_ordinal, calls, |c| &c.writes),
+            rehang: counting(s.rehang, calls, |c| &c.writes),
         }
     }
 
@@ -2671,6 +2701,149 @@ mod tests {
         calls.take();
         calls.index.swap(0, SeqCst);
         g
+    }
+
+    /// The weight edges from `start`'s subtree in org, each with its source's path, sorted.
+    async fn weights_below(g: &Graph, start: &str) -> Vec<(String, String, Option<String>)> {
+        let found = g.v([start]).subtree_out_e("org", "weight");
+        sourced(found.edges_with_paths().await.unwrap())
+    }
+
+    /// The degree and org child count stored on `id`.
+    async fn counts(g: &Graph, id: &str) -> (u64, u64) {
+        let key = crate::keys::vertex_key(&v(id));
+        let record = (g.storage.get_vertex)((key, Read::Strong))
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            record.degree,
+            record.trees.get("org").map_or(0, |p| p.children),
+        )
+    }
+
+    /// Given the weighted forest (r over a over c over e, and d; r over b over f; s over t)
+    /// When a moves under t, then the root s moves under f
+    /// Then each vertex below keeps its place among its siblings under its new ancestors: a
+    /// 1111 under t, c 111111, d 111112, e 11111111; then s 121111 under f, e 12111111111111.
+    /// Descendants, children, edges and weight edges follow; r loses a child and an edge, t
+    /// gains them; a's degree stays 4; s gains its new edge.
+    #[tokio::test]
+    async fn a_subtree_moves_with_everything_under_it() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+
+        g.move_subtree("org", "a", "t", "has").await.unwrap();
+
+        assert_eq!(
+            descendants_of(&g, "s", None).await,
+            [v("a"), v("c"), v("d"), v("e"), v("t")]
+        );
+        assert_eq!(descendants_of(&g, "r", None).await, [v("b"), v("f")]);
+        for (id, p) in [
+            ("a", "1111"),
+            ("c", "111111"),
+            ("d", "111112"),
+            ("e", "11111111"),
+        ] {
+            assert_eq!(path_of(&g, id).await, p, "{id}");
+        }
+        let hops = |id| g.v([id]).out("has").ids();
+        assert_eq!(names(hops("r").await.unwrap()), ["b"]);
+        assert_eq!(names(hops("t").await.unwrap()), ["a"]);
+        let above = g.v(["e"]).ancestors("org").ids().await.unwrap();
+        assert_eq!(names(above), ["a", "c", "s", "t"]);
+        assert_eq!(
+            weights_below(&g, "s").await,
+            [
+                at("a", "m1", "1111"),
+                at("c", "m2", "111111"),
+                at("e", "m3", "11111111")
+            ]
+        );
+        assert_eq!(weights_below(&g, "r").await, [at("f", "m4", "1211")]);
+        assert_eq!(counts(&g, "r").await, (2, 1));
+        assert_eq!(counts(&g, "t").await, (2, 1));
+        assert_eq!(counts(&g, "a").await, (4, 2));
+
+        g.move_subtree("org", "s", "f", "has").await.unwrap();
+
+        assert_eq!(path_of(&g, "s").await, "121111");
+        assert_eq!(path_of(&g, "e").await, "12111111111111");
+        let below_f = descendants_of(&g, "f", None).await;
+        assert_eq!(below_f, [v("a"), v("c"), v("d"), v("e"), v("s"), v("t")]);
+        assert_eq!(counts(&g, "s").await, (2, 1));
+        assert_eq!(counts(&g, "f").await, (3, 1));
+    }
+
+    /// Given the weighted forest
+    /// When a is moved under itself, under its grandchild e, by weight (no tree edge), or
+    /// under a missing vertex
+    /// Then each is refused before any write.
+    #[tokio::test]
+    async fn a_move_into_its_own_subtree_is_refused() {
+        let calls = Arc::new(Calls::default());
+        let g = weighted(&calls).await;
+
+        let moved = async |parent, label| g.move_subtree("org", "a", parent, label).await;
+        assert_eq!(
+            moved("a", "has").await,
+            Err(GraphError::TreeLoop(tree("org"), v("a")))
+        );
+        assert_eq!(
+            moved("e", "has").await,
+            Err(GraphError::TreeLoop(tree("org"), v("e")))
+        );
+        let weight = Label::parse("weight").unwrap();
+        let not_tree = Err(GraphError::NotTreeEdge(tree("org"), weight));
+        assert_eq!(moved("t", "weight").await, not_tree);
+        assert_eq!(
+            moved("nobody", "has").await,
+            Err(GraphError::VertexMissing(v("nobody")))
+        );
+        assert_eq!(calls.writes.load(SeqCst), 0);
+    }
+
+    /// Given the weighted forest, and a store whose second move write fails once
+    /// When a moves under t, then the move is called again
+    /// Then the first call moves a but stops at c (`MoveIncomplete`), and the second finishes:
+    /// every path is as if it had not stopped.
+    #[tokio::test]
+    async fn a_stopped_move_is_finished_by_calling_it_again() {
+        let calls = Arc::new(Calls::default());
+        let memory = Memory::new();
+        let g = weighted_over(&memory, &calls).await;
+        let rehangs = Arc::new(AtomicUsize::new(0));
+        let mut storage = memory.storage();
+        let (port, seen) = (storage.rehang, rehangs.clone());
+        storage.rehang = Box::new(move |w| match seen.fetch_add(1, SeqCst) {
+            1 => Box::pin(std::future::ready(Err(StoreError::Other("down".into())))),
+            _ => port(w),
+        });
+        let g = Graph::builder()
+            .storage(storage)
+            .trees(g.trees.clone())
+            .build();
+
+        let stopped = g.move_subtree("org", "a", "t", "has").await;
+        let down = Box::new(GraphError::Storage("down".into()));
+        assert_eq!(stopped, Err(GraphError::MoveIncomplete(v("a"), down)));
+        assert_eq!(path_of(&g, "a").await, "1111");
+        assert_eq!(path_of(&g, "c").await, "1111");
+
+        g.move_subtree("org", "a", "t", "has").await.unwrap();
+        for (id, p) in [
+            ("a", "1111"),
+            ("c", "111111"),
+            ("d", "111112"),
+            ("e", "11111111"),
+        ] {
+            assert_eq!(path_of(&g, id).await, p, "{id}");
+        }
+        assert_eq!(
+            descendants_of(&g, "s", None).await,
+            [v("a"), v("c"), v("d"), v("e"), v("t")]
+        );
     }
 
     /// Given trees org (a has b) and zones (z covers b) that both declare weight edges, and b

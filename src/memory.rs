@@ -9,8 +9,8 @@ use crate::domain::Value;
 use crate::graph::{Storage, Stored};
 use crate::keys::{
     Attach, Detach, EdgeDelete, EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeUpdate, EdgeWrite,
-    IndexItem, IndexKeys, IndexQuery, Key, KeyRange, Place, Read, Record, Reindex, TreeIndex, Ulid,
-    VertexDelete, VertexUpdate, VertexWrite,
+    IndexItem, IndexKeys, IndexQuery, Key, KeyRange, Place, Read, Record, Rehang, Reindex,
+    TreeIndex, Ulid, VertexDelete, VertexUpdate, VertexWrite,
 };
 use crate::logic::StoreError;
 
@@ -65,6 +65,7 @@ impl Memory {
             .delete_edge(self.port(Self::delete_edge))
             .reindex_edges(self.port(Self::reindex_edges))
             .next_ordinal(self.port(Self::next_ordinal))
+            .rehang(self.port(Self::rehang))
             .build()
     }
 
@@ -423,6 +424,75 @@ impl Memory {
             let parent = &mut record(&mut items, &d.parent).trees;
             parent.entry(d.tree).or_default().children -= 1;
         }
+        Ok(())
+    }
+
+    fn rehang(&self, write: Rehang) -> Result<(), StoreError> {
+        let edges = write.reindex.as_ref().map_or(0, |r| r.edges.len());
+        let edge = write.edge.as_ref().map_or(0, |e| 2 + e.delete.len() + 2);
+        transaction(2 + edges + edge)?;
+        let mut items = self.items();
+        if !matches!(items.get(&write.vertex), Some(Item::Vertex(_))) {
+            return Err(StoreError::Conflict);
+        }
+        let at = place(&items, &write.vertex, &write.tree);
+        if (at.ancestors, at.path) != (write.before.clone(), write.before_path.clone()) {
+            return Err(StoreError::Conflict);
+        }
+        let moved = record(&mut items, &write.vertex);
+        let i = &write.index;
+        if moved.label != write.label || (moved.revision, &moved.born) != (i.revision, &i.born) {
+            return Err(StoreError::Conflict);
+        }
+        if (write.reindex.as_ref()).is_some_and(|r| !holds(&items, &write.vertex, r)) {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(e) = &write.edge {
+            let to = place(&items, &e.to, &write.tree);
+            let above = &write.ancestors[..write.ancestors.len() - 1];
+            let vertex = |k| matches!(items.get(k), Some(Item::Vertex(_)));
+            let parents = e.from.iter().chain([&e.to]).all(vertex);
+            if !parents || to.ancestors != above || to.path != i.above {
+                return Err(StoreError::Conflict);
+            }
+            let edge = |k| matches!(items.get(k), Some(Item::Edge(..)));
+            if !e.delete.iter().all(edge) || e.put.iter().any(|k| items.contains_key(k)) {
+                return Err(StoreError::Conflict);
+            }
+        }
+        if let Some(e) = write.edge {
+            for k in &e.delete {
+                items.remove(k);
+            }
+            for k in e.put {
+                items.insert(k, Item::Edge(e.properties.clone(), None));
+            }
+            if let Some(from) = &e.from {
+                let from = record(&mut items, from);
+                from.degree -= 1;
+                from.trees.entry(write.tree.clone()).or_default().children -= 1;
+            }
+            let to = record(&mut items, &e.to);
+            to.degree += 1;
+            to.trees.entry(write.tree.clone()).or_default().children += 1;
+            // One edge item in its partition went and one came, or for a root only came.
+            if e.from.is_none() {
+                record(&mut items, &write.vertex).degree += 1;
+            }
+        }
+        let moved = record(&mut items, &write.vertex);
+        let place = moved.trees.entry(write.tree.clone()).or_default();
+        place.ancestors = write.ancestors;
+        place.path = Some(write.index.keys.path.clone());
+        moved.revision += 1;
+        let (label, properties, keys) = (write.label, write.index.properties, write.index.keys);
+        let member = Item::Membership {
+            label,
+            properties,
+            keys,
+        };
+        items.insert(write.index.membership, member);
+        reindexed(&mut items, write.reindex.into_iter().flat_map(|r| r.edges));
         Ok(())
     }
 

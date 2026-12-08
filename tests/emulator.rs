@@ -2654,6 +2654,85 @@ async fn two_trees_index_one_edge_label_in_dynamodb() {
     assert_eventually(async || from("a", "org").await, placed).await;
 }
 
+/// Given trees org (r has a, r has b, a has m; weight edges indexed) and site (m in h, b in h)
+/// in DynamoDB, and m weight x
+/// When a moves under b in org, then the root h moves under a new root h2 in site
+/// Then a is 1211 and m 121111 under b, with m's weight edge at its new path; in site h is 11
+/// under h2, and m 1111 and b 1112 below it.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_subtree_moves_in_dynamodb() {
+    let (client, table) = shared_table("move").await;
+    let g = two_trees(&client, &table, "has");
+    let none = [] as [(&str, Value); 0];
+    for id in ["r", "a", "b", "h", "h2", "x", "m"] {
+        unthrottled(async || g.add_vertex(ns(id), "node", none.clone()).await)
+            .await
+            .unwrap();
+    }
+    for (source, label, target) in [
+        ("r", "has", "a"),
+        ("r", "has", "b"),
+        ("a", "has", "m"),
+        ("m", "in", "h"),
+        ("b", "in", "h"),
+        ("m", "weight", "x"),
+    ] {
+        unthrottled(async || {
+            g.add_edge(ns(source), label, ns(target), none.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+    let below = async |id: &str, tree: &str| {
+        let mut found = g
+            .v_unchecked([ns(id)])
+            .descendants(tree, None)
+            .ids()
+            .await
+            .unwrap();
+        found.sort();
+        found
+    };
+    let path_in = async |id: &str, tree: &str| {
+        let raw = raw_vertex(&client, &table, id).await;
+        raw.get(&format!("pth#{tree}"))
+            .map(|p| p.as_s().unwrap().clone())
+    };
+    let weights = async |id: &str| {
+        let found = g.v_unchecked([ns(id)]).subtree_out_e("org", "weight");
+        (found.edges_with_paths().await.unwrap().into_iter())
+            .map(|(e, path)| (e.edge.source, path.map(|p| p.as_str().to_owned())))
+            .collect::<Vec<_>>()
+    };
+
+    unthrottled(async || g.move_subtree("org", ns("a"), ns("b"), "has").await)
+        .await
+        .unwrap();
+    unthrottled(async || g.move_subtree("site", ns("h"), ns("h2"), "in").await)
+        .await
+        .unwrap();
+
+    assert_eq!(path_in("a", "org").await.as_deref(), Some("1211"));
+    assert_eq!(path_in("m", "org").await.as_deref(), Some("121111"));
+    // A GSI lags its table on real DynamoDB.
+    assert_eventually(async || below("b", "org").await, vec![v("a"), v("m")]).await;
+    assert_eventually(
+        async || weights("b").await,
+        vec![(v("m"), Some("121111".into()))],
+    )
+    .await;
+    assert_eq!(path_in("h", "site").await.as_deref(), Some("11"));
+    assert_eq!(path_in("m", "site").await.as_deref(), Some("1111"));
+    assert_eq!(path_in("b", "site").await.as_deref(), Some("1112"));
+    assert_eventually(
+        async || below("h2", "site").await,
+        vec![v("b"), v("h"), v("m")],
+    )
+    .await;
+}
+
 /// Given two path-indexed trees on the same GSIs in DynamoDB: org (r has a, r has b, a has m)
 /// and site (m in h, b in h), m and b in both, m with a weight and a feeds edge to x
 /// When m's name is updated, then m is detached from site
