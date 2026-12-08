@@ -321,6 +321,63 @@ where
     })
 }
 
+/// Deletes vertex `id` with all its edges, one edge removal after another, then the vertex. Not
+/// atomic: each step is its own write and leaves a valid graph, so if one fails, the edges
+/// before it are gone, the vertex stays, and the call can simply be made again.
+///
+/// The edges are listed with `query_edges_fn` (every edge item under a prefix) and removed with
+/// `remove_edge_fn`, which must apply the tree rules as [`remove_edge_indexed`] does: plain
+/// edges first, then the edges to its children in `trees`, the edge to its own parent last, so
+/// it is a leaf when it is detached. An edge already gone counts as removed; any other error,
+/// [`GraphError::ReindexIncomplete`] of a neighbour included, is returned as it is. A child
+/// with children of its own is refused ([`GraphError::TreeHasChildren`]). An edge added in the
+/// meantime makes `delete_vertex_fn` refuse with [`GraphError::VertexHasEdges`].
+pub async fn delete_vertex_cascade<E, EF, R, RF, D, DF>(
+    id: &VertexId,
+    trees: &Trees,
+    query_edges_fn: E,
+    remove_edge_fn: R,
+    delete_vertex_fn: D,
+) -> Result<(), GraphError>
+where
+    E: Fn(Key) -> EF,
+    EF: Future<Output = Result<Vec<EdgeItem>, StoreError>>,
+    R: Fn(Edge) -> RF,
+    RF: Future<Output = Result<(), GraphError>>,
+    D: FnOnce() -> DF,
+    DF: Future<Output = Result<(), GraphError>>,
+{
+    let (out, in_) = futures_util::future::try_join(
+        edges(Direction::Out, id, None, &query_edges_fn),
+        edges(Direction::In, id, None, &query_edges_fn),
+    )
+    .await?;
+    // Where the edge stands for this vertex: 0 plain, 1 to a child, 2 to its parent.
+    let rank = |edge: &Edge| {
+        (tree_roles(edge, trees).iter())
+            .map(|(.., parent, child)| match (*parent == id, *child == id) {
+                (_, true) => 2,
+                (true, _) => 1,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    // A self-loop is listed from both ends; the set keeps it once.
+    let all: BTreeSet<Edge> = out.into_iter().chain(in_).map(|e| e.edge).collect();
+    let mut ordered: Vec<Edge> = all.into_iter().collect();
+    ordered.sort_by_key(|edge| rank(edge));
+    // One after another: each removal updates this vertex's degree, and DynamoDB cancels
+    // transactions on one item at once.
+    for edge in ordered {
+        match remove_edge_fn(edge).await {
+            Ok(()) | Err(GraphError::EdgeMissing(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    delete_vertex_fn().await
+}
+
 /// The vertex with `id`, if there is one.
 pub async fn get_vertex<F, Fut>(
     id: &VertexId,
@@ -3607,6 +3664,115 @@ mod tests {
         );
         assert_eq!(store.edges(Direction::In, "m1", None).await, []);
         assert_eq!(store.degree("m1"), 0);
+    }
+
+    /// Removes `id` with its edges, the trees of [`trees`] declared, through `remove`.
+    async fn cascade<R, RF>(store: &Store, id: &str, remove: R) -> Result<(), GraphError>
+    where
+        R: Fn(Edge) -> RF,
+        RF: Future<Output = Result<(), GraphError>>,
+    {
+        let (edges, none) = (|k| store.query_edges(k), Indexes::new());
+        let delete = || store.delete(id, &none);
+        delete_vertex_cascade(&v(id), &trees(), edges, remove, delete).await
+    }
+
+    /// Given acme has_site north has_building hall, when north is deleted with its edges, then
+    /// hall is detached first (acme's edge sorts first, and north is not yet a leaf), then north
+    /// from acme, and north is gone.
+    #[tokio::test]
+    async fn a_cascade_detaches_the_children_before_the_vertex_itself() {
+        let store = plant();
+        store.attach("acme", "has_site", "north").await.unwrap();
+        store.attach("north", "has_building", "hall").await.unwrap();
+        let order = std::cell::RefCell::new(Vec::new());
+        let remove = |e: Edge| {
+            order.borrow_mut().push(e.target.as_str().to_owned());
+            let store = &store;
+            async move {
+                store
+                    .detach(e.source.as_str(), e.label.as_str(), e.target.as_str())
+                    .await
+            }
+        };
+
+        cascade(&store, "north", remove).await.unwrap();
+
+        assert_eq!(order.into_inner(), ["hall", "north"]);
+        assert_eq!(store.vertex("north").await, None);
+        assert_eq!(store.place("hall", "org"), (vec![], 0));
+        assert_eq!(store.place("acme", "org"), (vec![], 0));
+        assert_eq!(store.members(), Vec::<String>::new());
+        assert_eq!([store.degree("acme"), store.degree("hall")], [0, 0]);
+    }
+
+    /// Given alice knowing herself and bob, and carol knowing alice, when alice is deleted with
+    /// her edges, then each edge is removed once and alice is gone.
+    #[tokio::test]
+    async fn a_cascade_removes_a_self_loop_once() {
+        let store = people();
+        for (source, target) in [("alice", "alice"), ("alice", "bob"), ("carol", "alice")] {
+            store.add(source, "knows", target).await.unwrap();
+        }
+        let removed = std::cell::Cell::new(0);
+        let remove = |e: Edge| {
+            removed.set(removed.get() + 1);
+            let store = &store;
+            async move {
+                store
+                    .remove(e.source.as_str(), e.label.as_str(), e.target.as_str())
+                    .await
+            }
+        };
+
+        cascade(&store, "alice", remove).await.unwrap();
+
+        assert_eq!(removed.get(), 3);
+        assert_eq!(store.vertex("alice").await, None);
+        assert_eq!([store.degree("bob"), store.degree("carol")], [0, 0]);
+    }
+
+    /// Given alice with two edges, when the second removal fails, then the error comes back,
+    /// the first edge is gone and alice stays; a second call finishes, and an edge another
+    /// writer removed meanwhile counts as removed.
+    #[tokio::test]
+    async fn a_failed_cascade_is_finished_by_calling_it_again() {
+        let store = people();
+        for target in ["bob", "carol"] {
+            store.add("alice", "knows", target).await.unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        let failing = |e: Edge| {
+            calls.set(calls.get() + 1);
+            let (store, second) = (&store, calls.get() == 2);
+            async move {
+                if second {
+                    return Err(GraphError::Throttled);
+                }
+                store
+                    .remove(e.source.as_str(), e.label.as_str(), e.target.as_str())
+                    .await
+            }
+        };
+
+        assert_eq!(
+            cascade(&store, "alice", failing).await,
+            Err(GraphError::Throttled)
+        );
+        assert_eq!(store.degree("alice"), 1);
+        assert!(store.vertex("alice").await.is_some());
+
+        let gone = |e: Edge| {
+            let store = &store;
+            async move {
+                store
+                    .remove(e.source.as_str(), e.label.as_str(), e.target.as_str())
+                    .await?;
+                Err(GraphError::EdgeMissing(e))
+            }
+        };
+        assert_eq!(cascade(&store, "alice", gone).await, Ok(()));
+        assert_eq!(store.vertex("alice").await, None);
     }
 
     /// Given the planted tree, when north has_building hall is removed, then it is refused

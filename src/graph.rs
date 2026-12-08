@@ -316,6 +316,17 @@ impl Graph {
         logic::delete_vertex(&id, &self.indexes, get, delete).await
     }
 
+    /// Deletes a vertex and all its edges, as [`logic::delete_vertex_cascade`] with the declared
+    /// trees: one write per edge, then the vertex. Not atomic: after an error some edges may be
+    /// gone; call it again to finish.
+    pub async fn delete_vertex_cascade(&self, id: impl Arg<VertexId>) -> Result<(), GraphError> {
+        let id = id.arg().map_err(GraphError::Invalid)?;
+        let edges = |k| (self.storage.query_edges)((k, Read::Strong));
+        let remove = |e: Edge| self.remove_edge(e.source, e.label, e.target);
+        let delete = || self.delete_vertex(id.clone());
+        logic::delete_vertex_cascade(&id, &self.trees, edges, remove, delete).await
+    }
+
     /// Adds the edge (source, label, target), as [`logic::add_edge_indexed`] with the declared trees.
     pub async fn add_edge<K: Arg<PropertyKey>>(
         &self,
@@ -4650,5 +4661,29 @@ mod tests {
         let separator = ParseError::ContainsSeparator("property key", "#".into());
         assert_eq!(until, Err(GraphError::Invalid(separator)));
         assert_eq!(calls.take(), [0; 7]);
+    }
+
+    /// Given hub with 150 edges, when it is deleted with its edges, then they all go and so
+    /// does hub: more than one transaction could hold.
+    #[tokio::test]
+    async fn a_cascade_removes_more_edges_than_one_transaction_holds() {
+        let g = Graph::builder().storage(Memory::new().storage()).build();
+        g.add_vertex("hub", "node", Properties::new())
+            .await
+            .unwrap();
+        for i in 0..150 {
+            let leaf = format!("leaf{i}");
+            g.add_vertex(leaf.as_str(), "node", Properties::new())
+                .await
+                .unwrap();
+            g.add_edge("hub", "links", leaf.as_str(), Properties::new())
+                .await
+                .unwrap();
+        }
+
+        g.delete_vertex_cascade("hub").await.unwrap();
+
+        assert_eq!(g.get_vertex("hub").await.unwrap(), None);
+        assert_eq!(g.v(["leaf0", "leaf149"]).both(None).count().await, Ok(0));
     }
 }

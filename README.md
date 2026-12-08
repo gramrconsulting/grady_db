@@ -7,7 +7,8 @@
 | You can | You cannot |
 |---|---|
 | Store vertices and edges with labels and properties: bool, 64-bit integer, finite float, string, list, map | Have two edges with the same source, label and target, or give an edge an id |
-| Update and delete with optimistic concurrency: a stale write fails as `Conflict`, nothing half-written | Delete a vertex that still has edges (no cascade), or exceed 100 operations in one write (DynamoDB's transaction limit) |
+| Update and delete with optimistic concurrency: a stale write fails as `Conflict`, nothing half-written | Exceed 100 operations in one write (DynamoDB's transaction limit) |
+| Delete a vertex with all its edges (`delete_vertex_cascade`) | Have that be atomic: it is one write per edge, then the vertex; if it stops, call it again |
 | Start a traversal from ids, or from a declared property index (exact value, or a range on numbers and strings) | Scan all vertices (`V()`), start from edges (`E()`), or look up by an undeclared property or an edge property |
 | Hop, filter (`has`, predicates, `where_`, `not`), `union`, repeat up to a bound (`emit`, `until`, `visit_once`), `order` by one key, `limit`, `dedup`, paths, counts and group counts | Write query text; repeat without a bound or nested; sum, mean or max; order by several keys; `choose`, `coalesce`, `select`/`as`, side effects |
 | Declare hierarchies (trees): ancestors in one read, a whole subtree or the children with their properties in one query, edges of a subtree (`subtree_out_e`) | Move a subtree (only leaves attach and detach), or read a tree index strongly consistent (it is a GSI) |
@@ -209,7 +210,8 @@ async fn main() -> Result<(), GraphError> {
 ```
 
 - `update_vertex` and `delete_vertex` are optimistic: they read the vertex and write only if its revision and creation stamp are still as read (so a vertex deleted and added again since is told apart). If another writer got there first, the result is `GraphError::Conflict` and nothing was written; call again (it reads again).
-- Degree rule: each vertex counts its edges in the same transaction as the edge write, and `delete_vertex` requires that count to be 0. There is no cascade, because a cascade over more than 100 items cannot be atomic.
+- Degree rule: each vertex counts its edges in the same transaction as the edge write, and `delete_vertex` requires that count to be 0.
+- `delete_vertex_cascade` removes the edges first, one `remove_edge` after another (edges to tree children before the edge to its own parent), then the vertex. It is not atomic, but every step leaves a valid graph: if it fails, some edges are gone and the vertex is still there; call it again. An edge added meanwhile makes it fail with `VertexHasEdges`.
 - Refusals for missing or existing things: `VertexMissing`, `EdgeMissing`, `VertexExists`, `EdgeExists`.
 
 
@@ -618,6 +620,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | `delete_vertex` | 1 strongly consistent read + 1 write (a transaction if the vertex has index items) |
 | `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach adds 1 UpdateItem per tree (the parent's count); an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges (a detach: other than the one removed) |
 | `update_edge` | 1 transaction, no read |
+| `delete_vertex_cascade` | 2 strongly consistent edge queries (out and in), then one `remove_edge` per edge, one after another, then `delete_vertex` |
 | `logic::edges` | 1 query (all pages) |
 
 Traversals:
@@ -645,7 +648,7 @@ Write amplification:
 - **Key lengths.** DynamoDB caps the partition key at 2,048 bytes and the sort key at 1,024. An edge sort key holds the label and the other vertex's id, so ids near 1,000 bytes fail. The library does not check lengths; an over-long key fails as `GraphError::Storage`. Each `%` or `#` in an id takes 3 bytes.
 - **Item size per tree.** A membership item copies the vertex's properties, so a vertex near DynamoDB's 400 KB item limit cannot be attached (the membership put fails as `GraphError::Storage`).
 - **Tree depth.** A tree is limited by its 1,024-byte path (`PathTooLong`): a level takes 2 to 5 bytes (the ordinal among its parent's children, led by its digit count) up to about 1.68 million attaches under one parent (every attach counts, a failed one or a child detached since included), so 512 levels at best and 204 at worst; levels attached with ULIDs took 27 bytes and leave less room below them.
-- **Transaction size.** A vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. An update is also refused before its read when its changed keys could need more than 100 operations (2 per declared index kind each), even if the values turn out unchanged. There are no cascading deletes: a vertex with edges cannot be deleted until they are removed.
+- **Transaction size.** A vertex holds at most 99 index items, so it can be deleted in one transaction: an add, update or delete needing more is refused (`TransactionTooLarge`), but an update that shrinks a vertex past the limit passes. An update is also refused before its read when its changed keys could need more than 100 operations (2 per declared index kind each), even if the values turn out unchanged. `delete_vertex` refuses a vertex with edges; `delete_vertex_cascade` removes them first, in one transaction each.
 - **One update expression per write.** All changes of an `update_vertex` or `update_edge` go into one expression, which DynamoDB caps at 4 KB: very many changed properties in one call fail.
 - **No subtree move.** Only leaves attach and detach in a declared tree.
 - **Hot partitions.** All vertices sharing an indexed value, all vertices of one range-indexed key and type, all descendants of one partition head, and all children of one parent are each one partition. A popular value or a big hub can throttle.
