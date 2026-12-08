@@ -1,6 +1,20 @@
 # grady_db
 
-`grady_db` is a Rust library that stores a property graph (vertices and edges with labels and properties) in a single DynamoDB table and queries it with a Gremlin-like traversal builder. It is good at neighbourhood questions from known vertices, lookups by declared indexed properties, and tree questions (ancestors, children, subtree) over declared hierarchies, each at a predictable number of DynamoDB requests. Every declared hierarchy is indexed by path on three shared GSIs, so a subtree comes back with its vertices' properties in one query, at any size. It is not a general graph database: there is no query text language, no full scan, no aggregation over values and no backfill of indexes, and multi-item writes are capped by DynamoDB's 100-operation transactions. It is experimental and not yet used in production.
+`grady_db` is a Rust library that stores a property graph (vertices and edges with labels and properties) in one DynamoDB table and queries it with a Gremlin-like traversal builder. Every operation costs a known, fixed number of DynamoDB requests. It is experimental and not yet used in production.
+
+## What it can and cannot do
+
+| You can | You cannot |
+|---|---|
+| Store vertices and edges with labels and properties: bool, 64-bit integer, finite float, string, list, map | Have two edges with the same source, label and target, or give an edge an id |
+| Update and delete with optimistic concurrency: a stale write fails as `Conflict`, nothing half-written | Delete a vertex that still has edges (no cascade), or exceed 100 operations in one write (DynamoDB's transaction limit) |
+| Start a traversal from ids, or from a declared property index (exact value, or a range on numbers and strings) | Scan all vertices (`V()`), start from edges (`E()`), or look up by an undeclared property or an edge property |
+| Hop, filter (`has`, predicates, `where_`, `not`), `union`, repeat up to a bound (`emit`, `until`, `visit_once`), `order` by one key, `limit`, `dedup`, paths, counts and group counts | Write query text; repeat without a bound or nested; sum, mean or max; order by several keys; `choose`, `coalesce`, `select`/`as`, side effects |
+| Declare hierarchies (trees): ancestors in one read, a whole subtree or the children with their properties in one query, edges of a subtree (`subtree_out_e`) | Move a subtree (only leaves attach and detach), or read a tree index strongly consistent (it is a GSI) |
+| Run the same code against an in-memory store, or pass your own storage closures | Index data written before its index or tree was declared: there is no backfill (except `reindex_out_edges` for the edge index) |
+| Share one handle across tasks; at most 16 requests per traversal are in flight | Expect it to suit write-heavy graphs: a property write to a vertex in a tree is written five times |
+
+The details and the exact limits are in [Limits and known gaps](#limits-and-known-gaps) and the [Cost model](#cost-model).
 
 ## Getting started
 
@@ -291,7 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### The path index
 
-Every declared tree is indexed by path, with the partition depth and edge labels its `Tree` declares. A vertex attached in a tree gets a membership item there with its path below its root (one component per level: its ordinal among its parent's children, counted when it is attached, in base 36 led by its digit count, 2 to 5 bytes up to about 1.6 million children), its label and a copy of its properties, and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` read the vertex item.
+Every declared tree is indexed by path, with the partition depth and edge labels its `Tree` declares. A vertex attached in a tree gets a membership item there with its path below its root (one component per level: its ordinal among its parent's children, counted when it is attached, in base 36 led by its digit count, 2 to 5 bytes up to about 1.68 million children), its label and a copy of its properties, and the three GSIs answer the tree reads with the vertices' labels and properties, so `descendants` and the `children` step read no vertex afterwards. `ancestors` and `nearest` read the vertex item.
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
