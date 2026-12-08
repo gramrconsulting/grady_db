@@ -12,7 +12,8 @@
 | Hop, filter (`has`, predicates, `where_`, `not`), `union`, repeat up to a bound (`emit`, `until`, `visit_once`), `order` by one key, `limit`, `dedup`, paths, counts and group counts | Write query text; repeat without a bound or nested; sum, mean or max; order by several keys; `choose`, `coalesce`, `select`/`as`, side effects |
 | Declare hierarchies (trees): ancestors in one read, a whole subtree or the children with their properties in one query, edges of a subtree (`subtree_out_e`) | Move a subtree (only leaves attach and detach), or read a tree index strongly consistent (it is a GSI) |
 | Run the same code against an in-memory store, or pass your own storage closures | Index data written before its index or tree was declared: there is no backfill (except `reindex_out_edges` for the edge index) |
-| Share one handle across tasks; at most 16 requests per traversal are in flight | Expect it to suit write-heavy graphs: a property write to a vertex in a tree is written five times |
+| Use one handle from many tasks at once (`Arc<Graph>`, no lock) | Expect it to suit write-heavy graphs: a property write to a vertex in a tree is written five times |
+| Run big traversals safely: each sends at most 16 DynamoDB requests at a time | Set a limit across all traversals together: 16 is per traversal, so 10 at once can send 160 |
 
 The details and the exact limits are in [Limits and known gaps](#limits-and-known-gaps) and the [Cost model](#cost-model).
 
