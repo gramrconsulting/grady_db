@@ -1288,6 +1288,55 @@ mod tests {
         assert_eq!(g2.v_has("name", "b").ids().await.unwrap(), [v("alice")]);
     }
 
+    /// Given alice and bob named a and aged 30 under "name" and "age" on 4 shards, then a handle
+    /// that spreads both over 2 and says they were on 4; bob reindexed by one that does not say
+    /// so, which leaves him in both layouts
+    /// When the first looks a and the ages from 20 up
+    /// Then it finds both, each once, querying the 2 and the 4 shards
+    #[tokio::test]
+    async fn a_lookup_reads_the_earlier_counts_too() {
+        let (memory, calls) = (Memory::new(), Arc::new(Calls::default()));
+        let shards = |n| crate::domain::Shards::parse(n).unwrap();
+        let four = Indexes::new()
+            .sharded(key("name"), IndexKind::Equality, shards(4))
+            .sharded(key("age"), IndexKind::Range, shards(4));
+        let g4 = Graph::builder()
+            .storage(memory.storage())
+            .indexes(four)
+            .build();
+        for id in ["alice", "bob"] {
+            let properties = [("name", "a".into()), ("age", Value::Int(30))];
+            g4.add_vertex(id, "person", properties).await.unwrap();
+        }
+        let two = Indexes::new()
+            .sharded(key("name"), IndexKind::Equality, shards(2))
+            .sharded(key("age"), IndexKind::Range, shards(2))
+            .was(key("name"), shards(4))
+            .was(key("age"), shards(4));
+        let g2 = Graph::builder()
+            .storage(counted(&memory, &calls))
+            .indexes(two)
+            .build();
+        let plain = Indexes::new()
+            .sharded(key("name"), IndexKind::Equality, shards(2))
+            .sharded(key("age"), IndexKind::Range, shards(2));
+        let plain = Graph::builder()
+            .storage(memory.storage())
+            .indexes(plain)
+            .build();
+        plain.reindex_vertex("bob").await.unwrap();
+        calls.take();
+
+        let mut named = g2.v_has("name", "a").ids().await.unwrap();
+        named.sort();
+        assert_eq!(named, [v("alice"), v("bob")]);
+        assert_eq!(calls.take(), [0, 0, 0, 6, 0, 0, 0]);
+        let mut aged = g2.v_has_where("age", gte(20)).ids().await.unwrap();
+        aged.sort();
+        assert_eq!(aged, [v("alice"), v("bob")]);
+        assert_eq!(calls.take(), [0, 0, 0, 0, 6, 0, 0]);
+    }
+
     /// Given dan named a under an unsharded "name"
     /// When a handle that spreads "name" over 4 and says it was on one renames him to c
     /// Then the unsharded lookup of a no longer finds him

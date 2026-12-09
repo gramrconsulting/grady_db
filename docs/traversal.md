@@ -38,8 +38,8 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 |---|---|---|
 | `g.v(ids)` | the vertices with these ids; unknown ids dropped | one batch read per 100 ids |
 | `g.v_unchecked(ids)` | these ids, not read | none |
-| `g.v_has(key, value)` | every vertex whose `key` equals `value`, from the equality index | one paged query per shard of the key, in parallel, no vertex read |
-| `g.v_has_where(key, predicate)` | every vertex whose `key` satisfies `predicate`, from the range index | one paged query per shard, in parallel, no vertex read; none for an empty range |
+| `g.v_has(key, value)` | every vertex whose `key` equals `value`, from the equality index | one paged query per shard of the key (and of each count named with `Indexes::was`), in parallel, no vertex read; each vertex once |
+| `g.v_has_where(key, predicate)` | every vertex whose `key` satisfies `predicate`, from the range index | as `v_has`; none for an empty range |
 
 - The index starts use the handle's `Indexes` (the core's `Traversal::v_has` takes them as an argument and returns the refusal at once; the handle returns it from the terminal).
 - `v_has` is refused with `GraphError::NotIndexed` unless the indexes declare an equality index on the key, and `NotIndexable` for a list or map value.

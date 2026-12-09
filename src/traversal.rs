@@ -711,18 +711,21 @@ impl Traversal {
     /// Refused unless `indexes` declares an equality index on `key`: there is no scan to fall back on.
     /// Refused for a list or a map, which are not indexed ([`GraphError::NotIndexable`]).
     ///
-    /// Finds only vertices added with `key` declared; reads the whole index partition, one per shard.
+    /// Finds only vertices added with `key` declared; reads the whole index partition, one per
+    /// shard, and one per shard of each earlier count the declaration names (`Indexes::was`).
     pub fn v_has(indexes: &Indexes, key: PropertyKey, value: Value) -> Result<Self, GraphError> {
         if !indexes.get(&key).is_some_and(|k| k.equality()) {
             return Err(GraphError::NotIndexed(key));
         }
-        let shards = indexes.shards(&key);
-        let prefixes = index_prefix(&key, &value, shards).ok_or(GraphError::NotIndexable(value))?;
-        Ok(Self::starting(Start::Has(prefixes)))
+        let counts = std::iter::once(indexes.shards(&key)).chain(indexes.earlier(&key));
+        let prefixes = counts.map(|shards| index_prefix(&key, &value, shards));
+        let prefixes: Option<Vec<Vec<Key>>> = prefixes.collect();
+        let prefixes = prefixes.ok_or(GraphError::NotIndexable(value))?;
+        Ok(Self::starting(Start::Has(prefixes.concat())))
     }
 
     /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
-    /// index with one paged query per shard. Refused unless `indexes` declares a range index on `key`,
+    /// index with one paged query per shard, earlier counts included. Refused unless `indexes` declares a range index on `key`,
     /// and for a predicate the index cannot answer (`Neq`, a bool, a number with a string, text with NUL):
     /// there is no scan to fall back on.
     ///
@@ -735,10 +738,12 @@ impl Traversal {
         if !indexes.get(&key).is_some_and(|k| k.range()) {
             return Err(GraphError::NotIndexed(key));
         }
-        let shards = indexes.shards(&key);
-        let ranges =
-            range_of(&key, &predicate, shards).ok_or(GraphError::NotRangeIndexable(predicate))?;
-        Ok(Self::starting(Start::Range(ranges)))
+        let counts = std::iter::once(indexes.shards(&key)).chain(indexes.earlier(&key));
+        let ranges: Option<Vec<Vec<KeyRange>>> = counts
+            .map(|shards| range_of(&key, &predicate, shards))
+            .collect();
+        let ranges = ranges.ok_or(GraphError::NotRangeIndexable(predicate))?;
+        Ok(Self::starting(Start::Range(ranges.concat())))
     }
 
     /// Keeps the traversers whose vertex id is one of `ids`, as Gremlin's `hasId`. It reads
@@ -2050,22 +2055,25 @@ where
             }
             Start::Unchecked(ids) => ids.clone(),
             // Index items are written with their vertex, so the vertices need no existence read.
-            Start::Has(prefixes) => bounded(prefixes.clone(), self.query_prefix_fn)
-                .await
-                .map_err(storage)?
-                .into_iter()
-                .flatten()
-                .map(|k| vertex_from_index_key(&k).ok_or(GraphError::CorruptKey(k)))
-                .collect::<Result<_, _>>()?,
+            Start::Has(prefixes) => once_each(
+                bounded(prefixes.clone(), self.query_prefix_fn)
+                    .await
+                    .map_err(storage)?
+                    .into_iter()
+                    .flatten()
+                    .map(|k| vertex_from_index_key(&k).ok_or(GraphError::CorruptKey(k)))
+                    .collect::<Result<_, _>>()?,
+            ),
             Start::Range(ranges) => {
                 let ranges = ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
-                bounded(ranges, query_range_fn)
+                let found = bounded(ranges, query_range_fn)
                     .await
                     .map_err(storage)?
                     .into_iter()
                     .flatten()
                     .map(|k| vertex_from_range_key(&k).ok_or(GraphError::CorruptKey(k)))
-                    .collect::<Result<_, _>>()?
+                    .collect::<Result<_, _>>()?;
+                once_each(found)
             }
         };
         let track = track || traversal.needs_paths();
@@ -2237,6 +2245,13 @@ fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usiz
         })
         .collect();
     (numbers, firsts)
+}
+
+/// `ids` without repeats: a vertex mid-migration can be in an old and a new shard layout.
+fn once_each(mut ids: Vec<VertexId>) -> Vec<VertexId> {
+    let mut seen = BTreeSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    ids
 }
 
 /// Runs `traversal` and returns the ids of the vertices it ends on. `query_edges_fn` is the
