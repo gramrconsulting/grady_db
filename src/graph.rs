@@ -1215,6 +1215,43 @@ mod tests {
         })
     }
 
+    /// Given "team" spread over 4 shards for equality and "age" over 3 for ranges; alice, bob
+    /// and carol in team x aged 30, 40 and 50 and dave in team y aged 60
+    /// When team x and the ages from 35 are looked up
+    /// Then each lookup queries every shard once and finds its vertices across the shards
+    #[tokio::test]
+    async fn a_sharded_index_is_read_from_every_shard() {
+        let calls = Arc::new(Calls::default());
+        let shards = |n| crate::domain::Shards::parse(n).unwrap();
+        let indexes = Indexes::new()
+            .sharded(key("team"), IndexKind::Equality, shards(4))
+            .sharded(key("age"), IndexKind::Range, shards(3));
+        let g = Graph::builder()
+            .storage(counted(&Memory::new(), &calls))
+            .indexes(indexes)
+            .build();
+        let people = [
+            ("alice", "x", 30),
+            ("bob", "x", 40),
+            ("carol", "x", 50),
+            ("dave", "y", 60),
+        ];
+        for (id, team, age) in people {
+            let properties = [("team", team.into()), ("age", Value::Int(age))];
+            g.add_vertex(id, "person", properties).await.unwrap();
+        }
+        calls.take();
+
+        let mut team = g.v_has("team", "x").ids().await.unwrap();
+        team.sort();
+        assert_eq!(team, [v("alice"), v("bob"), v("carol")]);
+        assert_eq!(calls.take(), [0, 0, 0, 4, 0, 0, 0]);
+        let mut older = g.v_has_where("age", gte(35)).ids().await.unwrap();
+        older.sort();
+        assert_eq!(older, [v("bob"), v("carol"), v("dave")]);
+        assert_eq!(calls.take(), [0, 0, 0, 0, 3, 0, 0]);
+    }
+
     /// The memory's storage, each call counted in `calls`.
     fn counted(memory: &Memory, calls: &Arc<Calls>) -> Storage {
         let s = memory.storage();

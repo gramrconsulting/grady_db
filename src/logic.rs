@@ -6,7 +6,7 @@ use futures_util::future::try_join_all;
 
 use crate::domain::{
     Direction, Edge, EdgeWithProperties, Indexes, Label, Labels, Parent, ParseError, Predicate,
-    Properties, PropertyKey, Tree, TreeName, Trees, Value, Vertex, VertexId, Writes,
+    Properties, PropertyKey, Shards, Tree, TreeName, Trees, Value, Vertex, VertexId, Writes,
 };
 
 use crate::keys::{
@@ -693,9 +693,11 @@ where
         check_range_text(indexes, k, value)?;
         put.extend(index_items(indexes, id, k, value));
         delete.extend(
-            index_key(k, value, id)
+            index_key(k, value, id, Shards::ONE)
                 .into_iter()
-                .chain(range_key(k, value, id))
+                .chain(range_key(k, value, id, Shards::ONE))
+                .chain(index_key(k, value, id, indexes.shards(k)))
+                .chain(range_key(k, value, id, indexes.shards(k)))
                 .chain(earlier_index_keys(k, value, id)),
         );
     }
@@ -815,8 +817,15 @@ fn index_items(indexes: &Indexes, id: &VertexId, key: &PropertyKey, value: &Valu
     let Some(kind) = indexes.get(key) else {
         return Vec::new();
     };
-    let equality = kind.equality().then(|| index_key(key, value, id)).flatten();
-    let range = kind.range().then(|| range_key(key, value, id)).flatten();
+    let shards = indexes.shards(key);
+    let equality = kind
+        .equality()
+        .then(|| index_key(key, value, id, shards))
+        .flatten();
+    let range = kind
+        .range()
+        .then(|| range_key(key, value, id, shards))
+        .flatten();
     equality.into_iter().chain(range).collect()
 }
 
@@ -3535,8 +3544,15 @@ mod tests {
             &Trees::new(),
             get,
             |write| {
-                let name =
-                    |n: &str| index_key(&key("name"), &Value::Str(n.into()), &v("alice")).unwrap();
+                let name = |n: &str| {
+                    index_key(
+                        &key("name"),
+                        &Value::Str(n.into()),
+                        &v("alice"),
+                        Shards::ONE,
+                    )
+                    .unwrap()
+                };
                 assert_eq!(
                     (write.delete.clone(), write.put.clone()),
                     (vec![name("Al")], vec![name("Bo")])

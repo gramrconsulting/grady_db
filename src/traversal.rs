@@ -716,8 +716,9 @@ impl Traversal {
         if !indexes.get(&key).is_some_and(|k| k.equality()) {
             return Err(GraphError::NotIndexed(key));
         }
-        let prefix = index_prefix(&key, &value).ok_or(GraphError::NotIndexable(value))?;
-        Ok(Self::starting(Start::Has(vec![prefix])))
+        let shards = indexes.shards(&key);
+        let prefixes = index_prefix(&key, &value, shards).ok_or(GraphError::NotIndexable(value))?;
+        Ok(Self::starting(Start::Has(prefixes)))
     }
 
     /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
@@ -734,8 +735,10 @@ impl Traversal {
         if !indexes.get(&key).is_some_and(|k| k.range()) {
             return Err(GraphError::NotIndexed(key));
         }
-        let range = range_of(&key, &predicate).ok_or(GraphError::NotRangeIndexable(predicate))?;
-        Ok(Self::starting(Start::Range(vec![range])))
+        let shards = indexes.shards(&key);
+        let ranges =
+            range_of(&key, &predicate, shards).ok_or(GraphError::NotRangeIndexable(predicate))?;
+        Ok(Self::starting(Start::Range(ranges)))
     }
 
     /// Keeps the traversers whose vertex id is one of `ids`, as Gremlin's `hasId`. It reads
@@ -3613,7 +3616,13 @@ mod tests {
     async fn steps_follow_an_index_start() {
         let mut store = Store::new();
         store.items.insert(
-            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")).unwrap(),
+            crate::keys::index_key(
+                &age(),
+                &Value::Int(42),
+                &v("alice"),
+                crate::domain::Shards::ONE,
+            )
+            .unwrap(),
             Item::Index,
         );
 
@@ -4165,7 +4174,13 @@ mod tests {
     async fn steps_follow_a_range_start() {
         let mut store = Store::new();
         for (id, years) in [("alice", 42), ("bob", 30), ("carol", 42)] {
-            let item = crate::keys::range_key(&age(), &Value::Int(years), &v(id)).unwrap();
+            let item = crate::keys::range_key(
+                &age(),
+                &Value::Int(years),
+                &v(id),
+                crate::domain::Shards::ONE,
+            )
+            .unwrap();
             store.items.insert(item, Item::Index);
         }
         let traversal =
@@ -4745,7 +4760,13 @@ mod tests {
     async fn a_path_from_an_index_start_begins_at_the_found_vertex() {
         let mut store = Store::new();
         store.items.insert(
-            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")).unwrap(),
+            crate::keys::index_key(
+                &age(),
+                &Value::Int(42),
+                &v("alice"),
+                crate::domain::Shards::ONE,
+            )
+            .unwrap(),
             Item::Index,
         );
         let indexed = declared(&["age"]);
@@ -5165,7 +5186,13 @@ mod tests {
 
         let mut store = Store::new();
         store.items.insert(
-            crate::keys::index_key(&age(), &Value::Int(42), &v("alice")).unwrap(),
+            crate::keys::index_key(
+                &age(),
+                &Value::Int(42),
+                &v("alice"),
+                crate::domain::Shards::ONE,
+            )
+            .unwrap(),
             Item::Index,
         );
         let friends = Traversal::v_has(&declared(&["age"]), age(), Value::Int(42))
@@ -6035,9 +6062,13 @@ mod tests {
                 let mut properties = BTreeMap::new();
                 if let Some(years) = years {
                     let value = Value::Int(years);
-                    let index = crate::keys::index_key(&age(), &value, &v(id)).unwrap();
+                    let index =
+                        crate::keys::index_key(&age(), &value, &v(id), crate::domain::Shards::ONE)
+                            .unwrap();
                     store.items.insert(index, Item::Index);
-                    let range = crate::keys::range_key(&age(), &value, &v(id)).unwrap();
+                    let range =
+                        crate::keys::range_key(&age(), &value, &v(id), crate::domain::Shards::ONE)
+                            .unwrap();
                     store.items.insert(range, Item::Index);
                     properties.insert("age".to_owned(), value);
                 }
@@ -6174,9 +6205,13 @@ mod tests {
                 ("s", Value::Str("2.5".into())),
             ];
             for (id, value) in meters {
-                let index = crate::keys::index_key(&reading(), &value, &v(id)).unwrap();
+                let index =
+                    crate::keys::index_key(&reading(), &value, &v(id), crate::domain::Shards::ONE)
+                        .unwrap();
                 store.items.insert(index, Item::Index);
-                let range = crate::keys::range_key(&reading(), &value, &v(id)).unwrap();
+                let range =
+                    crate::keys::range_key(&reading(), &value, &v(id), crate::domain::Shards::ONE)
+                        .unwrap();
                 store.items.insert(range, Item::Index);
                 let record = Record {
                     label: "meter".into(),

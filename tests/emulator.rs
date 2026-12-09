@@ -688,6 +688,42 @@ async fn integers_and_floats_index_as_one_number_in_dynamodb() {
     assert_eq!(between.unwrap(), vec![v("alice")]);
 }
 
+/// Given "team" over 4 shards (both kinds) in DynamoDB and alice, bob and carol in team x aged
+/// 30, 40 and 50, dave in team y aged 60, when x and the ages from 35 are looked up, then
+/// each finds its vertices across the shards.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_sharded_index_is_read_from_every_shard_in_dynamodb() {
+    let (client, table) = shared_table("sharded").await;
+    let (team, age) = (ns("team"), ns("age"));
+    let shards = |n| grady_db::domain::Shards::parse(n).unwrap();
+    let indexes = Indexes::new()
+        .sharded(key("team"), IndexKind::Both, shards(4))
+        .sharded(key("age"), IndexKind::Range, shards(3));
+    let g = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .indexes(indexes)
+        .build();
+    for (id, t, a) in [
+        ("alice", "x", 30),
+        ("bob", "x", 40),
+        ("carol", "x", 50),
+        ("dave", "y", 60),
+    ] {
+        let props = [(team.clone(), Value::from(t)), (age.clone(), Value::Int(a))];
+        unthrottled(async || g.add_vertex(ns(id).as_str(), "person", props.clone()).await)
+            .await
+            .unwrap();
+    }
+
+    let mut found = g.v_has(team.as_str(), "x").ids().await.unwrap();
+    found.sort();
+    assert_eq!(found, [v("alice"), v("bob"), v("carol")]);
+    let mut older = g.v_has_where(age.as_str(), gte(35)).ids().await.unwrap();
+    older.sort();
+    assert_eq!(older, [v("bob"), v("carol"), v("dave")]);
+}
+
 /// Given a handle that splits writes, when alice is added with 120 both-indexed properties
 /// (240 index items), all set to 2 along with 150 unindexed ones, and deleted, then DynamoDB
 /// takes each part: the indexes find her by the new values only, then not at all.
@@ -1766,7 +1802,7 @@ async fn a_range_beyond_one_query_page_is_all_read() {
     for chunk in ids.chunks(25) {
         let writes = chunk.iter().map(|id| {
             let value = Value::Str(format!("{}{}", &id[1..], "t".repeat(980)));
-            let key = range_key(&bulk, &value, &v(id)).unwrap();
+            let key = range_key(&bulk, &value, &v(id), grady_db::domain::Shards::ONE).unwrap();
             let put = PutRequest::builder()
                 .item("pk", AttributeValue::S(key.pk))
                 .item("sk", AttributeValue::S(key.sk))

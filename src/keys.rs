@@ -381,8 +381,16 @@ pub fn vertex_key(vertex: &VertexId) -> Key {
 /// The sort key of every vertex item.
 pub const VERTEX: &str = "V";
 
-// shortcut: all vertices sharing one key and value are in one partition; bucket it when a value gets hot.
-fn index_partition(key: &PropertyKey, value: &Value) -> Option<String> {
+/// `key`, then the shard and count when there is more than one: a key has no `#` and a type
+/// tag is a letter, so a count never names a shard of an unsharded layout or of another count.
+fn sharded(key: &PropertyKey, shard: u16, shards: Shards) -> String {
+    match shards.get() {
+        1 => key.as_str().to_owned(),
+        n => format!("{}{SEP}{shard}/{n}", key.as_str()),
+    }
+}
+
+fn index_partition(key: &str, value: &Value) -> Option<String> {
     // The type tag keeps Int(42) and Str("42") apart; the value comes last, so it may contain `#`.
     let value = match value {
         Value::Str(s) => format!("S{SEP}{s}"),
@@ -396,7 +404,7 @@ fn index_partition(key: &PropertyKey, value: &Value) -> Option<String> {
         Value::Bool(b) => format!("B{SEP}{b}"),
         Value::List(_) | Value::Map(_) => return None,
     };
-    Some(format!("P{SEP}{}{SEP}{value}", key.as_str()))
+    Some(format!("P{SEP}{key}{SEP}{value}"))
 }
 
 /// The shard of `shards` that holds `vertex`'s index items: FNV-1a (64 bit) of its id's bytes.
@@ -413,20 +421,30 @@ pub fn shard_of(vertex: &VertexId, shards: Shards) -> u16 {
 
 /// The key of the item that makes `vertex` findable by `key = value`; `None` for a list or
 /// a map, which are not indexed.
-pub fn index_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Option<Key> {
+pub fn index_key(
+    key: &PropertyKey,
+    value: &Value,
+    vertex: &VertexId,
+    shards: Shards,
+) -> Option<Key> {
+    let key = sharded(key, shard_of(vertex, shards), shards);
     Some(Key {
-        pk: index_partition(key, value)?,
+        pk: index_partition(&key, value)?,
         sk: partition(vertex),
     })
 }
 
-/// Partition and sort-key prefix matching every vertex with `key = value`; `None` for a list
-/// or a map.
-pub fn index_prefix(key: &PropertyKey, value: &Value) -> Option<Key> {
-    Some(Key {
-        pk: index_partition(key, value)?,
-        sk: format!("V{SEP}"),
-    })
+/// Partition and sort-key prefix matching every vertex with `key = value`, one per shard;
+/// `None` for a list or a map.
+pub fn index_prefix(key: &PropertyKey, value: &Value, shards: Shards) -> Option<Vec<Key>> {
+    (0..shards.get())
+        .map(|shard| {
+            Some(Key {
+                pk: index_partition(&sharded(key, shard, shards), value)?,
+                sk: format!("V{SEP}"),
+            })
+        })
+        .collect()
 }
 
 /// The vertex an index item points at; `None` if the key is not an index key.
@@ -439,9 +457,8 @@ pub fn vertex_from_index_key(key: &Key) -> Option<VertexId> {
 /// before its extensions; indexed text may not contain it.
 pub const END: char = '\0';
 
-// shortcut: all vertices with one key and value type share a partition; bucket when it gets hot.
-fn range_partition(key: &PropertyKey, tag: char) -> String {
-    format!("R{SEP}{}{SEP}{tag}", key.as_str())
+fn range_partition(key: &str, tag: char) -> String {
+    format!("R{SEP}{key}{SEP}{tag}")
 }
 
 /// Type tag and order-preserving text of `value`: byte-wise order of the text is value order.
@@ -512,10 +529,15 @@ pub fn earlier_index_keys(key: &PropertyKey, value: &Value, vertex: &VertexId) -
 
 /// The item that makes `vertex` findable by a range over `key`; `None` for a bool, list or map.
 /// A text value must not contain [`END`].
-pub fn range_key(key: &PropertyKey, value: &Value, vertex: &VertexId) -> Option<Key> {
+pub fn range_key(
+    key: &PropertyKey,
+    value: &Value,
+    vertex: &VertexId,
+    shards: Shards,
+) -> Option<Key> {
     let (tag, text) = ordered(value)?;
     Some(Key {
-        pk: range_partition(key, tag),
+        pk: range_partition(&sharded(key, shard_of(vertex, shards), shards), tag),
         sk: format!("{text}{END}{}", escape(vertex.as_str())),
     })
 }
@@ -536,9 +558,9 @@ impl KeyRange {
     }
 }
 
-/// The range index items of `key` whose value satisfies `predicate`. `None` if the range
+/// The range index items of `key` whose value satisfies `predicate`, one range per shard. `None` if the range
 /// index cannot answer it: `Neq`, a bool, list or map, a number with a string, or text containing [`END`].
-pub fn range_of(key: &PropertyKey, predicate: &Predicate) -> Option<KeyRange> {
+pub fn range_of(key: &PropertyKey, predicate: &Predicate, shards: Shards) -> Option<Vec<KeyRange>> {
     // Every item of value v sorts strictly between "v\0" and "v\u{1}": its id is non-empty
     // and its value has no NUL, so neither bound is ever an item.
     let bound = |value: &Value, above: bool| {
@@ -568,11 +590,12 @@ pub fn range_of(key: &PropertyKey, predicate: &Predicate) -> Option<KeyRange> {
         }
         Predicate::Neq(_) => return None,
     };
-    Some(KeyRange {
-        pk: range_partition(key, tag),
-        from,
-        to,
-    })
+    let range = |shard| KeyRange {
+        pk: range_partition(&sharded(key, shard, shards), tag),
+        from: from.clone(),
+        to: to.clone(),
+    };
+    Some((0..shards.get()).map(range).collect())
 }
 
 /// The vertex a range item points at; `None` if the key is not a range key.
@@ -852,6 +875,38 @@ pub fn vertex_from_membership_key(key: &Key) -> Option<VertexId> {
 mod tests {
     use super::*;
 
+    /// Given "age" spread over 4 shards, where alice hashes to shard 3
+    /// When her index items and the lookups of 42 are keyed
+    /// Then the shard and count follow the key, and a lookup covers every shard
+    #[test]
+    fn a_sharded_index_names_the_shard_and_count_after_the_key() {
+        let (alice, four) = (VertexId::parse("alice").unwrap(), Shards::parse(4).unwrap());
+        let item = index_key(&age(), &Value::Int(42), &alice, four).unwrap();
+        assert_eq!(item, key("P#age#3/4#N#42", "V#alice"));
+        assert_eq!(vertex_from_index_key(&item), Some(alice.clone()));
+        let range = range_key(&age(), &Value::Int(42), &alice, four).unwrap();
+        assert_eq!(range.pk, "R#age#3/4#N");
+        assert_eq!(vertex_from_range_key(&range), Some(alice));
+        let prefixes = index_prefix(&age(), &Value::Int(42), four).unwrap();
+        let pks: Vec<_> = prefixes.iter().map(|p| p.pk.as_str()).collect();
+        assert_eq!(
+            pks,
+            [
+                "P#age#0/4#N#42",
+                "P#age#1/4#N#42",
+                "P#age#2/4#N#42",
+                "P#age#3/4#N#42"
+            ]
+        );
+        let ranges = range_of(&age(), &Predicate::Eq(Value::Int(42)), four).unwrap();
+        let pks: Vec<_> = ranges.iter().map(|r| r.pk.as_str()).collect();
+        assert_eq!(
+            pks,
+            ["R#age#0/4#N", "R#age#1/4#N", "R#age#2/4#N", "R#age#3/4#N"]
+        );
+        assert!(in_range(&ranges[3], &range));
+    }
+
     /// Given the published FNV-1a 64 test vectors ("" and "a"; "foobar" is 0x85944171f73967e8)
     /// When ids are spread over shards
     /// Then each lands on its hash modulo the count, and one shard holds everything
@@ -1005,9 +1060,11 @@ mod tests {
     #[test]
     fn an_index_item_is_keyed_by_property_and_value_then_vertex() {
         let alice = VertexId::parse("alice").unwrap();
-        let item = index_key(&age(), &Value::Int(42), &alice).unwrap();
+        let item = index_key(&age(), &Value::Int(42), &alice, Shards::ONE).unwrap();
         assert_eq!(item, key("P#age#N#42", "V#alice"));
-        let prefix = index_prefix(&age(), &Value::Int(42)).unwrap();
+        let prefix = index_prefix(&age(), &Value::Int(42), Shards::ONE)
+            .unwrap()
+            .remove(0);
         assert_eq!(prefix.pk, item.pk);
         assert!(item.sk.starts_with(&prefix.sk));
         assert!(!prefix.sk.is_empty());
@@ -1018,14 +1075,38 @@ mod tests {
     fn values_of_different_types_or_keys_have_different_index_partitions() {
         let name = PropertyKey::parse("name").unwrap();
         let partitions = [
-            index_prefix(&age(), &Value::Int(42)).unwrap().pk,
-            index_prefix(&age(), &Value::Str("42".into())).unwrap().pk,
-            index_prefix(&age(), &Value::Int(-42)).unwrap().pk,
-            index_prefix(&age(), &Value::Bool(true)).unwrap().pk,
-            index_prefix(&age(), &Value::Str("true".into())).unwrap().pk,
-            index_prefix(&name, &Value::Int(42)).unwrap().pk,
-            index_prefix(&name, &Value::Str("a#b".into())).unwrap().pk,
-            index_prefix(&name, &Value::Str("a".into())).unwrap().pk,
+            index_prefix(&age(), &Value::Int(42), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            index_prefix(&age(), &Value::Str("42".into()), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            index_prefix(&age(), &Value::Int(-42), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            index_prefix(&age(), &Value::Bool(true), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            index_prefix(&age(), &Value::Str("true".into()), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            index_prefix(&name, &Value::Int(42), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            index_prefix(&name, &Value::Str("a#b".into()), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            index_prefix(&name, &Value::Str("a".into()), Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
         ];
         let distinct: std::collections::BTreeSet<_> = partitions.iter().collect();
         assert_eq!(distinct.len(), partitions.len());
@@ -1045,7 +1126,9 @@ mod tests {
     fn ids_in_sort_key_order(items: &[(Value, &str)]) -> Vec<String> {
         let mut keys: Vec<Key> = items
             .iter()
-            .map(|(value, id)| range_key(&age(), value, &VertexId::parse(id).unwrap()).unwrap())
+            .map(|(value, id)| {
+                range_key(&age(), value, &VertexId::parse(id).unwrap(), Shards::ONE).unwrap()
+            })
             .collect();
         keys.sort_by(|a, b| a.sk.cmp(&b.sk));
         keys.iter()
@@ -1100,14 +1183,17 @@ mod tests {
     fn a_range_item_is_keyed_by_property_and_type_then_value_and_vertex() {
         let alice = VertexId::parse("alice").unwrap();
         assert_eq!(
-            range_key(&age(), &Value::Int(-1), &alice),
+            range_key(&age(), &Value::Int(-1), &alice, Shards::ONE),
             Some(key("R#age#N", "400fffffffffffff8000\0alice"))
         );
         assert_eq!(
-            range_key(&age(), &Value::Str("a#".into()), &alice),
+            range_key(&age(), &Value::Str("a#".into()), &alice, Shards::ONE),
             Some(key("R#age#S", "a#\0alice"))
         );
-        assert_eq!(range_key(&age(), &Value::Bool(true), &alice), None);
+        assert_eq!(
+            range_key(&age(), &Value::Bool(true), &alice, Shards::ONE),
+            None
+        );
     }
 
     #[test]
@@ -1152,11 +1238,11 @@ mod tests {
             .iter()
             .flat_map(|value| {
                 ids.iter()
-                    .map(move |id| (value, range_key(&age(), value, id).unwrap()))
+                    .map(move |id| (value, range_key(&age(), value, id, Shards::ONE).unwrap()))
             })
             .collect();
         for predicate in predicates(values) {
-            let range = range_of(&age(), &predicate).unwrap();
+            let range = range_of(&age(), &predicate, Shards::ONE).unwrap().remove(0);
             for (value, item) in &items {
                 assert_eq!(
                     in_range(&range, item),
@@ -1197,14 +1283,22 @@ mod tests {
     /// and bounds are open where the predicate has none.
     #[test]
     fn a_range_is_in_the_partition_of_its_type() {
-        let open_above = range_of(&age(), &Predicate::Gte(Value::Int(-1))).unwrap();
+        let open_above = range_of(&age(), &Predicate::Gte(Value::Int(-1)), Shards::ONE)
+            .unwrap()
+            .remove(0);
         let expected = KeyRange {
             pk: "R#age#N".into(),
             from: Some("400fffffffffffff8000\0".into()),
             to: None,
         };
         assert_eq!(open_above, expected);
-        let open_below = range_of(&age(), &Predicate::Lte(Value::Str("a#".into()))).unwrap();
+        let open_below = range_of(
+            &age(),
+            &Predicate::Lte(Value::Str("a#".into())),
+            Shards::ONE,
+        )
+        .unwrap()
+        .remove(0);
         let expected = KeyRange {
             pk: "R#age#S".into(),
             from: None,
@@ -1226,7 +1320,11 @@ mod tests {
             Predicate::Lt(s("a\0b")),
             Predicate::Between(s("a"), s("b\0")),
         ] {
-            assert_eq!(range_of(&age(), &predicate), None, "{predicate:?}");
+            assert_eq!(
+                range_of(&age(), &predicate, Shards::ONE),
+                None,
+                "{predicate:?}"
+            );
         }
     }
 
@@ -1234,11 +1332,16 @@ mod tests {
     /// between(30, 30) is not, though it matches nothing.
     #[test]
     fn a_between_with_its_bounds_reversed_is_empty() {
-        let between =
-            |lo, hi| range_of(&age(), &Predicate::Between(Value::Int(lo), Value::Int(hi)));
-        assert!(between(31, 30).unwrap().is_empty());
-        assert!(!between(30, 30).unwrap().is_empty());
-        assert!(!between(30, 31).unwrap().is_empty());
+        let between = |lo, hi| {
+            range_of(
+                &age(),
+                &Predicate::Between(Value::Int(lo), Value::Int(hi)),
+                Shards::ONE,
+            )
+        };
+        assert!(between(31, 30).unwrap()[0].is_empty());
+        assert!(!between(30, 30).unwrap()[0].is_empty());
+        assert!(!between(30, 31).unwrap()[0].is_empty());
     }
 
     fn tree() -> TreeName {
@@ -1488,9 +1591,9 @@ mod tests {
             let member = membership_key(&tree(), a);
             assert_eq!(vertex_from_membership_key(&member).as_ref(), Some(a));
             for value in [Value::Int(-1), Value::Str("a#b".into())] {
-                let index = index_key(&age(), &value, a).unwrap();
+                let index = index_key(&age(), &value, a, Shards::ONE).unwrap();
                 assert_eq!(vertex_from_index_key(&index).as_ref(), Some(a));
-                let range = range_key(&age(), &value, a).unwrap();
+                let range = range_key(&age(), &value, a, Shards::ONE).unwrap();
                 assert_eq!(vertex_from_range_key(&range).as_ref(), Some(a));
             }
         }
@@ -1536,9 +1639,14 @@ mod tests {
     fn range_bounds_hold_for_hostile_ids() {
         let int = Value::Int;
         for id in hostile_ids() {
-            let items = [29, 30, 31].map(|i| (int(i), range_key(&age(), &int(i), &id).unwrap()));
+            let items = [29, 30, 31].map(|i| {
+                (
+                    int(i),
+                    range_key(&age(), &int(i), &id, Shards::ONE).unwrap(),
+                )
+            });
             for predicate in predicates(&[int(29), int(30), int(31)]) {
-                let range = range_of(&age(), &predicate).unwrap();
+                let range = range_of(&age(), &predicate, Shards::ONE).unwrap().remove(0);
                 for (value, item) in &items {
                     let expected = predicate.test(value);
                     assert_eq!(in_range(&range, item), expected, "{predicate:?} {id:?}");
@@ -1585,7 +1693,7 @@ mod tests {
     #[test]
     fn a_number_is_indexed_by_its_value_whatever_its_type() {
         let alice = VertexId::parse("alice").unwrap();
-        let pk = |value: &Value| index_key(&age(), value, &alice).unwrap().pk;
+        let pk = |value: &Value| index_key(&age(), value, &alice, Shards::ONE).unwrap().pk;
         assert_eq!(pk(&float(1.0)), "P#age#N#1");
         assert_eq!(pk(&Value::Int(1)), "P#age#N#1");
         assert_eq!(pk(&float(0.1)), "P#age#N#1e-1");
@@ -1593,7 +1701,7 @@ mod tests {
         assert_eq!(pk(&float(-0.0)), "P#age#N#0");
         assert_eq!(pk(&Value::Int((1 << 53) + 1)), "P#age#N#9007199254740993");
         assert_eq!(pk(&float(9007199254740992.0)), "P#age#N#9007199254740992");
-        let sk = |value: &Value| range_key(&age(), value, &alice).unwrap();
+        let sk = |value: &Value| range_key(&age(), value, &alice, Shards::ONE).unwrap();
         assert_eq!(
             sk(&float(1.0)),
             key("R#age#N", "bff00000000000008000\0alice")
@@ -1675,7 +1783,13 @@ mod tests {
     #[test]
     fn a_between_of_an_integer_and_a_float_is_one_range() {
         let between = Predicate::Between(Value::Int(0), float(1.0));
-        assert_eq!(range_of(&age(), &between).unwrap().pk, "R#age#N");
+        assert_eq!(
+            range_of(&age(), &between, Shards::ONE)
+                .unwrap()
+                .remove(0)
+                .pk,
+            "R#age#N"
+        );
     }
 
     /// Given a list and a map, then neither has an equality or range index item, and the range
@@ -1688,11 +1802,11 @@ mod tests {
             Value::Map([("a".to_owned(), Value::Int(1))].into()),
         ];
         for value in nested {
-            assert_eq!(index_key(&age(), &value, &alice), None);
-            assert_eq!(index_prefix(&age(), &value), None);
-            assert_eq!(range_key(&age(), &value, &alice), None);
+            assert_eq!(index_key(&age(), &value, &alice, Shards::ONE), None);
+            assert_eq!(index_prefix(&age(), &value, Shards::ONE), None);
+            assert_eq!(range_key(&age(), &value, &alice, Shards::ONE), None);
             for predicate in [Predicate::Eq(value.clone()), Predicate::Gte(value.clone())] {
-                assert_eq!(range_of(&age(), &predicate), None);
+                assert_eq!(range_of(&age(), &predicate, Shards::ONE), None);
             }
         }
     }
