@@ -429,7 +429,10 @@ impl Memory {
 
     fn rehang(&self, write: Rehang) -> Result<(), StoreError> {
         let edges = write.reindex.as_ref().map_or(0, |r| r.edges.len());
-        let edge = write.edge.as_ref().map_or(0, |e| 2 + e.delete.len() + 2);
+        // Each parent's update, the deletes, and the two puts (or checks of a kept edge).
+        let edge = (write.edge.as_ref()).map_or(0, |e| {
+            usize::from(e.from.is_some()) + 1 + e.delete.len() + 2
+        });
         transaction(2 + edges + edge + usize::from(write.under.is_some()))?;
         let mut items = self.items();
         if !matches!(items.get(&write.vertex), Some(Item::Vertex(_))) {

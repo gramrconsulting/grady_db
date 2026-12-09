@@ -2700,6 +2700,11 @@ async fn a_tree_declared_late_is_attached_in_dynamodb() {
     assert_eq!(weights.unwrap().len(), 1);
     let since = g.v([ns("r")]).out_e("has").has("since", 1).count().await;
     assert_eq!(since.unwrap(), 1);
+    let early = g.remove_edge(ns("r"), "has", ns("a")).await;
+    assert!(
+        matches!(early, Err(GraphError::TreeHasChildren(..))),
+        "{early:?}"
+    );
     for (source, label, target) in [("m", "in", "h"), ("m", "weight", "x"), ("a", "has", "m")] {
         unthrottled(async || g.remove_edge(ns(source), label, ns(target)).await)
             .await

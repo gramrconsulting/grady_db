@@ -1700,12 +1700,12 @@ where
 /// the tree was not declared, keeping that edge and its properties: each gets the next
 /// ordinal under its parent, its path, ancestors and membership item, and its declared
 /// out-edges their index keys, one transaction each. A vertex already attached under the
-/// parent it is reached from is passed through. Returns how many it attached. Start from a
-/// root of the tree: a vertex below `root` that heads children of its own while not attached
-/// is refused (`TreeHasChildren`), as is one attached under another parent
-/// (`TreeParentExists`) or one above its parent (`TreeLoop`). Not atomic: on an error, call
-/// it again, which skips what is done (after `ReindexIncomplete`, also run
-/// [`reindex_out_edges`] on the vertex it names).
+/// parent it is reached from is passed through; one that already heads an attached branch
+/// (a backfill started from it) brings the branch along, rewritten as a move rewrites it.
+/// Returns how many it attached. Refused for a vertex attached under another parent
+/// (`TreeParentExists`) or above its parent (`TreeLoop`). Not atomic: on an error, call it
+/// again, which skips what is done (after `ReindexIncomplete`, also run
+/// [`reindex_out_edges`] on the vertex it names). No move in the tree while it runs.
 #[allow(clippy::too_many_arguments)]
 pub async fn reindex_tree<G, GF, E, EF, O, OF, M, MF, R, RF>(
     tree: &TreeName,
@@ -1735,9 +1735,20 @@ where
         Parent::Source => Direction::Out,
         Parent::Target => Direction::In,
     };
+    let walk = Walk {
+        tree,
+        declared,
+        trees,
+        down,
+        get_vertices_fn: &get_vertices_fn,
+        query_edges_fn: &query_edges_fn,
+        rehang_fn: &rehang_fn,
+        reindex_edges_fn: &reindex_edges_fn,
+    };
     let mut attached = 0;
     let mut queue = std::collections::VecDeque::from([root.clone()]);
     while let Some(u) = queue.pop_front() {
+        let mut walked = false;
         let read = get_vertices_fn(vec![vertex_key(&u)])
             .await
             .map_err(storage)?;
@@ -1772,6 +1783,24 @@ where
                 };
                 let before = ancestors_in(c, child, tree)?;
                 if before.last() == Some(&u) {
+                    // A branch attached before `u` was: give it `u`'s place, once.
+                    if before != ancestors && !walked {
+                        let label = &edges[c].label;
+                        let tree_edge = |p: &VertexId, c: &VertexId| match declared.parent {
+                            Parent::Source => Edge {
+                                source: p.clone(),
+                                label: label.clone(),
+                                target: c.clone(),
+                            },
+                            Parent::Target => Edge {
+                                source: c.clone(),
+                                label: label.clone(),
+                                target: p.clone(),
+                            },
+                        };
+                        walk.below(&u, tree_edge).await?;
+                        walked = true;
+                    }
                     queue.push_back(c.clone());
                     continue;
                 }
@@ -1780,9 +1809,6 @@ where
                 }
                 if ancestors.contains(c) {
                     return Err(GraphError::TreeLoop(tree.clone(), c.clone()));
-                }
-                if (child.trees.get(tree.as_str())).is_some_and(|p| p.children > 0) {
-                    return Err(GraphError::TreeHasChildren(tree.clone(), c.clone()));
                 }
                 let ordinal = next_ordinal_fn((vertex_key(&u), tree.as_str().to_owned()));
                 let ordinal = ordinal.await.map_err(|e| match e {

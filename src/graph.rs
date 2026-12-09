@@ -1530,19 +1530,19 @@ mod tests {
         );
     }
 
-    /// Given x under both a and b, and s under m under r, all added before the tree
-    /// When the tree is reindexed from a then b, and from m then r
-    /// Then x's second parent is refused, and so is m, which heads children unattached
+    /// Given x under both a and b, and p under q under p, all added before the tree
+    /// When the tree is reindexed from a then b, and from p
+    /// Then x's second parent is refused, and so is the cycle
     #[tokio::test]
-    async fn a_late_tree_refuses_a_second_parent_or_a_start_below_the_root() {
+    async fn a_late_tree_refuses_a_second_parent_or_a_cycle() {
         let (plain, g) = late_tree();
-        for id in ["a", "b", "x", "r", "m", "s"] {
+        for id in ["a", "b", "x", "p", "q"] {
             plain
                 .add_vertex(id, "node", Properties::new())
                 .await
                 .unwrap();
         }
-        for (source, target) in [("a", "x"), ("b", "x"), ("r", "m"), ("m", "s")] {
+        for (source, target) in [("a", "x"), ("b", "x"), ("p", "q"), ("q", "p")] {
             plain
                 .add_edge(source, "has_node", target, Properties::new())
                 .await
@@ -1555,12 +1555,79 @@ mod tests {
             matches!(second, Err(GraphError::TreeParentExists(_, ref x)) if *x == v("x")),
             "{second:?}"
         );
-        assert_eq!(g.reindex_tree("nodes", "m").await.unwrap(), 1);
-        let below = g.reindex_tree("nodes", "r").await;
+        let cycle = g.reindex_tree("nodes", "p").await;
         assert!(
-            matches!(below, Err(GraphError::TreeHasChildren(_, ref m)) if *m == v("m")),
-            "{below:?}"
+            matches!(cycle, Err(GraphError::TreeLoop(_, ref p)) if *p == v("p")),
+            "{cycle:?}"
         );
+    }
+
+    /// Given s under m under r added before the tree, and the tree reindexed from m first
+    /// When it is reindexed from the root r
+    /// Then m is attached under r with its branch: s two levels below r, its path rewritten
+    #[tokio::test]
+    async fn a_late_tree_brings_a_branch_attached_first_along() {
+        let (plain, g) = late_tree();
+        for id in ["r", "m", "s"] {
+            plain
+                .add_vertex(id, "node", Properties::new())
+                .await
+                .unwrap();
+        }
+        for (source, target) in [("r", "m"), ("m", "s")] {
+            plain
+                .add_edge(source, "has_node", target, Properties::new())
+                .await
+                .unwrap();
+        }
+        assert_eq!(g.reindex_tree("nodes", "m").await.unwrap(), 1);
+
+        assert_eq!(g.reindex_tree("nodes", "r").await.unwrap(), 1);
+
+        let ancestors = g.v(["s"]).ancestors("nodes").ids().await.unwrap();
+        assert_eq!(ancestors.len(), 2);
+        assert_eq!(
+            g.v(["r"]).descendants("nodes", None).count().await.unwrap(),
+            2
+        );
+        assert_eq!(
+            g.v(["m"]).descendants("nodes", None).ids().await.unwrap(),
+            [v("s")]
+        );
+    }
+
+    /// Given meter with 96 weight edges under site, added before the tree
+    /// When the tree is reindexed from site
+    /// Then all 96 are indexed: 95 in meter's attach, the last one after it
+    #[tokio::test]
+    async fn a_late_tree_indexes_more_out_edges_than_one_transaction_holds() {
+        let (plain, g) = late_tree();
+        for id in ["site", "meter"] {
+            plain
+                .add_vertex(id, "node", Properties::new())
+                .await
+                .unwrap();
+        }
+        plain
+            .add_edge("site", "has_meter", "meter", Properties::new())
+            .await
+            .unwrap();
+        for i in 0..96 {
+            let sensor = format!("s{i:02}");
+            plain
+                .add_vertex(sensor.as_str(), "sensor", Properties::new())
+                .await
+                .unwrap();
+            plain
+                .add_edge("meter", "weight", sensor.as_str(), Properties::new())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(g.reindex_tree("nodes", "site").await.unwrap(), 1);
+
+        let weights = g.v(["site"]).subtree_out_e("nodes", "weight").count().await;
+        assert_eq!(weights.unwrap(), 96);
     }
 
     /// The memory's storage, each call counted in `calls`.
