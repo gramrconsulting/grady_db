@@ -20,7 +20,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
   - `get_vertices_fn` (`Fn(Vec<Key>)`): batch vertex reads, at most 100 keys. Adapter: `dynamodb::get_vertices` with `Read::Eventual` (every adapter read takes a `Read`; the handle's queries read eventually).
   - `get_edges_fn` (`Fn(Vec<Key>)`): batch edge item reads for hops by key, at most 100 distinct keys, returning the items that exist. Adapter: `dynamodb::get_edges`.
   - `query_prefix_fn` (`Fn(Key)`): the equality-index start. Adapter: `dynamodb::query_prefix`.
-  - `query_range_fn` (`FnOnce(KeyRange)`): the range-index start only. Adapter: `dynamodb::query_range`.
+  - `query_range_fn` (`Fn(KeyRange)`): the range-index start only, once per shard. Adapter: `dynamodb::query_range`.
 - A hop queries each distinct vertex once per direction (and per label for `Labels::any_of`), however many traversers sit there. A query follows all pages.
 - Vertices are read through a per-run cache: each vertex at most once per run, in batches of up to 100 distinct ids, never an empty batch.
 - A hop by key (`out_e_to`, `in_e_from`, `both_e_with`, `out_to`, `in_from`, `both_with`) makes no query. For n distinct vertices, L labels and m other-end ids it names n·L·m edge keys per direction and reads them in exactly ceil(n·L·m/100) batches, whatever the vertices' degrees; an empty label or id set makes no call. Edge keys go through the same per-run cache as vertices (a key with no item is remembered too), so keys read earlier in the run cost nothing.
