@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use crate::domain::Float;
 use crate::domain::{
-    Direction, Edge, Label, Predicate, PropertyKey, SEP, TreeName, Value, VertexId, whole,
+    Direction, Edge, Label, Predicate, PropertyKey, SEP, Shards, TreeName, Value, VertexId, whole,
 };
 
 /// A full item key, or a partition key plus sort-key prefix for a query.
@@ -397,6 +397,18 @@ fn index_partition(key: &PropertyKey, value: &Value) -> Option<String> {
         Value::List(_) | Value::Map(_) => return None,
     };
     Some(format!("P{SEP}{}{SEP}{value}", key.as_str()))
+}
+
+/// The shard of `shards` that holds `vertex`'s index items: FNV-1a (64 bit) of its id's bytes.
+// The hash is part of the storage layout: changing it strands every sharded index item.
+pub fn shard_of(vertex: &VertexId, shards: Shards) -> u16 {
+    let hash = vertex
+        .as_str()
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    (hash % u64::from(shards.get())) as u16
 }
 
 /// The key of the item that makes `vertex` findable by `key = value`; `None` for a list or
@@ -839,6 +851,28 @@ pub fn vertex_from_membership_key(key: &Key) -> Option<VertexId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Given the published FNV-1a 64 test vectors ("" and "a"; "foobar" is 0x85944171f73967e8)
+    /// When ids are spread over shards
+    /// Then each lands on its hash modulo the count, and one shard holds everything
+    #[test]
+    fn a_vertex_lands_on_its_fnv_hash_modulo_the_shards() {
+        let shards = |n| Shards::parse(n).unwrap();
+        let v = |id| VertexId::parse(id).unwrap();
+        assert_eq!(
+            shard_of(&v("a"), shards(u16::MAX)),
+            (0xaf63_dc4c_8601_ec8c_u64 % 65535) as u16
+        );
+        assert_eq!(
+            shard_of(&v("foobar"), shards(1000)),
+            (0x8594_4171_f739_67e8_u64 % 1000) as u16
+        );
+        assert_eq!(shard_of(&v("alice"), shards(4)), 3);
+        assert_eq!(shard_of(&v("bob"), shards(4)), 0);
+        assert_eq!(shard_of(&v("carol"), shards(4)), 2);
+        assert_eq!(shard_of(&v("alice"), Shards::ONE), 0);
+        assert_eq!(Shards::parse(0), Err(crate::domain::ParseError::NoShards));
+    }
 
     fn edge(source: &str, label: &str, target: &str) -> Edge {
         Edge {

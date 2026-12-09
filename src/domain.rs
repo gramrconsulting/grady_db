@@ -26,6 +26,8 @@ pub enum ParseError {
     TreeTwice(TreeName),
     #[error("trees {0:?}, {1:?} and {2:?} all index an edge label; an edge's two items hold two")]
     EdgeLabelInThreeTrees(TreeName, TreeName, TreeName),
+    #[error("an index needs at least one shard")]
+    NoShards,
 }
 
 fn segment(kind: &'static str, s: &str) -> Result<String, ParseError> {
@@ -240,6 +242,25 @@ impl IndexKind {
 
     pub fn range(self) -> bool {
         matches!(self, Self::Range | Self::Both)
+    }
+}
+
+/// How many partitions one indexed value, or one range-indexed key, is spread over; 1 is unsharded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Shards(u16);
+
+impl Shards {
+    pub const ONE: Self = Self(1);
+
+    pub fn parse(n: u16) -> Result<Self, ParseError> {
+        match n {
+            0 => Err(ParseError::NoShards),
+            n => Ok(Self(n)),
+        }
+    }
+
+    pub fn get(self) -> u16 {
+        self.0
     }
 }
 
