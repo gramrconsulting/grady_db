@@ -711,7 +711,7 @@ impl Traversal {
     /// Refused unless `indexes` declares an equality index on `key`: there is no scan to fall back on.
     /// Refused for a list or a map, which are not indexed ([`GraphError::NotIndexable`]).
     ///
-    /// Finds only vertices added with `key` declared; reads the whole index partition.
+    /// Finds only vertices added with `key` declared; reads the whole index partition, one per shard.
     pub fn v_has(indexes: &Indexes, key: PropertyKey, value: Value) -> Result<Self, GraphError> {
         if !indexes.get(&key).is_some_and(|k| k.equality()) {
             return Err(GraphError::NotIndexed(key));
@@ -722,7 +722,7 @@ impl Traversal {
     }
 
     /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
-    /// index with one paged query. Refused unless `indexes` declares a range index on `key`,
+    /// index with one paged query per shard. Refused unless `indexes` declares a range index on `key`,
     /// and for a predicate the index cannot answer (`Neq`, a bool, a number with a string, text with NUL):
     /// there is no scan to fall back on.
     ///

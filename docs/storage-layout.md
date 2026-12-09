@@ -11,8 +11,8 @@ Everything lives in one DynamoDB table with a string partition key `pk` and a st
 | Vertex | `V#<id>` | `V` | `lbl`, `dgr`, `rev`, `crtd`, per tree `up#<tree>`, `chldn#<tree>`, `nxt#<tree>` and `pth#<tree>`, one per property |
 | Out-edge | `V#<source>` | `O#<label>#<target>` | one per property; `lblx` and `tpth` for an edge label a tree declares (below) |
 | In-edge | `V#<target>` | `I#<label>#<source>` | one per property (a copy); `lblx` and `tpth` for an edge label a second tree declares (below) |
-| Equality index | `P#<property key>#<S\|N\|B>#<value>` | `V#<id>` | none |
-| Range index | `R#<property key>#<S\|N>` | `<ordered value>\0<id>` | none |
+| Equality index | `P#<property key>#<S\|N\|B>#<value>`; sharded `P#<property key>#<shard>/<count>#<S\|N\|B>#<value>` | `V#<id>` | none |
+| Range index | `R#<property key>#<S\|N>`; sharded `R#<property key>#<shard>/<count>#<S\|N>` | `<ordered value>\0<id>` | none |
 | Membership | `V#<id>` | `T#<tree>` | `lbl`, one per property (a copy, kept in step by `update_vertex`), `tpth`, `sbtr`, `lblx`, `prnt`, `chld`; one per tree the vertex is attached in |
 
 Every `<id>`, `<source>` and `<target>` is escaped (see below). In a vertex's partition the sort keys `V`, `O#...`, `I#...` and `T#<tree>` start apart, so an edge prefix query never reads the vertex or a membership item.
@@ -61,6 +61,13 @@ A float is binary, not a number: DynamoDB reads `1.0` back as `1` and its number
   - string: itself (byte-wise UTF-8, DynamoDB's order).
 - NUL (`keys::END`) ends the value. It sorts below every other character, so a value sorts before its extensions, and the id is everything after the first NUL. Text under a range-declared key may not contain NUL: `add_vertex` and `update_vertex` refuse it with `NulInRangeText`.
 - Every item of value v sorts strictly between `v\0` and `v\u{1}`. `keys::range_of` maps each predicate to a `KeyRange` with inclusive, optionally open bounds that never equal an item: one key condition (`BETWEEN`, `>=`, `<=`). A range with lower bound above upper bound is answered with nothing and no query, as DynamoDB refuses it.
+
+### Shards
+
+- A key declared with `Indexes::sharded` and a count n above 1 has its equality and range items under n partition keys, the shard and count after the key (`P#age#3/4#N#42`). One shard counts as none: the key is as above.
+- A vertex's shard is the FNV-1a (64 bit) hash of its id's bytes modulo n (`keys::shard_of`); it is part of the layout and never changes.
+- A key has no `#` and a type tag is a letter, so the layouts of different counts never share a partition: items left from an old count are never read under a new one.
+- Writes delete the items of the counts `Indexes::was` names for the values they change or remove; `reindex_vertex` deletes them, the unsharded layout's and the current count's for the values a vertex holds.
 
 ### Path-indexed trees
 
