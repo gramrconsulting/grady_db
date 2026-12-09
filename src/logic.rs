@@ -322,6 +322,7 @@ where
         let old = properties.get(k);
         if old != new.as_ref() {
             delete.extend(old.iter().flat_map(|v| index_items(indexes, id, k, v)));
+            delete.extend(old.iter().flat_map(|v| stale_items(indexes, id, k, v)));
             put.extend(new.iter().flat_map(|v| index_items(indexes, id, k, v)));
             changed.insert(k.as_str().to_owned(), new.clone());
         }
@@ -335,8 +336,9 @@ where
     let kept: BTreeSet<Key> = delete.iter().filter(|k| put.contains(k)).cloned().collect();
     delete.retain(|k| !kept.contains(k));
     put.retain(|k| !kept.contains(k));
+    // What a delete would remove now, earlier layouts included.
     let held: usize = (properties.iter())
-        .map(|(k, v)| index_items(indexes, id, k, v).len())
+        .map(|(k, v)| index_items(indexes, id, k, v).len() + stale_items(indexes, id, k, v).len())
         .sum();
     let write = VertexUpdate {
         key,
@@ -528,7 +530,10 @@ where
     }
     let vertex = parse_vertex(id, record)?;
     let index: Vec<Key> = (vertex.properties.iter())
-        .flat_map(|(k, value)| index_items(indexes, id, k, value))
+        .flat_map(|(k, value)| {
+            let stale = stale_items(indexes, id, k, value);
+            index_items(indexes, id, k, value).into_iter().chain(stale)
+        })
         .collect();
     let write = VertexDelete {
         key,
@@ -698,6 +703,7 @@ where
                 .chain(range_key(k, value, id, Shards::ONE))
                 .chain(index_key(k, value, id, indexes.shards(k)))
                 .chain(range_key(k, value, id, indexes.shards(k)))
+                .chain(stale_items(indexes, id, k, value))
                 .chain(earlier_index_keys(k, value, id)),
         );
     }
@@ -827,6 +833,19 @@ fn index_items(indexes: &Indexes, id: &VertexId, key: &PropertyKey, value: &Valu
         .then(|| range_key(key, value, id, shards))
         .flatten();
     equality.into_iter().chain(range).collect()
+}
+
+/// The items of the layouts `indexes` says `key` had before, to delete.
+fn stale_items(indexes: &Indexes, id: &VertexId, key: &PropertyKey, value: &Value) -> Vec<Key> {
+    (indexes.earlier(key))
+        .flat_map(|shards| {
+            [
+                index_key(key, value, id, shards),
+                range_key(key, value, id, shards),
+            ]
+        })
+        .flatten()
+        .collect()
 }
 
 /// Refuses text containing NUL under a range-declared key: NUL ends a range index value.

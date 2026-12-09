@@ -1252,6 +1252,42 @@ mod tests {
         assert_eq!(calls.take(), [0, 0, 0, 0, 3, 0, 0]);
     }
 
+    /// Given alice, bob and carol named a with "name" over 4 shards
+    /// When a handle that spreads "name" over 2 and says it was over 4 renames alice to b,
+    /// reindexes bob and deletes carol, and "name" goes back to 4 shards
+    /// Then a lookup of a finds none of them: no item of the 4-shard layout is left behind
+    #[tokio::test]
+    async fn a_declared_earlier_count_leaves_no_stale_item() {
+        let (memory, name) = (Memory::new(), key("name"));
+        let shards = |n| crate::domain::Shards::parse(n).unwrap();
+        let four = Indexes::new().sharded(name.clone(), IndexKind::Equality, shards(4));
+        let two = Indexes::new()
+            .sharded(name.clone(), IndexKind::Equality, shards(2))
+            .was(name.clone(), shards(4));
+        let handle = |indexes| {
+            Graph::builder()
+                .storage(memory.storage())
+                .indexes(indexes)
+                .build()
+        };
+        let (g4, g2) = (handle(four), handle(two));
+        for id in ["alice", "bob", "carol"] {
+            g4.add_vertex(id, "person", [("name", "a".into())])
+                .await
+                .unwrap();
+        }
+
+        g2.update_vertex("alice", [("name", Some("b".into()))])
+            .await
+            .unwrap();
+        g2.reindex_vertex("bob").await.unwrap();
+        g2.delete_vertex("carol").await.unwrap();
+
+        assert_eq!(g4.v_has("name", "a").ids().await.unwrap(), []);
+        assert_eq!(g2.v_has("name", "a").ids().await.unwrap(), [v("bob")]);
+        assert_eq!(g2.v_has("name", "b").ids().await.unwrap(), [v("alice")]);
+    }
+
     /// The memory's storage, each call counted in `calls`.
     fn counted(memory: &Memory, calls: &Arc<Calls>) -> Storage {
         let s = memory.storage();

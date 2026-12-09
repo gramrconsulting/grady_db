@@ -722,6 +722,24 @@ async fn a_sharded_index_is_read_from_every_shard_in_dynamodb() {
     let mut older = g.v_has_where(age.as_str(), gte(35)).ids().await.unwrap();
     older.sort();
     assert_eq!(older, [v("bob"), v("carol"), v("dave")]);
+
+    // A handle on 2 shards that names the 4 before leaves no 4-shard item of a changed value.
+    let two = Indexes::new()
+        .sharded(key("team"), IndexKind::Both, shards(2))
+        .was(key("team"), shards(4));
+    let g2 = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .indexes(two)
+        .build();
+    let change = [(team.clone(), Some(Value::from("z")))];
+    unthrottled(async || g2.update_vertex(ns("alice").as_str(), change.clone()).await)
+        .await
+        .unwrap();
+    unthrottled(async || g2.delete_vertex(ns("bob").as_str()).await)
+        .await
+        .unwrap();
+    let found = g.v_has(team.as_str(), "x").ids().await.unwrap();
+    assert_eq!(found, [v("carol")]);
 }
 
 /// Given a handle that splits writes, when alice is added with 120 both-indexed properties

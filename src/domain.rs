@@ -267,7 +267,10 @@ impl Shards {
 /// The caller's index declaration: a plain value passed to each call, never stored. Built
 /// from `(key, kind)` pairs, each on one shard; [`Indexes::sharded`] spreads a key over more.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Indexes(BTreeMap<PropertyKey, (IndexKind, Shards)>);
+pub struct Indexes {
+    declared: BTreeMap<PropertyKey, (IndexKind, Shards)>,
+    earlier: BTreeMap<PropertyKey, BTreeSet<Shards>>,
+}
 
 impl Indexes {
     pub fn new() -> Self {
@@ -276,22 +279,38 @@ impl Indexes {
 
     /// Declares `key` on one shard, replacing what it had.
     pub fn insert(&mut self, key: PropertyKey, kind: IndexKind) {
-        self.0.insert(key, (kind, Shards::ONE));
+        self.declared.insert(key, (kind, Shards::ONE));
     }
 
     /// Declares `key` spread over `shards` partitions, replacing what it had.
     pub fn sharded(mut self, key: PropertyKey, kind: IndexKind, shards: Shards) -> Self {
-        self.0.insert(key, (kind, shards));
+        self.declared.insert(key, (kind, shards));
         self
     }
 
+    /// Says `key` was spread over `shards` before: writes and [`crate::logic::reindex_vertex`]
+    /// also delete the items of that layout, so returning to it later finds no stale ones.
+    pub fn was(mut self, key: PropertyKey, shards: Shards) -> Self {
+        self.earlier.entry(key).or_default().insert(shards);
+        self
+    }
+
+    /// The earlier shard counts of `key` that differ from its count now.
+    pub fn earlier(&self, key: &PropertyKey) -> impl Iterator<Item = Shards> + '_ {
+        let now = self.declared.get(key).map(|(_, shards)| *shards);
+        let earlier = self.earlier.get(key).into_iter().flatten().copied();
+        earlier.filter(move |shards| Some(*shards) != now)
+    }
+
     pub fn get(&self, key: &PropertyKey) -> Option<IndexKind> {
-        self.0.get(key).map(|(kind, _)| *kind)
+        self.declared.get(key).map(|(kind, _)| *kind)
     }
 
     /// The shard count of `key`; one if it is not declared.
     pub fn shards(&self, key: &PropertyKey) -> Shards {
-        self.0.get(key).map_or(Shards::ONE, |(_, shards)| *shards)
+        self.declared
+            .get(key)
+            .map_or(Shards::ONE, |(_, shards)| *shards)
     }
 }
 
