@@ -224,7 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
   - It is refused before any write if `parent` is the vertex or below it (`TreeLoop`), or if `label` is not one of the tree's edges (`NotTreeEdge`). It is also refused if the old or new edge's label is in another tree or an `edge_labels` (`MoveShared`).
   - It is not atomic. While it runs, the vertices not yet rewritten answer tree reads at their old place. If it stops after the first write, you get `MoveIncomplete`: call it again with the same arguments, which finds the vertex under `parent` and finishes the rest. If the error inside is `ReindexIncomplete`, also run `reindex_out_edges` on the vertex it names: the repeat skips vertices already in place.
   - Your part: run one move per tree at a time, and finish a `MoveIncomplete` before starting another move in that tree. The cycle check reads ancestors that are stale below an unfinished move, so two overlapping moves can build a cycle.
-- A vertex with no edges but still a parent or children in a tree (its tree edge went without the declaration) is not deleted (`VertexInTree`): add the edge back and run `g.reindex_tree`, or remove the edge with the tree declared.
+- A vertex with no edges but still a parent or children in a tree (its tree edge went without the declaration) is not deleted (`VertexInTree`): add the edge back, then remove it with the tree declared.
 
 ## The path index
 
@@ -491,8 +491,9 @@ Indexes and trees cover what was written while they were declared. After declari
 
 - `g.reindex_vertex(id)` per vertex rewrites its value index items to the handle's declaration. Run many at once with bounded concurrency, and retry `Conflict` (the vertex changed meanwhile) and `Throttled` (with backoff).
 - `g.reindex_tree(tree, root)` per root attaches, top-down, every vertex whose tree edge was added before the tree was declared. It keeps the edges and their properties, gives each vertex its path and membership item, and indexes its declared out-edges; one transaction per vertex. It returns how many it attached; calling it again skips what is done, so after an error just call it again (after `ReindexIncomplete`, also run `reindex_out_edges` on the vertex it names).
-  - Start from the tree's roots. A vertex below the start that already heads children of its own without being attached (a backfill started from it earlier) is refused (`TreeHasChildren`), as is a vertex reached from a second parent (`TreeParentExists`).
-  - While it runs, vertices not yet attached are missing from tree reads.
+  - Start from the tree's roots. A branch attached earlier from a vertex below (a backfill started there) comes along: its paths are rewritten as `move_subtree` rewrites them.
+  - A vertex reached from a second parent is refused (`TreeParentExists`), as is a cycle (`TreeLoop`); the walk from that root stops there. Remove the extra edge, then call it again.
+  - While it runs, vertices not yet attached are missing from tree reads. Run no `move_subtree` in that tree meanwhile.
 - `g.reindex_out_edges(id)` per vertex indexes the declared out-edges of a vertex already in the tree.
 
 ```rust
