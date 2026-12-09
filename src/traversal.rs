@@ -121,8 +121,9 @@ enum EdgeInPath {
 enum Start {
     Ids(Vec<VertexId>),
     Unchecked(Vec<VertexId>),
-    Has(Key),
-    Range(KeyRange),
+    // One per shard of the index.
+    Has(Vec<Key>),
+    Range(Vec<KeyRange>),
 }
 
 /// What a traversal is made of: a plain step, or a bounded repeat of plain steps.
@@ -716,7 +717,7 @@ impl Traversal {
             return Err(GraphError::NotIndexed(key));
         }
         let prefix = index_prefix(&key, &value).ok_or(GraphError::NotIndexable(value))?;
-        Ok(Self::starting(Start::Has(prefix)))
+        Ok(Self::starting(Start::Has(vec![prefix])))
     }
 
     /// Starts at every vertex whose property `key` satisfies `predicate`, read from the range
@@ -734,7 +735,7 @@ impl Traversal {
             return Err(GraphError::NotIndexed(key));
         }
         let range = range_of(&key, &predicate).ok_or(GraphError::NotRangeIndexable(predicate))?;
-        Ok(Self::starting(Start::Range(range)))
+        Ok(Self::starting(Start::Range(vec![range])))
     }
 
     /// Keeps the traversers whose vertex id is one of `ids`, as Gremlin's `hasId`. It reads
@@ -2005,7 +2006,7 @@ where
         track: bool,
     ) -> Result<(Frontier, Cache), GraphError>
     where
-        R: FnOnce(KeyRange) -> RF,
+        R: Fn(KeyRange) -> RF,
         RF: Future<Output = Result<Vec<Key>, StoreError>>,
     {
         let limit = &Limit::default();
@@ -2017,7 +2018,9 @@ where
             query_index_fn: &limit.on(self.query_index_fn),
             trees: self.trees,
         };
-        limited.walk(traversal, query_range_fn, track).await
+        limited
+            .walk(traversal, limit.on(&query_range_fn), track)
+            .await
     }
 
     async fn walk<At, R, RF>(
@@ -2027,7 +2030,7 @@ where
         track: bool,
     ) -> Result<(Frontier, Cache), GraphError>
     where
-        R: FnOnce(KeyRange) -> RF,
+        R: Fn(KeyRange) -> RF,
         RF: Future<Output = Result<Vec<Key>, StoreError>>,
     {
         if let Some(refused) = traversal.undeclared() {
@@ -2044,19 +2047,23 @@ where
             }
             Start::Unchecked(ids) => ids.clone(),
             // Index items are written with their vertex, so the vertices need no existence read.
-            Start::Has(prefix) => (self.query_prefix_fn)(prefix.clone())
+            Start::Has(prefixes) => bounded(prefixes.clone(), self.query_prefix_fn)
                 .await
                 .map_err(storage)?
                 .into_iter()
+                .flatten()
                 .map(|k| vertex_from_index_key(&k).ok_or(GraphError::CorruptKey(k)))
                 .collect::<Result<_, _>>()?,
-            Start::Range(range) if range.is_empty() => Vec::new(),
-            Start::Range(range) => query_range_fn(range.clone())
-                .await
-                .map_err(storage)?
-                .into_iter()
-                .map(|k| vertex_from_range_key(&k).ok_or(GraphError::CorruptKey(k)))
-                .collect::<Result<_, _>>()?,
+            Start::Range(ranges) => {
+                let ranges = ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
+                bounded(ranges, query_range_fn)
+                    .await
+                    .map_err(storage)?
+                    .into_iter()
+                    .flatten()
+                    .map(|k| vertex_from_range_key(&k).ok_or(GraphError::CorruptKey(k)))
+                    .collect::<Result<_, _>>()?
+            }
         };
         let track = track || traversal.needs_paths();
         let start = start.into_iter().map(|id| {
@@ -2234,7 +2241,7 @@ fn numbered<K: Eq + std::hash::Hash>(keys: impl Iterator<Item = K>) -> (Vec<usiz
 /// keys and returns the records of those that exist, each with its key; `get_edges_fn` takes at
 /// most 100 distinct edge item keys and returns the items that exist, for hops by key. All
 /// three are called many times, never with no key. `query_prefix_fn` returns every key under a prefix: for an index
-/// start. `query_range_fn` returns every key of a [`KeyRange`], called at most once, for a
+/// start. `query_range_fn` returns every key of a [`KeyRange`], called once per shard, for a
 /// range start.
 pub async fn ids<E, EF, G, GF, B, BF, Q, QF, X, XF, R, RF>(
     traversal: &Traversal,
@@ -2256,7 +2263,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2292,7 +2299,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2334,7 +2341,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let found = edges_with_paths(
@@ -2373,7 +2380,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2420,7 +2427,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2457,7 +2464,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2498,7 +2505,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2541,7 +2548,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2585,7 +2592,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2629,7 +2636,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
@@ -2670,7 +2677,7 @@ where
     QF: Future<Output = Result<Vec<Key>, StoreError>>,
     X: Fn(IndexQuery) -> XF,
     XF: Future<Output = Result<Vec<IndexItem>, StoreError>>,
-    R: FnOnce(KeyRange) -> RF,
+    R: Fn(KeyRange) -> RF,
     RF: Future<Output = Result<Vec<Key>, StoreError>>,
 {
     let stores = Stores {
