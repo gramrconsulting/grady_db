@@ -446,6 +446,27 @@ impl Graph {
         .await
     }
 
+    /// Attaches in `tree`, from the root `root` down, the vertices whose tree edges were added
+    /// before the tree was declared, as [`logic::reindex_tree`]; returns how many. Not atomic:
+    /// on an error, call it again.
+    pub async fn reindex_tree(
+        &self,
+        tree: impl Arg<TreeName>,
+        root: impl Arg<VertexId>,
+    ) -> Result<usize, GraphError> {
+        let args = || Ok((tree.arg()?, root.arg()?));
+        let (tree, root) = args().map_err(GraphError::Invalid)?;
+        let (get, edges, next, rehang, reindex) = (
+            |k| (self.storage.get_vertices)((k, Read::Strong)),
+            |k| (self.storage.query_edges)((k, Read::Strong)),
+            |k| (self.storage.next_ordinal)(k),
+            |w| (self.storage.rehang)(w),
+            |w| (self.storage.reindex_edges)(w),
+        );
+        let trees = &self.trees;
+        logic::reindex_tree(&tree, &root, trees, get, edges, next, rehang, reindex).await
+    }
+
     /// Re-indexes a vertex's declared out-edges from its current place, as
     /// [`logic::reindex_out_edges`]: the repair after [`GraphError::ReindexIncomplete`].
     /// Each declared tree in turn: their chunks check one vertex item, so at once they would
@@ -1397,6 +1418,148 @@ mod tests {
         assert!(
             matches!(refused, Err(GraphError::TransactionTooLarge(101))),
             "{refused:?}"
+        );
+    }
+
+    /// A plain handle and one declaring "nodes" over has_* edges (weight edges indexed), on
+    /// one memory.
+    fn late_tree() -> (Graph, Graph) {
+        let memory = Memory::new();
+        let tree = Tree {
+            edges: Labels::prefix(label("has_")),
+            parent: Parent::Source,
+            partition_depth: 0,
+            edge_labels: Labels::from(label("weight")),
+        };
+        let trees = Trees::parse([(crate::domain::TreeName::parse("nodes").unwrap(), tree)]);
+        let plain = Graph::builder().storage(memory.storage()).build();
+        let treed = (Graph::builder().storage(memory.storage()))
+            .trees(trees.unwrap())
+            .build();
+        (plain, treed)
+    }
+
+    /// Given site has meter (since 1) and meter2, meter has sensor and weighs it, all added
+    /// before the tree "nodes" was declared
+    /// When the tree is reindexed from site, then again after sensor2 joins meter2 undeclared
+    /// Then 3 and then 1 vertices are attached, the tree reads find them, the edges keep their
+    /// properties, and detaching and deleting bottom-up works as for a tree built declared
+    #[tokio::test]
+    async fn a_tree_declared_late_is_attached_from_its_root() {
+        let (plain, g) = late_tree();
+        for (id, l) in [
+            ("site", "site"),
+            ("meter", "meter"),
+            ("meter2", "meter"),
+            ("sensor", "sensor"),
+            ("sensor2", "sensor"),
+        ] {
+            plain.add_vertex(id, l, Properties::new()).await.unwrap();
+        }
+        plain
+            .add_edge("site", "has_meter", "meter", [("since", Value::Int(1))])
+            .await
+            .unwrap();
+        plain
+            .add_edge("site", "has_meter", "meter2", Properties::new())
+            .await
+            .unwrap();
+        plain
+            .add_edge("meter", "has_sensor", "sensor", Properties::new())
+            .await
+            .unwrap();
+        plain
+            .add_edge("meter", "weight", "sensor", Properties::new())
+            .await
+            .unwrap();
+
+        assert_eq!(g.reindex_tree("nodes", "site").await.unwrap(), 3);
+        assert_eq!(g.reindex_tree("nodes", "site").await.unwrap(), 0);
+        plain
+            .add_edge("meter2", "has_sensor", "sensor2", Properties::new())
+            .await
+            .unwrap();
+        assert_eq!(g.reindex_tree("nodes", "site").await.unwrap(), 1);
+
+        assert_eq!(
+            g.v(["site"])
+                .descendants("nodes", None)
+                .count()
+                .await
+                .unwrap(),
+            4
+        );
+        assert_eq!(g.v(["sensor"]).ancestors("nodes").count().await.unwrap(), 2);
+        let mut children = g.v(["site"]).children("nodes", None).ids().await.unwrap();
+        children.sort();
+        assert_eq!(children, [v("meter"), v("meter2")]);
+        let weights = g
+            .v(["site"])
+            .subtree_out_e("nodes", "weight")
+            .edges()
+            .await
+            .unwrap();
+        assert_eq!(weights.len(), 1);
+        let since = g
+            .v(["site"])
+            .out_e("has_meter")
+            .has("since", 1)
+            .count()
+            .await;
+        assert_eq!(since.unwrap(), 1);
+
+        let early = g.remove_edge("site", "has_meter", "meter").await;
+        assert!(
+            matches!(early, Err(GraphError::TreeHasChildren(..))),
+            "{early:?}"
+        );
+        g.remove_edge("meter", "weight", "sensor").await.unwrap();
+        g.remove_edge("meter", "has_sensor", "sensor")
+            .await
+            .unwrap();
+        g.delete_vertex("sensor").await.unwrap();
+        g.remove_edge("site", "has_meter", "meter").await.unwrap();
+        g.delete_vertex("meter").await.unwrap();
+        assert_eq!(
+            g.v(["site"])
+                .descendants("nodes", None)
+                .count()
+                .await
+                .unwrap(),
+            2
+        );
+    }
+
+    /// Given x under both a and b, and s under m under r, all added before the tree
+    /// When the tree is reindexed from a then b, and from m then r
+    /// Then x's second parent is refused, and so is m, which heads children unattached
+    #[tokio::test]
+    async fn a_late_tree_refuses_a_second_parent_or_a_start_below_the_root() {
+        let (plain, g) = late_tree();
+        for id in ["a", "b", "x", "r", "m", "s"] {
+            plain
+                .add_vertex(id, "node", Properties::new())
+                .await
+                .unwrap();
+        }
+        for (source, target) in [("a", "x"), ("b", "x"), ("r", "m"), ("m", "s")] {
+            plain
+                .add_edge(source, "has_node", target, Properties::new())
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(g.reindex_tree("nodes", "a").await.unwrap(), 1);
+        let second = g.reindex_tree("nodes", "b").await;
+        assert!(
+            matches!(second, Err(GraphError::TreeParentExists(_, ref x)) if *x == v("x")),
+            "{second:?}"
+        );
+        assert_eq!(g.reindex_tree("nodes", "m").await.unwrap(), 1);
+        let below = g.reindex_tree("nodes", "r").await;
+        assert!(
+            matches!(below, Err(GraphError::TreeHasChildren(_, ref m)) if *m == v("m")),
+            "{below:?}"
         );
     }
 

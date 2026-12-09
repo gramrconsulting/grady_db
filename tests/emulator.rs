@@ -2634,6 +2634,82 @@ fn two_trees(client: &Client, table: &str, org_edge: &str) -> Graph {
         .build()
 }
 
+/// Given r has a (since 1), a has m, m weight x and m in h, all added before the trees org
+/// (has, weight edges indexed) and site (in, the target the parent) were declared
+/// When both trees are reindexed from their roots r and h
+/// Then org attaches a and m, site attaches m, the tree reads and the weight index find them,
+/// the edge keeps its property, and m can be detached and deleted as if built declared.
+#[tokio::test]
+#[ignore = "needs the AWS Emulator: run emulator/test.sh"]
+async fn a_tree_declared_late_is_attached_in_dynamodb() {
+    let (client, table) = shared_table("late-tree").await;
+    let plain = Graph::builder()
+        .storage(dynamodb::storage(client.clone(), &table))
+        .build();
+    let g = two_trees(&client, &table, "has");
+    let none = [] as [(&str, Value); 0];
+    for id in ["r", "a", "m", "x", "h"] {
+        unthrottled(async || plain.add_vertex(ns(id), "node", none.clone()).await)
+            .await
+            .unwrap();
+    }
+    for (source, label, target, since) in [
+        ("r", "has", "a", Some(1)),
+        ("a", "has", "m", None),
+        ("m", "weight", "x", None),
+        ("m", "in", "h", None),
+    ] {
+        let props: Vec<(&str, Value)> = since
+            .map(|s| ("since", Value::from(s)))
+            .into_iter()
+            .collect();
+        unthrottled(async || {
+            plain
+                .add_edge(ns(source), label, ns(target), props.clone())
+                .await
+        })
+        .await
+        .unwrap();
+    }
+
+    let org = unthrottled(async || g.reindex_tree("org", ns("r")).await).await;
+    assert_eq!(org.unwrap(), 2);
+    let site = unthrottled(async || g.reindex_tree("site", ns("h")).await).await;
+    assert_eq!(site.unwrap(), 1);
+
+    let mut below = g
+        .v_unchecked([ns("r")])
+        .descendants("org", None)
+        .ids()
+        .await
+        .unwrap();
+    below.sort();
+    assert_eq!(below, [v("a"), v("m")]);
+    let fed = g
+        .v_unchecked([ns("h")])
+        .descendants("site", None)
+        .ids()
+        .await
+        .unwrap();
+    assert_eq!(fed, [v("m")]);
+    let weights = g
+        .v_unchecked([ns("r")])
+        .subtree_out_e("org", "weight")
+        .edges()
+        .await;
+    assert_eq!(weights.unwrap().len(), 1);
+    let since = g.v([ns("r")]).out_e("has").has("since", 1).count().await;
+    assert_eq!(since.unwrap(), 1);
+    for (source, label, target) in [("m", "in", "h"), ("m", "weight", "x"), ("a", "has", "m")] {
+        unthrottled(async || g.remove_edge(ns(source), label, ns(target)).await)
+            .await
+            .unwrap();
+    }
+    unthrottled(async || g.delete_vertex(ns("m")).await)
+        .await
+        .unwrap();
+}
+
 /// Given trees org (a has b) and zones (z covers b) in DynamoDB, both declaring weight edges,
 /// and b weight m (share 1)
 /// When the share becomes 2, then b is detached from zones
