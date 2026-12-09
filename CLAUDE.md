@@ -10,9 +10,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```sh
 cargo build
-cargo test                                  # unit tests and README doctests (emulator tests are ignored)
+cargo test                                  # unit tests and doc examples (emulator tests are ignored)
 cargo test <name_substring>                 # one test or a group
-cargo test --doc                            # only the README examples
+cargo test --doc                            # only the examples in README, docs/guide.md, docs/gremlin.md
 cargo clippy --all-targets -- -D warnings   # lint; must be clean
 cargo fmt                                   # format; cargo fmt --check must pass
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps   # docs must build without warnings
@@ -47,7 +47,7 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 - Follow the `writing-rust` skill. Run independent DynamoDB calls concurrently.
 - Never commit `data/`: the hierarchy snapshot is real customer data. No real names, e-mail addresses or ids other than the company number in code, tests, reports or docs.
 - Never touch real AWS except through `emulator/test-aws.sh` and the read-only `emulator/export-hierarchy.sh`. Tests refuse any endpoint other than `https://127.0.0.1:`.
-- Record new design decisions in `docs/design.md` (user decisions apart from provisional ones); keep README examples compiling against the real API.
+- Record new design decisions in `docs/design.md` (user decisions apart from provisional ones); keep the examples in README, docs/guide.md and docs/gremlin.md (doctests, wired in `src/lib.rs`) compiling against the real API.
 
 ## Modules
 
@@ -62,7 +62,9 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 
 ## More
 
-- [README.md](README.md): what the library does, getting started, tour, errors, cost, limits.
+- [README.md](README.md): what the library can and cannot do, getting started, a short overview. Keep it short; details go in the guide.
+- [docs/guide.md](docs/guide.md): every operation in detail, errors, cost model, limits.
+- [docs/gremlin.md](docs/gremlin.md): common Gremlin expressions in grady_db.
 - [docs/design.md](docs/design.md): design decisions and provisional choices.
 - [docs/storage-layout.md](docs/storage-layout.md): item kinds, keys, escaping, transaction contents.
 - [docs/traversal.md](docs/traversal.md): traversal semantics, steps, terminals, costs.

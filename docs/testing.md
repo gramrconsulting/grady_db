@@ -5,7 +5,7 @@ Unit tests run the pure logic and the traversal interpreter against in-memory cl
 ## Commands
 
 ```sh
-cargo test                                    # unit tests and README doctests; emulator tests are ignored
+cargo test                                    # unit tests and doc examples; emulator tests are ignored
 cargo test <name_substring>                   # one test or a group
 emulator/start.sh                             # AWS Emulator on 127.0.0.1:9297 (foreground, state in memory)
 emulator/test.sh                              # every test, including the emulator and hierarchy ones

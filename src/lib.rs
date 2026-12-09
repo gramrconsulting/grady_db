@@ -12,3 +12,7 @@ pub mod traversal;
 #[cfg(doctest)]
 #[doc = include_str!("../docs/gremlin.md")]
 struct GremlinGuide;
+
+#[cfg(doctest)]
+#[doc = include_str!("../docs/guide.md")]
+struct Guide;
