@@ -15,6 +15,7 @@ The details behind the [README](../README.md): how each operation behaves, what 
 - [Plain arguments and their errors](#plain-arguments-and-their-errors)
 - [The pure core underneath](#the-pure-core-underneath)
 - [Sharing the handle between tasks](#sharing-the-handle-between-tasks)
+- [Backfill after a declaration change](#backfill-after-a-declaration-change)
 - [Errors](#errors)
 - [Cost model](#cost-model)
 - [Limits and known gaps](#limits-and-known-gaps)
@@ -216,14 +217,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- The handle passes its `Trees` to every `add_edge` and `remove_edge` (with the core, pass the same ones yourself). An edge added without the declaration is not in the tree (no backfill).
+- The handle passes its `Trees` to every `add_edge` and `remove_edge` (with the core, pass the same ones yourself). An edge added without the declaration is not in the tree until `g.reindex_tree` attaches it ([Backfill](#backfill-after-a-declaration-change)).
 - A vertex has at most one parent per tree (`TreeParentExists`), and there are no cycles.
 - Only leaves attach and detach (`TreeHasChildren`): build a tree top-down and take it apart bottom-up.
 - `g.move_subtree(tree, vertex, parent, label)` moves a vertex with everything under it, a root included. The vertex's tree edge is replaced by one of `label` from `parent` (keeping the old edge's properties), and the vertex gets its new path, in one transaction. Then each vertex below gets its new path, top-down, one transaction each, keeping its place among its siblings.
   - It is refused before any write if `parent` is the vertex or below it (`TreeLoop`), or if `label` is not one of the tree's edges (`NotTreeEdge`). It is also refused if the old or new edge's label is in another tree or an `edge_labels` (`MoveShared`).
   - It is not atomic. While it runs, the vertices not yet rewritten answer tree reads at their old place. If it stops after the first write, you get `MoveIncomplete`: call it again with the same arguments, which finds the vertex under `parent` and finishes the rest. If the error inside is `ReindexIncomplete`, also run `reindex_out_edges` on the vertex it names: the repeat skips vertices already in place.
   - Your part: run one move per tree at a time, and finish a `MoveIncomplete` before starting another move in that tree. The cycle check reads ancestors that are stale below an unfinished move, so two overlapping moves can build a cycle.
-- A vertex with no edges but still a parent or children in a tree (its tree edge went without the declaration) is not deleted (`VertexInTree`): add the edge back, then remove it with the tree declared.
+- A vertex with no edges but still a parent or children in a tree (its tree edge went without the declaration) is not deleted (`VertexInTree`): add the edge back and run `g.reindex_tree`, or remove the edge with the tree declared.
 
 ## The path index
 
@@ -484,6 +485,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Backfill after a declaration change
+
+Indexes and trees cover what was written while they were declared. After declaring a new index key, a new shard count or a new tree, bring the existing data in yourself: there is no scan, so you supply the ids (from your own records, or an export).
+
+- `g.reindex_vertex(id)` per vertex rewrites its value index items to the handle's declaration. Run many at once with bounded concurrency, and retry `Conflict` (the vertex changed meanwhile) and `Throttled` (with backoff).
+- `g.reindex_tree(tree, root)` per root attaches, top-down, every vertex whose tree edge was added before the tree was declared. It keeps the edges and their properties, gives each vertex its path and membership item, and indexes its declared out-edges; one transaction per vertex. It returns how many it attached; calling it again skips what is done, so after an error just call it again (after `ReindexIncomplete`, also run `reindex_out_edges` on the vertex it names).
+  - Start from the tree's roots. A vertex below the start that already heads children of its own without being attached (a backfill started from it earlier) is refused (`TreeHasChildren`), as is a vertex reached from a second parent (`TreeParentExists`).
+  - While it runs, vertices not yet attached are missing from tree reads.
+- `g.reindex_out_edges(id)` per vertex indexes the declared out-edges of a vertex already in the tree.
+
+```rust
+use futures_util::{StreamExt, TryStreamExt, stream};
+use grady_db::domain::{IndexKind, Indexes, Label, Labels, Parent, Properties, PropertyKey, Tree, TreeName, Trees, VertexId};
+use grady_db::graph::Graph;
+use grady_db::logic::GraphError;
+use grady_db::memory::Memory;
+
+/// Runs `reindex_vertex` on every id, 8 at a time, each retried on a conflict or throttling.
+async fn reindex_all(g: &Graph, ids: Vec<VertexId>) -> Result<(), GraphError> {
+    let reindexed = stream::iter(ids).map(|id| async move {
+        let mut tries = 0;
+        loop {
+            match g.reindex_vertex(id.clone()).await {
+                // In production, sleep with backoff before retrying Throttled.
+                Err(GraphError::Conflict | GraphError::Throttled) if tries < 5 => tries += 1,
+                result => return result,
+            }
+        }
+    });
+    reindexed.buffer_unordered(8).try_collect::<Vec<()>>().await.map(|_| ())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Written before anything was declared.
+    let memory = Memory::new();
+    let before = Graph::builder().storage(memory.storage()).build();
+    before.add_vertex("site", "site", Properties::new()).await?;
+    before.add_vertex("meter", "meter", [("serial", "A1".into())]).await?;
+    before.add_edge("site", "has_meter", "meter", Properties::new()).await?;
+
+    // Now declared: an index on "serial" and the tree "nodes" over has_* edges.
+    let indexes = Indexes::from([(PropertyKey::parse("serial")?, IndexKind::Equality)]);
+    let tree = Tree { edges: Labels::prefix(Label::parse("has_")?), parent: Parent::Source, partition_depth: 0, edge_labels: Labels::none() };
+    let trees = Trees::parse([(TreeName::parse("nodes")?, tree)])?;
+    let g = Graph::builder().storage(memory.storage()).indexes(indexes).trees(trees).build();
+    assert_eq!(g.v_has("serial", "A1").count().await?, 0);
+    assert_eq!(g.v(["site"]).descendants("nodes", None).count().await?, 0);
+
+    let ids = ["site", "meter"].map(VertexId::parse).into_iter().collect::<Result<_, _>>()?;
+    reindex_all(&g, ids).await?;
+    assert_eq!(g.reindex_tree("nodes", "site").await?, 1);
+
+    assert_eq!(g.v_has("serial", "A1").count().await?, 1);
+    assert_eq!(g.v(["site"]).descendants("nodes", None).count().await?, 1);
+    Ok(())
+}
+```
+
 ## Errors
 
 All operations return `Result<_, GraphError>`. Two variants are retryable. From a single write, nothing was written when either is returned; from `delete_vertex_cascade` and `reindex_vertex`, the steps before it stay done, and calling again finishes:
@@ -545,6 +605,7 @@ Each operation is a fixed number of DynamoDB requests; nothing scans. Queries re
 | `add_edge`, `remove_edge` | 1 transaction, plus 1 strongly consistent batch read when the edge is in a declared tree or (`add_edge`) of a label a tree's `edge_labels` declares; an attach adds 1 UpdateItem per tree (the parent's count); an attach or detach adds one strongly consistent edge query per declared edge label prefix when the child has edges (a detach: other than the one removed) |
 | `update_edge` | 1 transaction, no read |
 | `reindex_vertex` | 1 strongly consistent read, then one transaction per 99 index items put or deleted. It deletes every key a property's value could have that the declaration does not ask for, present or not, and each is billed: per property 2 for a string, 4 for a number (2 of them the earlier encoding's), 1 for a bool, less those it puts; a sharded key as many again, and each count named with `.was` as many again. Backfilling one key on a vertex of 50 numeric properties is about 200 writes. |
+| `reindex_tree` | per vertex walked, 1 strongly consistent read, 1 strong edge query per tree-edge label prefix and 1 batch read of its children; per vertex attached, its parent's count (UpdateItem) and 1 transaction, plus its declared out-edges' query and re-index, as an attach |
 | `move_subtree` | 1 strongly consistent batch read and the new parent's count (UpdateItem), 1 strong edge query (the old edge) and 1 transaction for the top; then per vertex below that has children, 1 strong read, 1 strong edge query per tree-edge label prefix and 1 batch read of its children; per child, 1 transaction. Each vertex with declared out-edges adds their query and re-index, as an attach |
 | `v_has`, `v_has_where` (a start) | 1 query (all pages) per shard of the key and of each count named with `.was`, in parallel; none for an empty range |
 | `delete_vertex_cascade` | 2 strongly consistent edge queries (out and in), then one `remove_edge` per edge, one after another, then `delete_vertex` |
@@ -580,7 +641,7 @@ Write amplification:
 - **Subtree moves are not atomic.** `move_subtree` writes one vertex at a time, so tree reads see part of the subtree at its old place until it is done. A stop leaves `MoveIncomplete`, which another call finishes. Run one move per tree at a time: overlapping moves can build a cycle. If a vertex attached under the subtree during the move would get a path over 1,024 bytes, the walk stops there with `PathTooLong`: move the subtree somewhere shallower. A tree-edge label that another tree or an `edge_labels` also uses cannot be moved (`MoveShared`, a shortcut).
 - **Hot partitions.** All descendants of one partition head and all children of one parent are each one partition; a big subtree or hub can throttle. A value index is one partition per value (equality) or per key and type (range) unless it is sharded (see [Value indexes](#value-indexes)).
 - **Not suited to write-heavy systems.** By design the three GSIs copy every attribute of a membership item, so a property write to a vertex in one tree is written five times (the vertex, its membership item, three index entries) and stored as often; each further tree adds four. grady suits graphs that are read far more than written. Keep large or often-changed data on vertices outside the trees: they are in no GSI.
-- **Declare before writing.** Indexes and trees cover only what was written while they were declared. `Graph::reindex_vertex` backfills the value indexes and `Graph::reindex_out_edges` the edge index, one vertex per call; a tree edge written undeclared is removed and added again. Pass the same declarations everywhere.
+- **Declare before writing.** Indexes and trees cover only what was written while they were declared. `Graph::reindex_vertex` backfills the value indexes and `Graph::reindex_out_edges` the edge index, one vertex per call, and `Graph::reindex_tree` a tree, one root per call ([Backfill](#backfill-after-a-declaration-change)). Pass the same declarations everywhere.
 - **Numbers.** Integers and floats compare as one number type, but `group_count_by` counts `1` and `1.0` apart (they are different stored values). Index items written before 2026-12-08 kept them apart: run `reindex_vertex` on such vertices. A `Float` is stored as its 8 bytes (`B`) so every f64 round-trips exactly, so DynamoDB features that need a number cannot use it: a vector index, a numeric GSI sort key, a numeric condition or filter. Store such values as `Int` (a scaled integer where the scale does not matter, as for cosine distance).
 - **Eventual consistency.** Queries (traversals and `get_vertex`) read eventually consistently: one may miss a write made a moment ago. Tree reads through the path index cannot be made strongly consistent at all. The read a write is computed from (`update_vertex`, `delete_vertex`, and `add_edge`/`remove_edge` of a tree edge) is strongly consistent, at twice the read units; its conditions catch a change since that read as `Conflict`.
 - **Edge index past 95 edges.** An attach or detach re-indexes up to 95 declared out-edges in its own transaction (fewer in a second tree); the rest follow in transactions of 99 afterwards, and until then keep their old index keys. A follow-up that cannot finish (throttling, a crash between the transactions) returns `ReindexIncomplete` or nothing at all; `Graph::reindex_out_edges(vertex)` repairs it.

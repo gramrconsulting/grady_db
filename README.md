@@ -12,7 +12,7 @@ A Rust library that stores a property graph (vertices and edges with labels and 
 | Hop, filter, `union`, bounded `repeat`, `order`, `limit`, `dedup`, paths, counts, group counts ([Gremlin mapping](docs/gremlin.md)) | Write query text; repeat without a bound; sum, mean, max; `choose`, `coalesce`, `select`, side effects |
 | Declare hierarchies (trees): ancestors in one read, a subtree or the children in one query, move a subtree | Move a subtree atomically (it is one write per vertex; call again if it stops), or read a tree strongly consistent |
 | Spread a popular indexed value over several partitions (`Indexes::sharded`) | Change the shard count without naming the old one (`.was`) on every writer from that moment, and reindexing; or spread a big subtree or one parent's children |
-| Run against DynamoDB, in memory, or your own storage closures | Have a newly declared index or tree cover existing data by itself: you reindex per vertex |
+| Run against DynamoDB, in memory, or your own storage closures | Have a newly declared index or tree cover existing data by itself: run `reindex_vertex` per vertex and `reindex_tree` per root ([how](docs/guide.md#backfill-after-a-declaration-change)) |
 | Share one handle between tasks (`Arc<Graph>`) | Expect it to suit write-heavy graphs: a write to a vertex in a tree is stored five times |
 
 ## Getting started
@@ -104,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ## How it works, in short
 
 - **Writes.** Each write is one conditional DynamoDB write (a transaction when it touches several items), conditioned on what it read, so a concurrent change makes it fail with `Conflict` instead of overwriting; call it again. An edge needs both vertices; a vertex with edges is deleted with `delete_vertex_cascade` (one write per edge, not atomic).
-- **Value indexes.** Declare `Equality`, `Range` or `Both` per property key; writes keep the index items in step. A key declared later covers old vertices only after `reindex_vertex`. A popular value can be spread over n partitions with `Indexes::sharded`; every lookup then makes n queries.
+- **Value indexes.** Declare `Equality`, `Range` or `Both` per property key; writes keep the index items in step. A key declared later covers old vertices only after `reindex_vertex`, and a tree declared later only after `reindex_tree`. A popular value can be spread over n partitions with `Indexes::sharded`; every lookup then makes n queries.
 - **Trees.** Declare which edges form a hierarchy. Each vertex knows its ancestors, and three GSIs index the tree by path, so subtrees and children are one query. Build top-down; `move_subtree` moves a branch.
 - **Traversals.** Start from ids or an index, take steps, end with an async terminal. Results are unordered unless you `order`. See the [Gremlin mapping](docs/gremlin.md).
 - **Reads** through queries are eventually consistent; the read a write is based on is strongly consistent.
