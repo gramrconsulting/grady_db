@@ -221,6 +221,8 @@ pub struct Rehang {
 /// deleted (`delete`, both items existing), the one to `to` put (`put`, both new, with
 /// `properties`). `to` still has the ancestors `Rehang::ancestors` less itself, and the
 /// path `Indexed::above`; each parent's degree and child count move by one.
+/// With `kept` (a backfill, `from` `None`), the `put` items already exist and stay as they
+/// are: they are only checked, and only `to`'s child count moves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rehung {
     pub from: Option<Key>,
@@ -228,6 +230,7 @@ pub struct Rehung {
     pub to: Key,
     pub put: [Key; 2],
     pub properties: BTreeMap<String, Value>,
+    pub kept: bool,
 }
 
 /// One atomic write: both `keys` exist, and on each the properties in `changes` are set

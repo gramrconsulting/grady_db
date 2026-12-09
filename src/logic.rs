@@ -1672,6 +1672,7 @@ where
                 to: vertex_key(parent),
                 put: edge_keys(&new_edge),
                 properties,
+                kept: false,
             }),
             under: None,
         };

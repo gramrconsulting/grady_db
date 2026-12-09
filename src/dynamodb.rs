@@ -794,7 +794,11 @@ pub async fn rehang(client: &Client, table: &str, write: Rehang) -> Result<(), S
         values.insert(":d".into(), number(r.degree as i64));
     }
     // A root gains the new edge's item in its partition; a moved child loses one and gains one.
-    if write.edge.as_ref().is_some_and(|e| e.from.is_none()) {
+    if write
+        .edge
+        .as_ref()
+        .is_some_and(|e| e.from.is_none() && !e.kept)
+    {
         add.push_str(&format!(", #{DEGREE} :one"));
         names.insert(placeholder(DEGREE), DEGREE.to_owned());
     }
@@ -849,11 +853,17 @@ pub async fn rehang(client: &Client, table: &str, write: Rehang) -> Result<(), S
     }
     if let Some(e) = &write.edge {
         if let Some(from) = &e.from {
-            items.push(parent_update(table, tree, from, -1, None)?);
+            items.push(parent_update(table, tree, from, (-1, -1), None)?);
         }
         let above = &write.ancestors[..write.ancestors.len() - 1];
         let to = (above, write.index.above.as_ref());
-        items.push(parent_update(table, tree, &e.to, 1, Some(to))?);
+        items.push(parent_update(
+            table,
+            tree,
+            &e.to,
+            (i64::from(!e.kept), 1),
+            Some(to),
+        )?);
         for key in &e.delete {
             let delete = Delete::builder()
                 .table_name(table)
@@ -864,7 +874,17 @@ pub async fn rehang(client: &Client, table: &str, write: Rehang) -> Result<(), S
                 .map_err(other)?;
             items.push(TransactWriteItem::builder().delete(delete).build());
         }
-        for key in &e.put {
+        for key in e.put.iter().filter(|_| e.kept) {
+            let check = ConditionCheck::builder()
+                .table_name(table)
+                .set_key(Some(key_item(key.clone())))
+                .condition_expression("attribute_exists(#pk)")
+                .expression_attribute_names("#pk", PK)
+                .build()
+                .map_err(other)?;
+            items.push(TransactWriteItem::builder().condition_check(check).build());
+        }
+        for key in e.put.iter().filter(|_| !e.kept) {
             let mut item = key_item(key.clone());
             item.extend(attributes(e.properties.clone()));
             let put = Put::builder()
@@ -883,23 +903,24 @@ pub async fn rehang(client: &Client, table: &str, write: Rehang) -> Result<(), S
     })
 }
 
-/// A parent's update in a move: its degree and child count move by `n`; the new parent must
-/// still have the ancestors and path `at` (absent for a root).
+/// A parent's update in a move: its degree and child count move by `(degree, children)`; the
+/// new parent must still have the ancestors and path `at` (absent for a root).
 fn parent_update(
     table: &str,
     tree: &str,
     key: &Key,
-    n: i64,
+    (degree, children): (i64, i64),
     at: Option<(&[String], Option<&TreePath>)>,
 ) -> Result<TransactWriteItem, StoreError> {
     let update = Update::builder()
         .table_name(table)
         .set_key(Some(key_item(key.clone())))
-        .update_expression(format!("ADD #{DEGREE} :n, #kids :n"))
+        .update_expression(format!("ADD #{DEGREE} :d, #kids :n"))
         .expression_attribute_names(placeholder(DEGREE), DEGREE)
         .expression_attribute_names("#kids", format!("{KIDS}{tree}"))
         .expression_attribute_names("#pk", PK)
-        .expression_attribute_values(":n", AttributeValue::N(n.to_string()));
+        .expression_attribute_values(":d", AttributeValue::N(degree.to_string()))
+        .expression_attribute_values(":n", AttributeValue::N(children.to_string()));
     let update = match at {
         None => update.condition_expression("attribute_exists(#pk)"),
         Some((above, path)) => {

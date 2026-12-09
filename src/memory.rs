@@ -463,7 +463,11 @@ impl Memory {
                 return Err(StoreError::Conflict);
             }
             let edge = |k| matches!(items.get(k), Some(Item::Edge(..)));
-            if !e.delete.iter().all(edge) || e.put.iter().any(|k| items.contains_key(k)) {
+            let put = match e.kept {
+                true => e.put.iter().all(edge),
+                false => !e.put.iter().any(|k| items.contains_key(k)),
+            };
+            if !e.delete.iter().all(edge) || !put {
                 return Err(StoreError::Conflict);
             }
         }
@@ -471,7 +475,7 @@ impl Memory {
             for k in &e.delete {
                 items.remove(k);
             }
-            for k in e.put {
+            for k in e.put.into_iter().filter(|_| !e.kept) {
                 items.insert(k, Item::Edge(e.properties.clone(), None));
             }
             if let Some(from) = &e.from {
@@ -480,10 +484,10 @@ impl Memory {
                 from.trees.entry(write.tree.clone()).or_default().children -= 1;
             }
             let to = record(&mut items, &e.to);
-            to.degree += 1;
+            to.degree += u64::from(!e.kept);
             to.trees.entry(write.tree.clone()).or_default().children += 1;
             // One edge item in its partition went and one came, or for a root only came.
-            if e.from.is_none() {
+            if e.from.is_none() && !e.kept {
                 record(&mut items, &write.vertex).degree += 1;
             }
         }
