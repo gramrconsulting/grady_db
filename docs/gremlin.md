@@ -130,7 +130,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cities = people().group_count_by("city").await?;
     assert_eq!((cities[&Value::from("Ghent")], cities[&Value::from("Paris")]), (2, 1));
 
-    // Writes: g.V('alice').property('age', 43), then drop an edge and a vertex.
+    // both, bothE, inE, outV, otherV, bothV
+    assert_eq!(sorted(g.v(["bob"]).both("knows").ids().await?), ["alice", "carol"]);
+    assert_eq!(g.v(["carol"]).in_e("knows").count().await?, 2);
+    assert_eq!(g.v(["bob"]).both_e("knows").count().await?, 2);
+    assert_eq!(sorted(g.v(["carol"]).in_e("knows").out_v().ids().await?), ["alice", "bob"]);
+    assert_eq!(sorted(g.v(["bob"]).both_e("knows").other_v().ids().await?), ["alice", "carol"]);
+    let ends = g.v(["alice"]).out_e("knows").has("since", 2019).both_v();
+    assert_eq!(sorted(ends.ids().await?), ["alice", "bob"]);
+    // has with a value, has(key), hasNot, hasId, limit
+    assert_eq!(sorted(people().has("age", 42).ids().await?), ["alice", "carol"]);
+    assert_eq!(sorted(g.v(["alice", "dave"]).has_key("age").ids().await?), ["alice"]);
+    assert_eq!(sorted(g.v(["alice", "dave"]).has_not("age").ids().await?), ["dave"]);
+    assert_eq!(sorted(people().has_id(["bob"]).ids().await?), ["bob"]);
+    assert_eq!(people().limit(2).count().await?, 2);
+    // repeat(out('knows')).until(has('city', 'Paris')): carol, reached two ways
+    let paris = g.v(["alice"]).repeat(|b| b.out("knows")).until(|c| c.has("city", "Paris")).times(5);
+    assert_eq!(sorted(paris.dedup().ids().await?), ["carol"]);
+    // both('knows').both('knows').simplePath(): alice-bob-carol and alice-carol-bob
+    assert_eq!(g.v(["alice"]).both("knows").both("knows").simple_path().count().await?, 2);
+    // elementMap(): whole vertices and edges
+    assert_eq!(g.v(["dave"]).vertices().await?[0].label.as_str(), "robot");
+    let edges = g.v(["alice"]).out_e("knows").has("since", 2019).edges().await?;
+    assert_eq!(edges[0].edge.target.as_str(), "bob");
+    // values skips elements without the key; groupCount() and groupCount().by(label)
+    assert_eq!(g.v(["alice", "dave"]).values("age").await?, [Value::from(42)]);
+    let reached = people().out("knows").group_count().await?;
+    assert_eq!((reached.len(), reached.values().max()), (2, Some(&2)));
+    assert_eq!(g.v(["alice", "dave"]).group_count_by_label().await?.len(), 2);
+
+    // Writes: g.V('alice').outE('knows').where(inV().hasId('carol')).property('since', 2022)
+    g.update_edge("alice", "knows", "carol", [("since", Some(2022.into()))]).await?;
+    assert_eq!(g.v(["alice"]).out_e("knows").has("since", 2022).count().await?, 1);
+    // g.V('alice').property('age', 43), then drop an edge and a vertex.
     g.update_vertex("alice", [("age", Some(43.into()))]).await?;
     assert_eq!(g.v(["alice"]).values("age").await?, [Value::from(43)]);
     g.remove_edge("alice", "knows", "bob").await?;

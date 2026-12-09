@@ -66,7 +66,7 @@ A float is binary, not a number: DynamoDB reads `1.0` back as `1` and its number
 
 - A key declared with `Indexes::sharded` and a count n above 1 has its equality and range items under n partition keys, the shard and count after the key (`P#age#3/4#N#42`). One shard counts as none: the key is as above.
 - A vertex's shard is the FNV-1a (64 bit) hash of its id's bytes modulo n (`keys::shard_of`); it is part of the layout and never changes.
-- A key has no `#` and a type tag is a letter, so the layouts of different counts never share a partition: items left from an old count are never read under a new one.
+- A key has no `#` and a type tag is a letter, so the layouts of different counts never share a partition: an old count's items are read only while `Indexes::was` names it.
 - Writes delete the items of the counts `Indexes::was` names for the values they change or remove; `reindex_vertex` deletes them, the unsharded layout's and the current count's for the values a vertex holds.
 - Lookups read the current count's shards and those of every count `Indexes::was` names, and return each vertex once, so a migration misses nothing.
 
