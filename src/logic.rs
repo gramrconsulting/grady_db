@@ -272,14 +272,15 @@ where
     if operations > MAX_TRANSACTION {
         return Err(GraphError::TransactionTooLarge(operations));
     }
-    let Some((write, held)) = planned_update(id, changes, indexes, get_vertex_fn).await? else {
+    let Some((write, (before, after))) =
+        planned_update(id, changes, indexes, get_vertex_fn).await?
+    else {
         return Ok(());
     };
     let (delete, put) = (write.delete.len(), write.put.len());
     // The vertex must stay deletable in one transaction; an update that shrinks it may pass.
-    let operations = 1 + held - delete + put;
-    if operations > MAX_TRANSACTION && put > delete {
-        return Err(GraphError::TransactionTooLarge(operations));
+    if 1 + after > MAX_TRANSACTION && after > before {
+        return Err(GraphError::TransactionTooLarge(1 + after));
     }
     // Exact now: the stored places may name trees the caller no longer declares.
     let operations = 1 + write.membership.len() + delete + put;
@@ -290,13 +291,13 @@ where
 }
 
 /// The write that applies `changes` to vertex `id` as read with `get_vertex_fn`, with the
-/// number of index items the vertex holds before it; `None` when no value changes.
+/// numbers of index items the vertex holds before and after it; `None` when no value changes.
 async fn planned_update<G, GF>(
     id: &VertexId,
     changes: &BTreeMap<PropertyKey, Option<Value>>,
     indexes: &Indexes,
     get_vertex_fn: G,
-) -> Result<Option<(VertexUpdate, usize)>, GraphError>
+) -> Result<Option<(VertexUpdate, (usize, usize))>, GraphError>
 where
     G: FnOnce(Key) -> GF,
     GF: Future<Output = Result<Option<Record>, StoreError>>,
@@ -318,11 +319,12 @@ where
         .collect::<Result<_, GraphError>>()?;
     let properties = parse_vertex(id, record)?.properties;
     let (mut delete, mut put, mut changed) = (Vec::new(), Vec::new(), BTreeMap::new());
+    let mut stale = Vec::new();
     for (k, new) in changes {
         let old = properties.get(k);
         if old != new.as_ref() {
             delete.extend(old.iter().flat_map(|v| index_items(indexes, id, k, v)));
-            delete.extend(old.iter().flat_map(|v| stale_items(indexes, id, k, v)));
+            stale.extend(old.iter().flat_map(|v| stale_items(indexes, id, k, v)));
             put.extend(new.iter().flat_map(|v| index_items(indexes, id, k, v)));
             changed.insert(k.as_str().to_owned(), new.clone());
         }
@@ -336,10 +338,12 @@ where
     let kept: BTreeSet<Key> = delete.iter().filter(|k| put.contains(k)).cloned().collect();
     delete.retain(|k| !kept.contains(k));
     put.retain(|k| !kept.contains(k));
-    // What a delete would remove now, earlier layouts included.
-    let held: usize = (properties.iter())
-        .map(|(k, v)| index_items(indexes, id, k, v).len() + stale_items(indexes, id, k, v).len())
+    let before: usize = (properties.iter())
+        .map(|(k, v)| index_items(indexes, id, k, v).len())
         .sum();
+    let after = before - delete.len() + put.len();
+    // Earlier layouts' items go too, but are not what the vertex holds.
+    delete.extend(stale);
     let write = VertexUpdate {
         key,
         revision,
@@ -349,7 +353,7 @@ where
         put,
         membership,
     };
-    Ok(Some((write, held)))
+    Ok(Some((write, (before, after))))
 }
 
 fn updated(id: &VertexId, e: StoreError) -> GraphError {

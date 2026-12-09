@@ -740,6 +740,9 @@ async fn a_sharded_index_is_read_from_every_shard_in_dynamodb() {
         .unwrap();
     let found = g.v_has(team.as_str(), "x").ids().await.unwrap();
     assert_eq!(found, [v("carol")]);
+    let mut ranged = g.v_has_where(team.as_str(), gte("x")).ids().await.unwrap();
+    ranged.sort();
+    assert_eq!(ranged, [v("carol"), v("dave")]);
 }
 
 /// Given a handle that splits writes, when alice is added with 120 both-indexed properties

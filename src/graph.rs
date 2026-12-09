@@ -1288,6 +1288,69 @@ mod tests {
         assert_eq!(g2.v_has("name", "b").ids().await.unwrap(), [v("alice")]);
     }
 
+    /// Given dan named a under an unsharded "name"
+    /// When a handle that spreads "name" over 4 and says it was on one renames him to c
+    /// Then the unsharded lookup of a no longer finds him
+    #[tokio::test]
+    async fn sharding_a_key_first_time_needs_its_one_shard_named() {
+        let (memory, name) = (Memory::new(), key("name"));
+        let one = Indexes::from([(name.clone(), IndexKind::Equality)]);
+        let four = Indexes::new()
+            .sharded(
+                name.clone(),
+                IndexKind::Equality,
+                crate::domain::Shards::parse(4).unwrap(),
+            )
+            .was(name.clone(), crate::domain::Shards::ONE);
+        let handle = |indexes| {
+            Graph::builder()
+                .storage(memory.storage())
+                .indexes(indexes)
+                .build()
+        };
+        let (g1, g4) = (handle(one), handle(four));
+        g1.add_vertex("dan", "person", [("name", "a".into())])
+            .await
+            .unwrap();
+
+        g4.update_vertex("dan", [("name", Some("c".into()))])
+            .await
+            .unwrap();
+
+        assert_eq!(g1.v_has("name", "a").ids().await.unwrap(), []);
+        assert_eq!(g4.v_has("name", "c").ids().await.unwrap(), [v("dan")]);
+    }
+
+    /// Given alice with 99 index items, "name" among them on 2 shards and said to have been on 4
+    /// When one update renames her (deleting an item of each layout) and adds an indexed property
+    /// Then it is refused: she would hold 100 items, and the earlier layout's delete is no offset
+    #[tokio::test]
+    async fn an_earlier_layout_delete_does_not_make_room_for_an_index_item() {
+        let name = key("name");
+        let shards = |n| crate::domain::Shards::parse(n).unwrap();
+        let declared = (0..99).map(|i| (key(&format!("k{i:02}")), IndexKind::Equality));
+        let indexes = declared
+            .collect::<Indexes>()
+            .sharded(name.clone(), IndexKind::Equality, shards(2))
+            .was(name, shards(4));
+        let g = Graph::builder()
+            .storage(Memory::new().storage())
+            .indexes(indexes)
+            .build();
+        let properties = (0..98).map(|i| (format!("k{i:02}"), Value::Int(i)));
+        let properties: Vec<_> = properties.chain([("name".into(), "a".into())]).collect();
+        let properties = properties.iter().map(|(k, v)| (k.as_str(), v.clone()));
+        g.add_vertex("alice", "person", properties).await.unwrap();
+
+        let change = [("name", Some("b".into())), ("k98", Some(Value::Int(98)))];
+        let refused = g.update_vertex("alice", change).await;
+
+        assert!(
+            matches!(refused, Err(GraphError::TransactionTooLarge(101))),
+            "{refused:?}"
+        );
+    }
+
     /// The memory's storage, each call counted in `calls`.
     fn counted(memory: &Memory, calls: &Arc<Calls>) -> Storage {
         let s = memory.storage();
