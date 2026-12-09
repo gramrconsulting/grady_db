@@ -264,8 +264,58 @@ impl Shards {
     }
 }
 
-/// The caller's index declaration: a plain value passed to each call, never stored.
-pub type Indexes = BTreeMap<PropertyKey, IndexKind>;
+/// The caller's index declaration: a plain value passed to each call, never stored. Built
+/// from `(key, kind)` pairs, each on one shard; [`Indexes::sharded`] spreads a key over more.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Indexes(BTreeMap<PropertyKey, (IndexKind, Shards)>);
+
+impl Indexes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Declares `key` on one shard, replacing what it had.
+    pub fn insert(&mut self, key: PropertyKey, kind: IndexKind) {
+        self.0.insert(key, (kind, Shards::ONE));
+    }
+
+    /// Declares `key` spread over `shards` partitions, replacing what it had.
+    pub fn sharded(mut self, key: PropertyKey, kind: IndexKind, shards: Shards) -> Self {
+        self.0.insert(key, (kind, shards));
+        self
+    }
+
+    pub fn get(&self, key: &PropertyKey) -> Option<IndexKind> {
+        self.0.get(key).map(|(kind, _)| *kind)
+    }
+
+    /// The shard count of `key`; one if it is not declared.
+    pub fn shards(&self, key: &PropertyKey) -> Shards {
+        self.0.get(key).map_or(Shards::ONE, |(_, shards)| *shards)
+    }
+}
+
+impl FromIterator<(PropertyKey, IndexKind)> for Indexes {
+    fn from_iter<I: IntoIterator<Item = (PropertyKey, IndexKind)>>(pairs: I) -> Self {
+        let mut indexes = Self::new();
+        indexes.extend(pairs);
+        indexes
+    }
+}
+
+impl Extend<(PropertyKey, IndexKind)> for Indexes {
+    fn extend<I: IntoIterator<Item = (PropertyKey, IndexKind)>>(&mut self, pairs: I) {
+        for (key, kind) in pairs {
+            self.insert(key, kind);
+        }
+    }
+}
+
+impl<const N: usize> From<[(PropertyKey, IndexKind); N]> for Indexes {
+    fn from(pairs: [(PropertyKey, IndexKind); N]) -> Self {
+        pairs.into_iter().collect()
+    }
+}
 
 /// How a vertex write too big for one DynamoDB transaction (100 operations, a 4 KB update
 /// expression) is made.
