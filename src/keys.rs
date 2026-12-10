@@ -345,8 +345,8 @@ pub fn escape(id: &str) -> String {
 
 /// The id [`escape`] made `text` from; `None` if no id escapes to it.
 pub fn unescape(text: &str) -> Option<String> {
-    let bytes = proved::unescape(text.as_bytes())?;
-    Some(String::from_utf8(bytes).expect("ASCII escapes replaced by ASCII"))
+    // Stored keys come from outside: invalid UTF-8 stays CorruptKey rather than a panic.
+    String::from_utf8(proved::unescape(text.as_bytes())?).ok()
 }
 
 fn id_of(text: &str) -> Option<VertexId> {
