@@ -596,9 +596,17 @@ pub struct Query<'g, At = OnVertex> {
 }
 
 /// An anonymous traversal (Gremlin's `__`): the body of a `where_`, `not`, `union` branch,
-/// `nearest` or `repeat`. It has no `order` and no `repeat`, as [`Body`] has none.
+/// `nearest` or `repeat`. It sits on `At` and starts on `Start`, so it attaches only where
+/// that kind is. It has no `order` and no `repeat`, as [`Body`] has none.
 #[must_use]
-pub struct Sub<At = OnVertex>(Result<Body<At>, GraphError>);
+pub struct Sub<At = OnVertex, Start = OnVertex>(Result<Body<At>, GraphError>, PhantomData<Start>);
+
+impl<S> Sub<S, S> {
+    /// An empty body: the traverser itself.
+    fn start() -> Self {
+        Sub(Ok(Body::empty()), PhantomData)
+    }
+}
 
 /// The branches of a [`Query::union`] or [`Sub::union`].
 #[must_use]
@@ -606,22 +614,22 @@ pub struct Branches<At, To>(Result<Union<At, To>, GraphError>);
 
 impl<At, To> Branches<At, To> {
     /// Adds a branch; `|b| b` is the traverser itself.
-    pub fn branch(self, branch: impl FnOnce(Sub<At>) -> Sub<To>) -> Self {
+    pub fn branch(self, branch: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Self {
         Self(self.0.and_then(|u| {
-            let body = branch(Sub(Ok(Body::empty()))).0?;
+            let body = branch(Sub::start()).0?;
             Ok(u.branch(|_| body))
         }))
     }
 }
 
 /// The body built by `sub`, or its first argument error.
-fn sub<At, To>(sub: impl FnOnce(Sub<At>) -> Sub<To>) -> Result<Body<To>, GraphError> {
-    sub(Sub(Ok(Body::empty()))).0
+fn sub<At, To>(sub: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Result<Body<To>, GraphError> {
+    sub(Sub::start()).0
 }
 
 /// The steps on vertices and on edges alike; `$with` names the wrapper up to its kind.
 macro_rules! any_steps {
-    ($($with:tt)*) => {
+    ([$($open:tt)*] [$($close:tt)*]) => {
         /// Keeps one traverser per element, as [`Traversal::dedup`].
         pub fn dedup(self) -> Self {
             self.map(|t| Ok(t.dedup()))
@@ -666,7 +674,7 @@ macro_rules! any_steps {
 
         /// Keeps the traversers from whose element `body` yields something, as
         /// [`Traversal::where_`].
-        pub fn where_<To>(self, body: impl FnOnce(Sub<At>) -> Sub<To>) -> Self {
+        pub fn where_<To>(self, body: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Self {
             self.map(|t| {
                 let body = sub(body)?;
                 Ok(t.where_(|_| body))
@@ -674,7 +682,7 @@ macro_rules! any_steps {
         }
 
         /// Keeps the traversers from whose element `body` yields nothing, as [`Traversal::not`].
-        pub fn not<To>(self, body: impl FnOnce(Sub<At>) -> Sub<To>) -> Self {
+        pub fn not<To>(self, body: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Self {
             self.map(|t| {
                 let body = sub(body)?;
                 Ok(t.not(|_| body))
@@ -685,7 +693,7 @@ macro_rules! any_steps {
         pub fn union<To>(
             self,
             branches: impl FnOnce(Branches<At, To>) -> Branches<At, To>,
-        ) -> $($with)* To> {
+        ) -> $($open)* To $($close)* {
             self.map(|t| {
                 let union = branches(Branches(Ok(Union::empty()))).0?;
                 Ok(t.union(|_| union))
@@ -844,7 +852,7 @@ macro_rules! vertex_steps {
         pub fn nearest<To>(
             self,
             tree: impl Arg<TreeName>,
-            body: impl FnOnce(Sub) -> Sub<To>,
+            body: impl FnOnce(Sub) -> Sub<To, OnVertex>,
         ) -> Self {
             self.map(|t| {
                 let tree = parsed(tree)?;
@@ -880,20 +888,23 @@ macro_rules! edge_steps {
     };
 }
 
-impl<At> Sub<At> {
-    fn map<To>(self, step: impl FnOnce(Body<At>) -> Result<Body<To>, GraphError>) -> Sub<To> {
-        Sub(self.0.and_then(step))
+impl<At, Start> Sub<At, Start> {
+    fn map<To>(
+        self,
+        step: impl FnOnce(Body<At>) -> Result<Body<To>, GraphError>,
+    ) -> Sub<To, Start> {
+        Sub(self.0.and_then(step), PhantomData)
     }
 
-    any_steps!(Sub<);
+    any_steps!([Sub<] [, Start>]);
 }
 
-impl Sub {
-    vertex_steps!(Sub<OnEdge>);
+impl<Start> Sub<OnVertex, Start> {
+    vertex_steps!(Sub<OnEdge, Start>);
 }
 
-impl Sub<OnEdge> {
-    edge_steps!(Sub);
+impl<Start> Sub<OnEdge, Start> {
+    edge_steps!(Sub<OnVertex, Start>);
 }
 
 impl<'g, At> Query<'g, At> {
@@ -907,7 +918,7 @@ impl<'g, At> Query<'g, At> {
         }
     }
 
-    any_steps!(Query<'g,);
+    any_steps!([Query<'g,] [>]);
 
     /// Sorts the traversers by the property `key`, as [`Traversal::order`].
     pub fn order(self, key: impl Arg<PropertyKey>, order: Order) -> Self {
