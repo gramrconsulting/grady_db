@@ -362,10 +362,10 @@ let not_sensors = site().out(None).not(has_label("sensor"));
 let self_and_children = site().union([identity(), out(None)]);
 
 // Bounded repeats: times(n) closes the repeat; before it nothing else can follow.
-let two_down = site().repeat(|b| b.out(None)).times(2);
-let every_round = site().repeat(|b| b.out(None)).emit().times(3);
-let reachable = site().emit().repeat(|b| b.out(None)).visit_once().times(50);
-let company = site().repeat(|b| b.in_(None)).until(|c| c.has_label("company")).times(20);
+let two_down = site().repeat(out(None)).times(2);
+let every_round = site().repeat(out(None)).emit().times(3);
+let reachable = site().emit().repeat(out(None)).visit_once().times(50);
+let company = site().repeat(in_(None)).until(|c| c.has_label("company")).times(20);
 
 // Order, limit, dedup: the first three distinct children by name.
 let first = site().out(None).dedup().order("name", Order::Asc).limit(3);

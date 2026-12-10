@@ -850,10 +850,7 @@ async fn imported_counts_match_the_source_per_kind() {
     let calls = Arc::default();
     let g = graph(client, &calls);
     // Visit once: each vertex is queried once in all; the walk ends when nothing new is reached.
-    let all = g
-        .v_unchecked([vid(company)])
-        .emit()
-        .repeat(|b| b.both(None));
+    let all = g.v_unchecked([vid(company)]).emit().repeat(both(None));
     let ids = all.visit_once().times(50).ids().await.unwrap();
     let walked = || g.v_unchecked(ids.clone());
     let vertices = walked().group_count_by_label().await.unwrap();

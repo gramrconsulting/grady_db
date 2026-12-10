@@ -618,11 +618,6 @@ fn branches<At, To>(
     })
 }
 
-/// The body built by `sub`, or its first argument error.
-fn sub<At, To>(sub: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Result<Body<To>, GraphError> {
-    sub(Sub::start()).0
-}
-
 /// The steps on vertices and on edges alike; `$with` names the wrapper up to its kind.
 macro_rules! any_steps {
     ([$($open:tt)*] [$($close:tt)*]) => {
@@ -1001,7 +996,7 @@ pub struct EmitFirst<'g>(Query<'g>);
 
 impl<'g> EmitFirst<'g> {
     /// The body of the repeat, as [`Query::repeat`].
-    pub fn repeat(self, body: impl FnOnce(Sub) -> Sub) -> Repeating<'g, Chosen> {
+    pub fn repeat(self, body: Sub) -> Repeating<'g, Chosen> {
         self.0.repeating(body, Ending::EmitFirst)
     }
 }
@@ -1059,9 +1054,9 @@ impl<'g, S> Repeating<'g, S> {
 
 impl<'g> Query<'g> {
     /// Applies `body` round after round, as Gremlin's `repeat`; the bound is mandatory:
-    /// `repeat(|b| b.out("knows")).times(3)`, with `emit()`, `until(..)` or `visit_once()`
+    /// `repeat(out("knows")).times(3)`, with `emit()`, `until(..)` or `visit_once()`
     /// before it. The body holds no repeat and no `order`.
-    pub fn repeat(self, body: impl FnOnce(Sub) -> Sub) -> Repeating<'g, Open> {
+    pub fn repeat(self, body: Sub) -> Repeating<'g, Open> {
         self.repeating(body, Ending::Last)
     }
 
@@ -1070,10 +1065,10 @@ impl<'g> Query<'g> {
         EmitFirst(self)
     }
 
-    fn repeating<S>(self, body: impl FnOnce(Sub) -> Sub, ending: Ending) -> Repeating<'g, S> {
+    fn repeating<S>(self, body: Sub, ending: Ending) -> Repeating<'g, S> {
         Repeating {
             query: self,
-            body: sub(body),
+            body: body.0,
             ending,
             once: false,
             state: PhantomData,
@@ -3289,7 +3284,7 @@ mod tests {
         assert_eq!(names(nearest.unwrap()), ["a", "c"]);
         let with_units = g.v(["r", "s", "c"]).where_(descendants("org", "unit"));
         assert_eq!(names(with_units.ids().await.unwrap()), ["c", "r"]);
-        let grandchildren = g.v(["r"]).repeat(|b| b.children("org", None)).times(2);
+        let grandchildren = g.v(["r"]).repeat(children("org", None)).times(2);
         assert_eq!(names(grandchildren.ids().await.unwrap()), ["c", "d", "f"]);
 
         let refused = g.v(["r"]).children("other", None).ids().await;
@@ -5558,7 +5553,7 @@ mod tests {
             spawn(|g| g.v(["alice"]).out("knows")),
             spawn(|g| g.v(["dave"]).in_("knows")),
             spawn(|g| g.v(["hub"]).descendants("org", "sensor")),
-            spawn(|g| g.v(["alice"]).repeat(|b| b.out("knows")).times(2)),
+            spawn(|g| g.v(["alice"]).repeat(out("knows")).times(2)),
         ];
         let mut found = Vec::new();
         for task in tasks {
@@ -5585,32 +5580,32 @@ mod tests {
         let hub = || g.v(["hub"]);
         let core_alice = || Traversal::v([v("alice")]);
         let core_hub = || Traversal::v([v("hub")]);
-        let knows = |b: Sub| b.out("knows");
+        let knows = || out("knows");
         let core_knows = |b: Body| b.out(label("knows"));
         let cases = [
             (
-                alice().repeat(knows).times(2),
+                alice().repeat(knows()).times(2),
                 core_alice().repeat_with(core_knows, Repeat::times(2)),
                 vec!["dave", "dave"],
             ),
             (
-                alice().repeat(knows).emit().times(2),
+                alice().repeat(knows()).emit().times(2),
                 core_alice().repeat_with(core_knows, Repeat::emit(2)),
                 vec!["bob", "carol", "dave", "dave"],
             ),
             (
-                alice().emit().repeat(knows).times(2),
+                alice().emit().repeat(knows()).times(2),
                 core_alice().repeat_with(core_knows, Repeat::emit_first(2)),
                 vec!["alice", "bob", "carol", "dave", "dave"],
             ),
             (
-                alice().emit().repeat(knows).visit_once().times(5),
+                alice().emit().repeat(knows()).visit_once().times(5),
                 core_alice().repeat_with(core_knows, Repeat::emit_first(5).visit_once()),
                 vec!["alice", "bob", "carol", "dave"],
             ),
             (
                 hub()
-                    .repeat(|b| b.out("has"))
+                    .repeat(out("has"))
                     .until(|c| c.has_label("sensor"))
                     .times(9),
                 core_hub().repeat_with(
@@ -5621,7 +5616,7 @@ mod tests {
             ),
             (
                 hub()
-                    .repeat(|b| b.out("has"))
+                    .repeat(out("has"))
                     .until(|c| c.has("name", gt("S-b")))
                     .visit_once()
                     .times(9),
@@ -5647,17 +5642,11 @@ mod tests {
     async fn repeat_argument_errors_are_returned_by_the_terminal() {
         let calls = Arc::new(Calls::default());
         let g = fixture(&calls).await;
-        let body = g
-            .v(["alice"])
-            .repeat(|b| b.out(""))
-            .emit()
-            .times(2)
-            .count()
-            .await;
+        let body = g.v(["alice"]).repeat(out("")).emit().times(2).count().await;
         assert_eq!(body, Err(GraphError::Invalid(ParseError::Empty("label"))));
         let until = g
             .v(["hub"])
-            .repeat(|b| b.out(None))
+            .repeat(out(None))
             .until(|c| c.has_key("#"))
             .times(2);
         let until = until.count().await;

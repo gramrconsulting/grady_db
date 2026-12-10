@@ -86,7 +86,7 @@ Hops take a label as text or `Label` (that one), `None` (every label) or a `Labe
 
 ### Sub-traversals: `where_`, `not`, `union`
 
-- `where_` and `not` take a body closure (`|b| ..` on an anonymous `Sub`, the core's `Body`) that starts on the current kind and may end on either. `not(|b| b.has_label(l))` is the negative label filter.
+- `where_` and `not` take an anonymous traversal (`Sub`, built from the free functions in `graph::anon`; the core's `Body` closure) that starts on the current kind and may end on either. `not(has_label(l))` is the negative label filter. A body that starts on edges does not compile on vertices; a filter-first body takes its start from where it is attached.
 - The sub-traversal runs once per distinct element (an edge together with its direction), all elements together step by step, so hops share queries and the run's cache.
 - Sub-traversal paths start at the element; `dedup`, `limit` and `simple_path` inside act per element.
 - `union`: the branches are anonymous traversals (`graph::anon`); `identity()` is the traverser itself. All branches end on one kind. Duplicates are kept. A union without branches yields nothing.
@@ -94,7 +94,7 @@ Hops take a label as text or `Label` (that one), `None` (every label) or a `Labe
 
 ### Repeats
 
-Every repeat has a bound, so there is no unbounded walk. `repeat(body)` returns a value that offers only the modifiers (`emit`, `until`, `visit_once`) and `times(n)`, which closes it: a repeat without its bound takes no step, has no terminal and cannot be awaited, so leaving the bound out does not compile. The body is a closure holding plain steps: repeats do not nest, also not inside `where_`, `not` or `union` branches. A repeat stops early on an empty frontier.
+Every repeat has a bound, so there is no unbounded walk. `repeat(body)` returns a value that offers only the modifiers (`emit`, `until`, `visit_once`) and `times(n)`, which closes it: a repeat without its bound takes no step, has no terminal and cannot be awaited, so leaving the bound out does not compile. The body is an anonymous traversal of plain steps (`repeat(out("knows"))`): repeats do not nest, also not inside `where_`, `not` or `union` branches. A repeat stops early on an empty frontier.
 
 | Form | Core | Gremlin | Result |
 |---|---|---|---|

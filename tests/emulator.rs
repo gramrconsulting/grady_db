@@ -20,6 +20,7 @@ use grady_db::dynamodb::{
     get_vertices, put_edge, put_vertex, query_edges, query_index, query_prefix, query_range,
     reindex_edges, update_edge as db_update_edge, update_vertex as db_update_vertex,
 };
+use grady_db::graph::anon::*;
 use grady_db::graph::{Graph, Query, between, gt, gte};
 use grady_db::keys::{
     EdgeIndexKeys, EdgeItem, EdgeReindex, EdgeWrite, IndexKeys, IndexQuery, Key, Place, Read,
@@ -5101,7 +5102,7 @@ async fn the_graph_handle_runs_over_the_table() {
     };
     assert_eventually(sensors, vec![Value::from("S1"), Value::from("S2")]).await;
     let down = async || {
-        let down = g.v([v("hub")]).repeat(|b| b.out("has"));
+        let down = g.v([v("hub")]).repeat(out("has"));
         let down = down.until(|c| c.has_label("sensor")).times(5).ids().await;
         sorted(down.unwrap())
     };
@@ -5174,7 +5175,7 @@ async fn queries_run_in_spawned_tasks_over_the_table() {
             spawn("hub", |q| q.out("has")),
             spawn("s1", |q| q.in_("has")),
             spawn("hub", |q| q.descendants("org", None)),
-            spawn("hub", |q| q.repeat(|b| b.out("has")).times(2)),
+            spawn("hub", |q| q.repeat(out("has")).times(2)),
         ];
         let mut found = Vec::new();
         for task in tasks {

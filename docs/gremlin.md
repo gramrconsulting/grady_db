@@ -6,7 +6,7 @@ Three differences to keep in mind:
 
 - **No scans.** `g.V()` without ids does not exist. Start from ids (`g.v`) or from a declared index (`g.v_has`, `g.v_has_where`).
 - **Terminals are async.** End with `.await?` on a terminal such as `.ids()`, `.count()` or `.values(key)`; there is no `toList()`/`next()`.
-- **Rust names.** `in` and `where` are keywords, hence `in_` and `where_`. Sub-traversals are closures: `where(out('knows'))` is `where_(|b| b.out("knows"))`.
+- **Rust names.** `in` and `where` are keywords, hence `in_` and `where_`. Sub-traversals are the free functions of `graph::anon`, as Gremlin's `__` imported statically: with `use grady_db::graph::anon::*`, `where(out('knows'))` is `where_(out("knows"))` and `union(out('a'), in('b'))` is `union([out("a"), in_("b")])`; `identity()` is the traverser itself.
 
 ## Reading
 
@@ -117,9 +117,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let both_ways = g.v(["alice"]).union([out("knows"), in_("knows")]);
     assert_eq!(both_ways.count().await?, 2);
     // g.V('alice').repeat(out('knows')).times(2): alice, bob, carol
-    assert_eq!(sorted(g.v(["alice"]).repeat(|b| b.out("knows")).times(2).ids().await?), ["carol"]);
+    assert_eq!(sorted(g.v(["alice"]).repeat(out("knows")).times(2).ids().await?), ["carol"]);
     // ... .emit(): bob and carol after one round, carol again after two
-    let reach = g.v(["alice"]).repeat(|b| b.out("knows")).emit().times(2);
+    let reach = g.v(["alice"]).repeat(out("knows")).emit().times(2);
     assert_eq!(reach.dedup().count().await?, 2);
     // g.V('alice').out('knows').out('knows').path()
     let paths = g.v(["alice"]).out("knows").out("knows").paths().await?;
@@ -146,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(sorted(people().has_id(["bob"]).ids().await?), ["bob"]);
     assert_eq!(people().limit(2).count().await?, 2);
     // repeat(out('knows')).until(has('city', 'Paris')): carol, reached two ways
-    let paris = g.v(["alice"]).repeat(|b| b.out("knows")).until(|c| c.has("city", "Paris")).times(5);
+    let paris = g.v(["alice"]).repeat(out("knows")).until(|c| c.has("city", "Paris")).times(5);
     assert_eq!(sorted(paris.dedup().ids().await?), ["carol"]);
     // both('knows').both('knows').simplePath(): alice-bob-carol and alice-carol-bob
     assert_eq!(g.v(["alice"]).both("knows").both("knows").simple_path().count().await?, 2);
