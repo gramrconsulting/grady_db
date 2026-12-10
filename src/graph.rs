@@ -843,14 +843,10 @@ macro_rules! vertex_steps {
 
         /// Moves to the nearest of the vertex and its ancestors from which `body` yields
         /// something, as [`Traversal::nearest`].
-        pub fn nearest<To>(
-            self,
-            tree: impl Arg<TreeName>,
-            body: impl FnOnce(Sub) -> Sub<To, OnVertex>,
-        ) -> Self {
+        pub fn nearest<To>(self, tree: impl Arg<TreeName>, body: Sub<To>) -> Self {
             self.map(|t| {
                 let tree = parsed(tree)?;
-                let body = sub(body)?;
+                let body = body.0?;
                 Ok(t.nearest(tree, |_| body))
             })
         }
@@ -1378,6 +1374,11 @@ pub mod anon {
     /// As [`Sub::subtree_out_e`].
     pub fn subtree_out_e(tree: impl Arg<TreeName>, label: impl Arg<Label>) -> Sub<OnEdge> {
         identity().subtree_out_e(tree, label)
+    }
+
+    /// As [`Sub::nearest`].
+    pub fn nearest<To>(tree: impl Arg<TreeName>, body: Sub<To>) -> Sub {
+        identity().nearest(tree, body)
     }
 
     /// As [`Sub::in_v`].
@@ -3284,7 +3285,7 @@ mod tests {
         let above = names(above.unwrap()).join("");
         assert_eq!(above, "aaabcrrrrrr");
         let nearest = g.v(["a"]).descendants("org", "unit");
-        let nearest = nearest.nearest("org", |s| s.has_label("node")).ids().await;
+        let nearest = nearest.nearest("org", has_label("node")).ids().await;
         assert_eq!(names(nearest.unwrap()), ["a", "c"]);
         let with_units = g.v(["r", "s", "c"]).where_(descendants("org", "unit"));
         assert_eq!(names(with_units.ids().await.unwrap()), ["c", "r"]);
@@ -5344,7 +5345,7 @@ mod tests {
                 vec!["s3", "s4"],
             ),
             (
-                g.v(["s3", "s1"]).nearest("org", |b| b.has("name", "Room")),
+                g.v(["s3", "s1"]).nearest("org", has("name", "Room")),
                 start("s3").nearest(org(), |b| b.has(key("name"), "Room".into())),
                 vec!["room"],
             ),
@@ -5485,7 +5486,7 @@ mod tests {
             branch,
             invalid(ParseError::ContainsSeparator("property key", "a#".into()))
         );
-        let tree = g.v(["s1"]).nearest("", |b| b).ids().await;
+        let tree = g.v(["s1"]).nearest("", identity()).ids().await;
         assert_eq!(tree, invalid(ParseError::Empty("tree name")));
         assert_eq!(
             g.v(["alice"]).values("").await,

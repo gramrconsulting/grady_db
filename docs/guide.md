@@ -187,7 +187,7 @@ When some edges form a hierarchy (site, building, meter, sensor), declare them a
 
 ```rust
 use grady_db::domain::{Label, Labels, Parent, Properties, Tree, TreeName, Trees};
-use grady_db::graph::Graph;
+use grady_db::graph::{Graph, anon::*};
 use grady_db::logic::GraphError;
 use grady_db::memory::Memory;
 
@@ -207,7 +207,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(g.v(["sensor"]).ancestors("nodes").count().await?, 2);
     assert_eq!(g.v(["site"]).descendants("nodes", "sensor").count().await?, 1);
     // The nearest of the sensor and its ancestors that is a meter.
-    let meter = g.v(["sensor"]).nearest("nodes", |b| b.has_label("meter")).ids().await?;
+    let meter = g.v(["sensor"]).nearest("nodes", has_label("meter")).ids().await?;
     assert_eq!(meter[0].as_str(), "meter");
 
     // A tree edge from a vertex to itself is refused before any storage call.

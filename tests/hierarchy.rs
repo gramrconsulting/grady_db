@@ -25,7 +25,7 @@ use grady_db::dynamodb::{
     self, get_vertices, next_ordinal, put_edge, put_vertex, query_edges, reindex_edges,
 };
 use grady_db::graph::anon::{self, *};
-use grady_db::graph::{Graph as Handle, Port, Storage, Sub, between, gte};
+use grady_db::graph::{Graph as Handle, Port, Storage, between, gte};
 use grady_db::keys;
 use grady_db::logic::{GraphError, add_edge_indexed, add_vertex};
 use grady_db::traversal::{Element, Labels};
@@ -1408,7 +1408,7 @@ async fn nodes_with_the_most_sensors_are_counted() {
         .collect());
 
     let calls = Arc::default();
-    let node = |b: Sub| b.not(has_label("sensor"));
+    let node = not(has_label("sensor"));
     let g = graph(client, &calls);
     let arrivals = g
         .v_unchecked([vid(&COMPANY)])
@@ -1483,7 +1483,7 @@ async fn effective_permissions_match_the_nearest_grant_rule() {
             let access = g
                 .v_unchecked([vid(&node)])
                 .not(union(chain()).in_e_from(["blocked"], who()))
-                .nearest(nodes(), |b| b.in_e_from(GRANTS, who()))
+                .nearest(nodes(), in_e_from(GRANTS, who()))
                 .in_e_from(GRANTS, who());
             let found = access.edges().await.unwrap();
             // The node's read (its ancestors), the blocks and the grants on its whole path:
