@@ -58,7 +58,7 @@ If `emulator/test.sh` says no emulator is running, start it in the background (a
 - `src/proved.rs`: the byte and integer work of the keys (escaping, shard, float order, path component), translated by Charon and Aeneas and proved in `proofs/`. Only core and alloc, no strings, closures, floats or `crate::`.
 - `src/logic.rs`: graph operations (`add_vertex`, `update_vertex`, `delete_vertex` and their `_split` forms, `delete_vertex_cascade`, `reindex_vertex`, `reindex_tree`, `move_subtree`, `get_vertex`, `add_edge_indexed`, `update_edge`, `remove_edge_indexed`, `edges`, `reindex_out_edges`) and the error enums.
 - `src/traversal.rs`: the traversal builder and interpreter, and the terminals.
-- `src/graph.rs`: the front end over `logic` and `traversal`: `Graph` (storage, indexes, trees; writes and starts), `Query` steps and async terminals, `Sub` bodies, typed-state repeats, `P` predicates, plain `Arg`s, `Storage` (a struct of boxed closures).
+- `src/graph.rs`: the front end over `logic` and `traversal`: `Graph` (storage, indexes, trees; writes and starts), `Query` steps and async terminals, `Sub` bodies (anonymous traversals, built from the free functions in `graph::anon`), typed-state repeats, `P` predicates, plain `Arg`s, `Storage` (a struct of boxed closures).
 - `src/memory.rs`: `Memory`, an in-memory `Storage` for tests and examples.
 - `src/dynamodb.rs`: the adapter; `dynamodb::storage(client, table)` for the handle, or wrap its functions in closures for the core.
 - `tests/emulator.rs`: adapter tests on the shared table `grady-db-test`, namespaced per test. `tests/hierarchy.rs`: the hierarchy import test. `tests/common/mod.rs`: emulator client and table.
