@@ -345,8 +345,8 @@ pub fn escape(id: &str) -> String {
 
 /// The id [`escape`] made `text` from; `None` if no id escapes to it.
 pub fn unescape(text: &str) -> Option<String> {
-    // Only ASCII escapes become ASCII bytes, so the text stays UTF-8.
-    String::from_utf8(proved::unescape(text.as_bytes())?).ok()
+    let bytes = proved::unescape(text.as_bytes())?;
+    Some(String::from_utf8(bytes).expect("ASCII escapes replaced by ASCII"))
 }
 
 fn id_of(text: &str) -> Option<VertexId> {
