@@ -136,7 +136,7 @@ In the core, `traversal::edges` shares its name with `logic::edges`; import it b
 ## Recipes
 
 - Top n by arrivals: `group_count`, then sort on the client. There is no server-side top n.
-- Effective permission with a declared tree (a block on the node or any ancestor wins, else the nearest grant), the user known: `g.v_unchecked([node]).not(|b| b.union(|u| u.branch(|b| b).branch(|b| b.ancestors(tree))).in_e_from(["blocked"], [user])).nearest(tree, |b| b.in_e_from(grants, [user])).in_e_from(grants, [user]).edges()`. Three calls for a path of up to 25 nodes and 3 grant labels: the node's read (its ancestors), one batch for the blocks, one for the grants on the whole path; the last hop reads nothing new. Without a tree: a `not` over a union of walks up, `emit().repeat(up).times(depth)`, and the client picking the shortest path.
+- Effective permission with a declared tree (a block on the node or any ancestor wins, else the nearest grant), the user known: `g.v_unchecked([node]).not(union(|u| u.branch(|b| b).branch(|b| b.ancestors(tree))).in_e_from(["blocked"], [user])).nearest(tree, |b| b.in_e_from(grants, [user])).in_e_from(grants, [user]).edges()`. Three calls for a path of up to 25 nodes and 3 grant labels: the node's read (its ancestors), one batch for the blocks, one for the grants on the whole path; the last hop reads nothing new. Without a tree: a `not` over a union of walks up, `emit().repeat(up).times(depth)`, and the client picking the shortest path.
 
 ## Not expressible
 

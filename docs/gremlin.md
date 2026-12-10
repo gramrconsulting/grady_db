@@ -76,6 +76,7 @@ Three differences to keep in mind:
 
 ```rust
 use grady_db::domain::{IndexKind, Indexes, Order, PropertyKey, Value};
+use grady_db::graph::anon::*;
 use grady_db::graph::{Graph, gt};
 use grady_db::memory::Memory;
 
@@ -110,8 +111,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // g.V('alice', 'dave').hasLabel('robot').count()
     assert_eq!(g.v(["alice", "dave"]).has_label("robot").count().await?, 1);
     // g.V(...).where(out('knows')) and not(out('knows'))
-    assert_eq!(sorted(people().where_(|b| b.out("knows")).ids().await?), ["alice", "bob"]);
-    assert_eq!(sorted(people().not(|b| b.out("knows")).ids().await?), ["carol"]);
+    assert_eq!(sorted(people().where_(out("knows")).ids().await?), ["alice", "bob"]);
+    assert_eq!(sorted(people().not(out("knows")).ids().await?), ["carol"]);
     // g.V('alice').union(out('knows'), in('knows')).count()
     let both_ways = g.v(["alice"]).union(|u| u.branch(|b| b.out("knows")).branch(|b| b.in_("knows")));
     assert_eq!(both_ways.count().await?, 2);

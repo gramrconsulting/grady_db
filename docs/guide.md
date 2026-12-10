@@ -325,6 +325,7 @@ A traversal is a start on the handle, steps and an async terminal. The builder i
 
 ```rust
 use grady_db::domain::{Label, Labels, Order};
+use grady_db::graph::anon::*;
 use grady_db::graph::{Direction, Graph, between, gt};
 use grady_db::memory::Memory;
 
@@ -352,12 +353,12 @@ let hot = site()
     .has_label("sensor")
     .has("temp", gt(80)) // the same as has_where("temp", gt(80))
     .has_not("disabled")
-    .not(|b| b.has_id(["sensor-9"])); // by id, no read
+    .not(has_id(["sensor-9"])); // by id, no read
 let recent = site().out_e("has_sensor").has("since", between(2020, 2025)).in_v();
 
 // Sub-traversals.
-let metered = site().out(None).where_(|b| b.out("has_sensor"));
-let not_sensors = site().out(None).not(|b| b.has_label("sensor"));
+let metered = site().out(None).where_(out("has_sensor"));
+let not_sensors = site().out(None).not(has_label("sensor"));
 let self_and_children = site().union(|u| u.branch(|b| b).branch(|b| b.out(None)));
 
 // Bounded repeats: times(n) closes the repeat; before it nothing else can follow.

@@ -674,17 +674,17 @@ macro_rules! any_steps {
 
         /// Keeps the traversers from whose element `body` yields something, as
         /// [`Traversal::where_`].
-        pub fn where_<To>(self, body: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Self {
+        pub fn where_<To>(self, body: Sub<To, At>) -> Self {
             self.map(|t| {
-                let body = sub(body)?;
+                let body = body.0?;
                 Ok(t.where_(|_| body))
             })
         }
 
         /// Keeps the traversers from whose element `body` yields nothing, as [`Traversal::not`].
-        pub fn not<To>(self, body: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Self {
+        pub fn not<To>(self, body: Sub<To, At>) -> Self {
             self.map(|t| {
-                let body = sub(body)?;
+                let body = body.0?;
                 Ok(t.not(|_| body))
             })
         }
@@ -1184,8 +1184,229 @@ impl<At> Query<'_, At> {
     }
 }
 
+/// Gremlin's anonymous traversals (`__.out(..)`) as free functions, for the bodies of
+/// `where_`, `not`, `union`, `nearest` and `repeat`. A filter-first body takes its start from
+/// where it is attached:
+///
+/// ```
+/// use grady_db::graph::{Graph, anon::*};
+/// use grady_db::memory::Memory;
+///
+/// let g = Graph::builder().storage(Memory::new().storage()).build();
+/// let _ = g.v(["alice"]).where_(out("knows").not(has("city", "Paris")));
+/// let _ = g.v(["alice"]).out_e("knows").where_(has("since", 2020));
+/// let _ = g.v(["alice"]).out_e("knows").where_(in_v().has_label("person"));
+/// ```
+///
+/// A body that starts on edges does not attach on vertices:
+///
+/// ```compile_fail
+/// use grady_db::graph::{Graph, anon::*};
+/// use grady_db::memory::Memory;
+///
+/// let g = Graph::builder().storage(Memory::new().storage()).build();
+/// let _ = g.v(["alice"]).where_(in_v());
+/// ```
+pub mod anon {
+    use super::*;
+
+    /// The traverser itself, as Gremlin's `identity()`.
+    pub fn identity<S>() -> Sub<S, S> {
+        Sub::start()
+    }
+
+    /// As [`Sub::dedup`].
+    pub fn dedup<S>() -> Sub<S, S> {
+        identity().dedup()
+    }
+
+    /// As [`Sub::limit`].
+    pub fn limit<S>(n: usize) -> Sub<S, S> {
+        identity().limit(n)
+    }
+
+    /// As [`Sub::has_label`].
+    pub fn has_label<S>(label: impl Arg<Label>) -> Sub<S, S> {
+        identity().has_label(label)
+    }
+
+    /// As [`Sub::has`].
+    pub fn has<S>(key: impl Arg<PropertyKey>, test: impl Arg<Has>) -> Sub<S, S> {
+        identity().has(key, test)
+    }
+
+    /// As [`Sub::has_where`].
+    pub fn has_where<S>(key: impl Arg<PropertyKey>, predicate: impl Arg<Predicate>) -> Sub<S, S> {
+        identity().has_where(key, predicate)
+    }
+
+    /// As [`Sub::has_key`].
+    pub fn has_key<S>(key: impl Arg<PropertyKey>) -> Sub<S, S> {
+        identity().has_key(key)
+    }
+
+    /// As [`Sub::has_not`].
+    pub fn has_not<S>(key: impl Arg<PropertyKey>) -> Sub<S, S> {
+        identity().has_not(key)
+    }
+
+    /// As [`Sub::where_`].
+    pub fn where_<S, To>(body: Sub<To, S>) -> Sub<S, S> {
+        identity().where_(body)
+    }
+
+    /// As [`Sub::not`].
+    pub fn not<S, To>(body: Sub<To, S>) -> Sub<S, S> {
+        identity().not(body)
+    }
+
+    /// As [`Sub::union`].
+    pub fn union<S, To>(branches: impl FnOnce(Branches<S, To>) -> Branches<S, To>) -> Sub<To, S> {
+        identity().union(branches)
+    }
+
+    /// As [`Sub::simple_path`].
+    pub fn simple_path<S>() -> Sub<S, S> {
+        identity().simple_path()
+    }
+
+    /// As [`Sub::has_id`].
+    pub fn has_id(ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Sub {
+        identity().has_id(ids)
+    }
+
+    /// As [`Sub::to`].
+    pub fn to(direction: Direction, labels: impl Arg<Labels>) -> Sub {
+        identity().to(direction, labels)
+    }
+
+    /// As [`Sub::out`].
+    pub fn out(labels: impl Arg<Labels>) -> Sub {
+        identity().out(labels)
+    }
+
+    /// As [`Sub::in_`] (`in` is a Rust keyword).
+    pub fn in_(labels: impl Arg<Labels>) -> Sub {
+        identity().in_(labels)
+    }
+
+    /// As [`Sub::both`].
+    pub fn both(labels: impl Arg<Labels>) -> Sub {
+        identity().both(labels)
+    }
+
+    /// As [`Sub::to_e`].
+    pub fn to_e(direction: Direction, labels: impl Arg<Labels>) -> Sub<OnEdge> {
+        identity().to_e(direction, labels)
+    }
+
+    /// As [`Sub::out_e`].
+    pub fn out_e(labels: impl Arg<Labels>) -> Sub<OnEdge> {
+        identity().out_e(labels)
+    }
+
+    /// As [`Sub::in_e`].
+    pub fn in_e(labels: impl Arg<Labels>) -> Sub<OnEdge> {
+        identity().in_e(labels)
+    }
+
+    /// As [`Sub::both_e`].
+    pub fn both_e(labels: impl Arg<Labels>) -> Sub<OnEdge> {
+        identity().both_e(labels)
+    }
+
+    /// As [`Sub::out_e_to`].
+    pub fn out_e_to(
+        labels: impl IntoIterator<Item = impl Arg<Label>>,
+        targets: impl IntoIterator<Item = impl Arg<VertexId>>,
+    ) -> Sub<OnEdge> {
+        identity().out_e_to(labels, targets)
+    }
+
+    /// As [`Sub::in_e_from`].
+    pub fn in_e_from(
+        labels: impl IntoIterator<Item = impl Arg<Label>>,
+        sources: impl IntoIterator<Item = impl Arg<VertexId>>,
+    ) -> Sub<OnEdge> {
+        identity().in_e_from(labels, sources)
+    }
+
+    /// As [`Sub::both_e_with`].
+    pub fn both_e_with(
+        labels: impl IntoIterator<Item = impl Arg<Label>>,
+        others: impl IntoIterator<Item = impl Arg<VertexId>>,
+    ) -> Sub<OnEdge> {
+        identity().both_e_with(labels, others)
+    }
+
+    /// As [`Sub::out_to`].
+    pub fn out_to(
+        labels: impl IntoIterator<Item = impl Arg<Label>>,
+        targets: impl IntoIterator<Item = impl Arg<VertexId>>,
+    ) -> Sub {
+        identity().out_to(labels, targets)
+    }
+
+    /// As [`Sub::in_from`].
+    pub fn in_from(
+        labels: impl IntoIterator<Item = impl Arg<Label>>,
+        sources: impl IntoIterator<Item = impl Arg<VertexId>>,
+    ) -> Sub {
+        identity().in_from(labels, sources)
+    }
+
+    /// As [`Sub::both_with`].
+    pub fn both_with(
+        labels: impl IntoIterator<Item = impl Arg<Label>>,
+        others: impl IntoIterator<Item = impl Arg<VertexId>>,
+    ) -> Sub {
+        identity().both_with(labels, others)
+    }
+
+    /// As [`Sub::ancestors`].
+    pub fn ancestors(tree: impl Arg<TreeName>) -> Sub {
+        identity().ancestors(tree)
+    }
+
+    /// As [`Sub::descendants`].
+    pub fn descendants(tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Sub {
+        identity().descendants(tree, label)
+    }
+
+    /// As [`Sub::children`].
+    pub fn children(tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Sub {
+        identity().children(tree, label)
+    }
+
+    /// As [`Sub::subtree_out_e`].
+    pub fn subtree_out_e(tree: impl Arg<TreeName>, label: impl Arg<Label>) -> Sub<OnEdge> {
+        identity().subtree_out_e(tree, label)
+    }
+
+    /// As [`Sub::in_v`].
+    pub fn in_v() -> Sub<OnVertex, OnEdge> {
+        identity().in_v()
+    }
+
+    /// As [`Sub::out_v`].
+    pub fn out_v() -> Sub<OnVertex, OnEdge> {
+        identity().out_v()
+    }
+
+    /// As [`Sub::other_v`].
+    pub fn other_v() -> Sub<OnVertex, OnEdge> {
+        identity().other_v()
+    }
+
+    /// As [`Sub::both_v`].
+    pub fn both_v() -> Sub<OnVertex, OnEdge> {
+        identity().both_v()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::anon::*;
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -3068,9 +3289,7 @@ mod tests {
         let nearest = g.v(["a"]).descendants("org", "unit");
         let nearest = nearest.nearest("org", |s| s.has_label("node")).ids().await;
         assert_eq!(names(nearest.unwrap()), ["a", "c"]);
-        let with_units = g
-            .v(["r", "s", "c"])
-            .where_(|s| s.descendants("org", "unit"));
+        let with_units = g.v(["r", "s", "c"]).where_(descendants("org", "unit"));
         assert_eq!(names(with_units.ids().await.unwrap()), ["c", "r"]);
         let grandchildren = g.v(["r"]).repeat(|b| b.children("org", None)).times(2);
         assert_eq!(names(grandchildren.ids().await.unwrap()), ["c", "d", "f"]);
@@ -5050,12 +5269,12 @@ mod tests {
                 vec!["bob"],
             ),
             (
-                people().where_(|b| b.out("knows")),
+                people().where_(out("knows")),
                 start().where_(|b| b.out(label("knows"))),
                 vec!["alice", "bob", "carol"],
             ),
             (
-                people().not(|b| b.in_e("knows")),
+                people().not(in_e("knows")),
                 start().not(|b| b.in_e(label("knows"))),
                 vec!["alice"],
             ),
@@ -5258,7 +5477,7 @@ mod tests {
             g.v(["alice", ""]).count().await,
             invalid(ParseError::Empty("vertex id"))
         );
-        let inside = g.v(["alice"]).where_(|b| b.out("").out("#")).count().await;
+        let inside = g.v(["alice"]).where_(out("").out("#")).count().await;
         assert_eq!(inside, invalid(ParseError::Empty("label")));
         let branch = g
             .v(["alice"])

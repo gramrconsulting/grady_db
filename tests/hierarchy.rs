@@ -24,6 +24,7 @@ use grady_db::domain::{
 use grady_db::dynamodb::{
     self, get_vertices, next_ordinal, put_edge, put_vertex, query_edges, reindex_edges,
 };
+use grady_db::graph::anon::*;
 use grady_db::graph::{Branches, Graph as Handle, Port, Storage, Sub, between, gte};
 use grady_db::keys;
 use grady_db::logic::{GraphError, add_edge_indexed, add_vertex};
@@ -931,7 +932,7 @@ async fn subtrees_match_the_level_partition_queries() {
     imported();
     let client = &emulator_client().await;
     let company = COMPANY.clone();
-    let sensor = |b: Sub| b.has_label("sensor");
+    let sensor = || has_label("sensor");
     let inner: Vec<String> = subtree(&company);
     let inner = most(&inner, |n| subtree(n).len());
     for (what, node) in [
@@ -941,7 +942,7 @@ async fn subtrees_match_the_level_partition_queries() {
         let calls = Arc::default();
         let g = graph(client, &calls);
         let walk = g.v_unchecked([vid(&node)]);
-        let found = walk.descendants(nodes(), None).not(sensor).ids().await;
+        let found = walk.descendants(nodes(), None).not(sensor()).ids().await;
         let found = sorted(found.unwrap());
         assert_eq!(found, vids(subtree(&node)), "{what}");
         let current = format!("{} GSI Queries, one per level below", 9 - level(&node));
@@ -954,7 +955,7 @@ async fn subtrees_match_the_level_partition_queries() {
     let walk = g
         .v_unchecked([vid(&inner)])
         .union(|u| u.branch(|b| b).branch(|b| b.descendants(nodes(), None)))
-        .not(sensor);
+        .not(sensor());
     let found = sorted(walk.ids().await.unwrap());
     let with_itself = [inner.clone()].into_iter().chain(subtree(&inner));
     assert_eq!(found, vids(with_itself));
@@ -1407,7 +1408,7 @@ async fn nodes_with_the_most_sensors_are_counted() {
         .collect());
 
     let calls = Arc::default();
-    let node = |b: Sub| b.not(|b| b.has_label("sensor"));
+    let node = |b: Sub| b.not(has_label("sensor"));
     let g = graph(client, &calls);
     let arrivals = g
         .v_unchecked([vid(&COMPANY)])
@@ -1482,7 +1483,7 @@ async fn effective_permissions_match_the_nearest_grant_rule() {
             let g = graph(client, &calls);
             let access = g
                 .v_unchecked([vid(&node)])
-                .not(|b| b.union(chain).in_e_from(["blocked"], who()))
+                .not(union(chain).in_e_from(["blocked"], who()))
                 .nearest(nodes(), |b| b.in_e_from(GRANTS, who()))
                 .in_e_from(GRANTS, who());
             let found = access.edges().await.unwrap();
