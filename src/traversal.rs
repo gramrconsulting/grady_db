@@ -315,16 +315,16 @@ pub struct Traversal<At = OnVertex> {
 
 /// The steps a [`Traversal::repeat`] applies each round. It has no `repeat` of its own,
 /// so a body cannot hold another repeat. Like a traversal, it may pass through edges, but
+/// `repeat` takes only a body that ends on vertices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Body<At = OnVertex>(Vec<Step>, PhantomData<At>);
+
 impl Body {
     /// The condition of a body that holds only filters, which the handle's types guarantee.
     pub(crate) fn into_until(self) -> Until {
         Until(self.0)
     }
 }
-
-/// `repeat` takes only a body that ends on vertices.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Body<At = OnVertex>(Vec<Step>, PhantomData<At>);
 
 impl<At> Body<At> {
     pub(crate) fn empty() -> Self {
