@@ -128,9 +128,10 @@ def escape_loop
 /-- [grady_proved::escape]:
     Source: 'src/proved.rs', lines 31:0-46:1
     Visibility: public -/
-@[reducible]
 def escape (id : Slice Std.U8) : Result (alloc.vec.Vec Std.U8) := do
-  escape_loop id (alloc.vec.Vec.new Std.U8) 0#usize
+  let i := Slice.len id
+  let out := alloc.vec.Vec.with_capacity Std.U8 i
+  escape_loop id out 0#usize
 
 /-- [grady_proved::unescape]: loop body 0:
     Source: 'src/proved.rs', lines 1:0-76:1
@@ -195,10 +196,11 @@ def unescape_loop
 /-- [grady_proved::unescape]:
     Source: 'src/proved.rs', lines 49:0-76:1
     Visibility: public -/
-@[reducible]
 def unescape
   (text : Slice Std.U8) : Result (Option (alloc.vec.Vec Std.U8)) := do
-  unescape_loop text (alloc.vec.Vec.new Std.U8) 0#usize
+  let i := Slice.len text
+  let out := alloc.vec.Vec.with_capacity Std.U8 i
+  unescape_loop text out 0#usize
 
 /-- [grady_proved::digit]:
     Source: 'src/proved.rs', lines 79:0-81:1 -/

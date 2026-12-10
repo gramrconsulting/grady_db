@@ -29,7 +29,7 @@ pub fn float_order(bits: u64) -> u64 {
 
 /// `id` with `%` as `%25` and `#` as `%23`, so it holds no separator.
 pub fn escape(id: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(id.len());
     let mut i = 0;
     while i < id.len() {
         let b = id[i];
@@ -47,7 +47,7 @@ pub fn escape(id: &[u8]) -> Vec<u8> {
 
 /// The id [`escape`] made `text` from; `None` if no id escapes to it.
 pub fn unescape(text: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
         let b = text[i];

@@ -254,6 +254,9 @@ theorem escModel_injective (a b : List Std.U8) (h : escModel a = escModel b) : a
   rw [h, unescModel_escModel] at this
   exact (Option.some.inj this).symm
 
+@[simp] theorem with_capacity_val (T : Type) (n : Usize) :
+    (alloc.vec.Vec.with_capacity T n).val = [] := rfl
+
 theorem escape_spec (id : Slice Std.U8) (h : 3 * id.length < Usize.max) :
     escape id ⦃ r => r.val = escModel id.val ⦄ :=
   escape_loop_spec id _ 0#usize (by simp) (by simp [escModel]) h
