@@ -124,7 +124,7 @@ Every call returns `Result<_, GraphError>`.
 - [docs/traversal.md](docs/traversal.md): the traversal language reference.
 - [docs/storage-layout.md](docs/storage-layout.md): item kinds, keys and what each write contains.
 - [docs/design.md](docs/design.md): design decisions and their reasons.
-- [docs/testing.md](docs/testing.md): emulator, test table, real DynamoDB runs.
+- [docs/testing.md](docs/testing.md): emulator, test table, real DynamoDB runs, Lean proofs of the key encodings.
 
 ## Development
 
@@ -133,4 +133,5 @@ cargo test                                   # unit tests and the doc examples
 emulator/start.sh                            # AWS Emulator in Docker on 127.0.0.1:9297
 emulator/test.sh                             # every test, including the adapter tests against the emulator
 emulator/test-aws.sh <profile> <region>      # the adapter tests against real DynamoDB
+proofs/check.sh                              # Lean proofs of the key encodings (Charon, Aeneas, Lean)
 ```

@@ -84,6 +84,10 @@
 - **Bounded repeats only.** Every repeat form takes its bound, so a missing bound is a compile error.
 - **A Gremlin-like front end over the pure core.** A graph handle `g` (`graph::Graph`) holds the storage, the indexes and the trees, built with a typed builder (`typed-builder`, as in GramrEMS): the storage is required at compile time, the declarations default to none. Traversals start from it, take plain arguments and end with async terminal methods; writes go through it too, so reads and writes share one declaration. Storage is a plain struct of closures (no trait), built over DynamoDB or from custom closures. Repeats are typed-state: a repeat without its bound cannot be continued, run or awaited. `to`/`to_e` take a direction (Out, In, Both). `logic` and `traversal` stay the pure core; the handle adds no graph rule.
 
+### Proofs
+
+- **The key encodings are proved in Lean** (2026-12-10, by the user: Charon, Aeneas, `lake build`). Proved: escaping is reversible and writes no separator, a shard is in range, the float order is monotone and injective, and path components sort as their ordinals and split one way only. These are the properties a wrong key silently breaks, which no test enumerates. Provisional (mine): the proved code is `src/proved.rs`, the byte and integer kernel the key functions call, written as index loops over bytes so Aeneas translates it (it rejects `String`, `format!`, closures and `f64`); the proofs are about that code, not a copy. `proofs/check.sh` is outside the ready check, since it needs Mathlib, and is run when `src/proved.rs` changes. No `bv_decide`: its proofs trust native code.
+
 ### Open
 
 - Counts other than a vertex's degree.

@@ -14,6 +14,8 @@ emulator/test-aws.sh <profile> <region>       # the adapter tests against real D
 emulator/export-hierarchy.sh <profile> <region>     # read-only export of the hierarchy snapshot
 emulator/test.sh --test hierarchy             # the hierarchy import test
 RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost rows
+proofs/check.sh                               # the Lean proofs of src/proved.rs
+proofs/check.sh --write                       # the same after changing src/proved.rs
 ```
 
 `emulator/test.sh` passes its arguments to `cargo test` and adds `-- --include-ignored` itself, so `--nocapture` cannot be passed through it; use `RUST_TEST_NOCAPTURE=1`.
@@ -24,6 +26,21 @@ RUST_TEST_NOCAPTURE=1 emulator/test.sh --test hierarchy   # also prints the cost
 - The fakes enforce the same conditions as the adapter (existence, revisions and creation stamps as read, degrees, tree guards and labels as read), so refusals are tested in pure code.
 - Tests about cost count storage calls in the fake: queries per hop, vertices read, batch sizes. The fake refuses an empty batch, a batch over 100 keys and a duplicate key.
 - Result order is unspecified, so tests sort before comparing, except after `order`.
+
+## Proofs
+
+`src/proved.rs` holds the byte and integer work behind the keys; `proofs/` proves it in Lean 4. `proofs/check.sh` translates the file with Charon (0.1.338, `--preset=aeneas`) and Aeneas (0a8562f) into `proofs/GradyProved.lean`, fails if that differs from the committed translation (`--write` rewrites it), fails on `sorry`, `admit`, `axiom`, `native_decide` or `bv_decide` in the proofs, then runs `lake build`. `Proofs/Axioms.lean` makes the build fail if a headline theorem rests on more than Lean's standard axioms. The first run fetches Mathlib's build cache (a few GB under `proofs/.lake`).
+
+Proved of the Rust code as Aeneas translates it (`f x ⦃ r => P r ⦄`: returns, without panic or overflow, an `r` with `P r`):
+
+| Function | Theorem | Key it guards |
+|---|---|---|
+| `shard` | `shard_spec`: with at least one shard, the result is below the count | sharded index partition |
+| `float_order` | `float_order_lt_of_lt`, `float_order_le_of_lt`, `float_order_injective`: strictly monotone in the sign-and-magnitude order of the bits, and injective | range index sort key |
+| `escape`, `unescape` | `escape_unescape`: escape writes no `#` and unescape gives the id back (ids under a third of `usize`); `escModel_injective` | every key holding an id |
+| `component` | `component_spec` (equals the model for every u64), `component_lex` (components sort as their ordinals, with anything appended: a subtree sorts whole before its later siblings'), `component_unique` (a component followed by anything splits one way only) | tree path |
+
+Trusted, not proved: that Charon and Aeneas translate faithfully, Aeneas's Lean models of slices, `Vec` and machine integers, and the Lean kernel. Not proved: the Rust around the kernel (`String` conversions, `format!`, the integer-to-float rounding in `keys::ordered`, which Aeneas cannot translate) and that IEEE 754 order is the sign-and-magnitude order of the bits (a property of the format, stated in `signMag`'s doc).
 
 ## The emulator
 
