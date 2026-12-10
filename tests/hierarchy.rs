@@ -24,11 +24,11 @@ use grady_db::domain::{
 use grady_db::dynamodb::{
     self, get_vertices, next_ordinal, put_edge, put_vertex, query_edges, reindex_edges,
 };
-use grady_db::graph::anon::*;
-use grady_db::graph::{Branches, Graph as Handle, Port, Storage, Sub, between, gte};
+use grady_db::graph::anon::{self, *};
+use grady_db::graph::{Graph as Handle, Port, Storage, Sub, between, gte};
 use grady_db::keys;
 use grady_db::logic::{GraphError, add_edge_indexed, add_vertex};
-use grady_db::traversal::{Element, Labels, OnVertex};
+use grady_db::traversal::{Element, Labels};
 
 mod common;
 use common::{TABLE, emulator_client, ensure_table};
@@ -954,7 +954,7 @@ async fn subtrees_match_the_level_partition_queries() {
     let g = graph(client, &calls);
     let walk = g
         .v_unchecked([vid(&inner)])
-        .union(|u| u.branch(|b| b).branch(|b| b.descendants(nodes(), None)))
+        .union([identity(), descendants(nodes(), None)])
         .not(sensor());
     let found = sorted(walk.ids().await.unwrap());
     let with_itself = [inner.clone()].into_iter().chain(subtree(&inner));
@@ -1043,7 +1043,7 @@ async fn users_per_access_kind_match_the_reverse_keys() {
     let g = graph(client, &calls);
     let grants = g
         .v_unchecked([vid(company)])
-        .union(|u| u.branch(|b| b).branch(|b| b.ancestors(nodes())))
+        .union([identity(), anon::ancestors(nodes())])
         .in_e(Labels::all().only(ACCESS.map(label)));
     let grants = grants.edges().await.unwrap();
     // The company's read (its ancestors), then one query per node on the path.
@@ -1476,14 +1476,13 @@ async fn effective_permissions_match_the_nearest_grant_rule() {
     let (mut pairs, mut granted, mut measured) = (0, 0, false);
     for user in &users {
         let who = || [vid(user)];
-        let chain =
-            |u: Branches<OnVertex, OnVertex>| u.branch(|b| b).branch(|b| b.ancestors(nodes()));
+        let chain = || [identity(), anon::ancestors(nodes())];
         for node in company_nodes() {
             let calls = Arc::default();
             let g = graph(client, &calls);
             let access = g
                 .v_unchecked([vid(&node)])
-                .not(union(chain).in_e_from(["blocked"], who()))
+                .not(union(chain()).in_e_from(["blocked"], who()))
                 .nearest(nodes(), |b| b.in_e_from(GRANTS, who()))
                 .in_e_from(GRANTS, who());
             let found = access.edges().await.unwrap();

@@ -61,7 +61,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 | `has_key(key)`, `has_not(key)` | both | property present / absent | vertex: batch read; edge: none |
 | `has_id(ids)` | vertex | id is one of `ids` (Gremlin's `hasId`); an unchecked id of no vertex passes if listed. Negative: `not(\|b\| b.has_id(ids))`; an edge's end: `where_(\|e\| e.out_v().has_id(ids))` | none |
 | `where_(sub)`, `not(sub)` | both | keep if the sub-traversal yields something / nothing from the element | the sub-traversal, run once per distinct element, all elements together |
-| `union(\|u\| u.branch(..).branch(..))` | both | concatenation of the branches' results | each branch on a copy of the frontier, one after another |
+| `union([out("a"), in_("b")])` | both | concatenation of the branches' results | each branch on a copy of the frontier, one after another |
 | `simple_path()` | both | keep traversers whose path has no element twice | none (paths are tracked) |
 | `dedup()` | both | one traverser per element (edges by identity) | none |
 | `limit(n)` | both | the first n traversers | none |
@@ -89,7 +89,7 @@ Hops take a label as text or `Label` (that one), `None` (every label) or a `Labe
 - `where_` and `not` take a body closure (`|b| ..` on an anonymous `Sub`, the core's `Body`) that starts on the current kind and may end on either. `not(|b| b.has_label(l))` is the negative label filter.
 - The sub-traversal runs once per distinct element (an edge together with its direction), all elements together step by step, so hops share queries and the run's cache.
 - Sub-traversal paths start at the element; `dedup`, `limit` and `simple_path` inside act per element.
-- `union`: each branch is a body closure; `|b| b` is the identity branch. All branches end on one kind. Duplicates are kept. A union without branches yields nothing.
+- `union`: the branches are anonymous traversals (`graph::anon`); `identity()` is the traverser itself. All branches end on one kind. Duplicates are kept. A union without branches yields nothing.
 - `where_`, `not` and `union` work in repeat bodies too; `order` and repeats do not.
 
 ### Repeats
@@ -136,7 +136,7 @@ In the core, `traversal::edges` shares its name with `logic::edges`; import it b
 ## Recipes
 
 - Top n by arrivals: `group_count`, then sort on the client. There is no server-side top n.
-- Effective permission with a declared tree (a block on the node or any ancestor wins, else the nearest grant), the user known: `g.v_unchecked([node]).not(union(|u| u.branch(|b| b).branch(|b| b.ancestors(tree))).in_e_from(["blocked"], [user])).nearest(tree, |b| b.in_e_from(grants, [user])).in_e_from(grants, [user]).edges()`. Three calls for a path of up to 25 nodes and 3 grant labels: the node's read (its ancestors), one batch for the blocks, one for the grants on the whole path; the last hop reads nothing new. Without a tree: a `not` over a union of walks up, `emit().repeat(up).times(depth)`, and the client picking the shortest path.
+- Effective permission with a declared tree (a block on the node or any ancestor wins, else the nearest grant), the user known: `g.v_unchecked([node]).not(union([identity(), ancestors(tree)]).in_e_from(["blocked"], [user])).nearest(tree, |b| b.in_e_from(grants, [user])).in_e_from(grants, [user]).edges()`. Three calls for a path of up to 25 nodes and 3 grant labels: the node's read (its ancestors), one batch for the blocks, one for the grants on the whole path; the last hop reads nothing new. Without a tree: a `not` over a union of walks up, `emit().repeat(up).times(depth)`, and the client picking the shortest path.
 
 ## Not expressible
 

@@ -608,18 +608,14 @@ impl<S> Sub<S, S> {
     }
 }
 
-/// The branches of a [`Query::union`] or [`Sub::union`].
-#[must_use]
-pub struct Branches<At, To>(Result<Union<At, To>, GraphError>);
-
-impl<At, To> Branches<At, To> {
-    /// Adds a branch; `|b| b` is the traverser itself.
-    pub fn branch(self, branch: impl FnOnce(Sub<At, At>) -> Sub<To, At>) -> Self {
-        Self(self.0.and_then(|u| {
-            let body = branch(Sub::start()).0?;
-            Ok(u.branch(|_| body))
-        }))
-    }
+/// The union of `branches`, or the first branch's argument error.
+fn branches<At, To>(
+    branches: impl IntoIterator<Item = Sub<To, At>>,
+) -> Result<Union<At, To>, GraphError> {
+    branches.into_iter().try_fold(Union::empty(), |u, branch| {
+        let body = branch.0?;
+        Ok(u.branch(|_| body))
+    })
 }
 
 /// The body built by `sub`, or its first argument error.
@@ -689,13 +685,11 @@ macro_rules! any_steps {
             })
         }
 
-        /// The results of every branch together, as [`Traversal::union`].
-        pub fn union<To>(
-            self,
-            branches: impl FnOnce(Branches<At, To>) -> Branches<At, To>,
-        ) -> $($open)* To $($close)* {
+        /// The results of every branch together, as [`Traversal::union`]: `union([out("a"),
+        /// in_("b")])`, with [`anon::identity`] for the traverser itself.
+        pub fn union<To>(self, all: impl IntoIterator<Item = Sub<To, At>>) -> $($open)* To $($close)* {
             self.map(|t| {
-                let union = branches(Branches(Ok(Union::empty()))).0?;
+                let union = branches(all)?;
                 Ok(t.union(|_| union))
             })
         }
@@ -1189,13 +1183,16 @@ impl<At> Query<'_, At> {
 /// where it is attached:
 ///
 /// ```
-/// use grady_db::graph::{Graph, anon::*};
+/// use grady_db::graph::{Graph, Sub, anon::*};
 /// use grady_db::memory::Memory;
 ///
 /// let g = Graph::builder().storage(Memory::new().storage()).build();
 /// let _ = g.v(["alice"]).where_(out("knows").not(has("city", "Paris")));
 /// let _ = g.v(["alice"]).out_e("knows").where_(has("since", 2020));
 /// let _ = g.v(["alice"]).out_e("knows").where_(in_v().has_label("person"));
+/// let _ = g.v(["alice"]).union([identity(), out("knows")]);
+/// let _ = g.v(["alice"]).union([has("age", 30), out_e("knows").in_v()]);
+/// let _ = g.v(["alice"]).union(Vec::<Sub>::new()); // no branch: yields nothing
 /// ```
 ///
 /// A body that starts on edges does not attach on vertices:
@@ -1261,7 +1258,7 @@ pub mod anon {
     }
 
     /// As [`Sub::union`].
-    pub fn union<S, To>(branches: impl FnOnce(Branches<S, To>) -> Branches<S, To>) -> Sub<To, S> {
+    pub fn union<S, To>(branches: impl IntoIterator<Item = Sub<To, S>>) -> Sub<To, S> {
         identity().union(branches)
     }
 
@@ -5324,7 +5321,7 @@ mod tests {
         let cases = [
             (
                 g.v(["hub"])
-                    .union(|u| u.branch(|b| b).branch(|b| b.out("has").has_label("node"))),
+                    .union([identity(), out("has").has_label("node")]),
                 start("hub").union(|u| {
                     u.branch(|b| b)
                         .branch(|b| b.out(label("has")).has_label(label("node")))
@@ -5481,7 +5478,7 @@ mod tests {
         assert_eq!(inside, invalid(ParseError::Empty("label")));
         let branch = g
             .v(["alice"])
-            .union(|u| u.branch(|b| b).branch(|b| b.has_key("a#")))
+            .union([identity(), has_key("a#")])
             .ids()
             .await;
         assert_eq!(

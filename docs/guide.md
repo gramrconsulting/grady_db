@@ -359,7 +359,7 @@ let recent = site().out_e("has_sensor").has("since", between(2020, 2025)).in_v()
 // Sub-traversals.
 let metered = site().out(None).where_(out("has_sensor"));
 let not_sensors = site().out(None).not(has_label("sensor"));
-let self_and_children = site().union(|u| u.branch(|b| b).branch(|b| b.out(None)));
+let self_and_children = site().union([identity(), out(None)]);
 
 // Bounded repeats: times(n) closes the repeat; before it nothing else can follow.
 let two_down = site().repeat(|b| b.out(None)).times(2);

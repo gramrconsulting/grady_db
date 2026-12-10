@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(sorted(people().where_(out("knows")).ids().await?), ["alice", "bob"]);
     assert_eq!(sorted(people().not(out("knows")).ids().await?), ["carol"]);
     // g.V('alice').union(out('knows'), in('knows')).count()
-    let both_ways = g.v(["alice"]).union(|u| u.branch(|b| b.out("knows")).branch(|b| b.in_("knows")));
+    let both_ways = g.v(["alice"]).union([out("knows"), in_("knows")]);
     assert_eq!(both_ways.count().await?, 2);
     // g.V('alice').repeat(out('knows')).times(2): alice, bob, carol
     assert_eq!(sorted(g.v(["alice"]).repeat(|b| b.out("knows")).times(2).ids().await?), ["carol"]);
