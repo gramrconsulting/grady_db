@@ -3,7 +3,7 @@
 //! and alloc: `proofs/check.sh` translates this file alone.
 
 const ESCAPE: u8 = b'%';
-const SEP: u8 = b'#';
+pub(crate) const SEP: u8 = b'#';
 
 /// The shard of `shards` (at least 1) that holds the id `bytes`: FNV-1a (64 bit) of them.
 pub fn shard(bytes: &[u8], shards: u16) -> u16 {

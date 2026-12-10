@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Separates key segments; labels, property keys and tree names may not contain it, so prefix
 /// queries cannot over-match. Vertex ids may: the keys escape them.
-pub const SEP: char = '#';
+pub const SEP: char = crate::proved::SEP as char;
 
 /// The attribute names grady keeps for itself, short to keep items small; a property key may
 /// not be one. Its per-tree names contain [`SEP`], so no property key can equal them either.

@@ -25,7 +25,7 @@ namespace grady_proved
 @[global_simps, irreducible] def ESCAPE : Std.U8 := 37#u8
 
 /-- [grady_proved::SEP]
-    Source: 'src/proved.rs', lines 6:0-6:21 -/
+    Source: 'src/proved.rs', lines 6:0-6:32 -/
 @[global_simps, irreducible] def SEP : Std.U8 := 35#u8
 
 /-- [grady_proved::shard]: loop body 0:
