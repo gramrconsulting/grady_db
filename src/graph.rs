@@ -623,9 +623,9 @@ fn branches<At, To>(
     })
 }
 
-/// The steps on vertices and on edges alike; `$with` names the wrapper up to its kind.
+/// The steps on vertices and on edges alike that keep the traversers where they are.
 macro_rules! any_steps {
-    ([$($open:tt)*] [$($close:tt)*] $same:ty) => {
+    ($same:ty) => {
         /// Keeps one traverser per element, as [`Traversal::dedup`].
         pub fn dedup(self) -> $same {
             self.map(|t| Ok(t.dedup()))
@@ -682,15 +682,6 @@ macro_rules! any_steps {
             self.map(|t| {
                 let body = body.0?;
                 Ok(t.not(|_| body))
-            })
-        }
-
-        /// The results of every branch together, as [`Traversal::union`]: `union([out("a"),
-        /// in_("b")])`, with [`anon::identity`] for the traverser itself.
-        pub fn union<To>(self, all: impl IntoIterator<Item = Sub<To, At>>) -> $($open)* To $($close)* {
-            self.map(|t| {
-                let union = branches(all)?;
-                Ok(t.union(|_| union))
             })
         }
 
@@ -890,7 +881,16 @@ impl<At, Start, Kind> Sub<At, Start, Kind> {
         Sub(self.0.and_then(step), PhantomData)
     }
 
-    any_steps!([Sub<] [, Start, Steps>] Sub<At, Start, Steps>);
+    any_steps!(Sub<At, Start, Steps>);
+
+    /// The results of every branch together, as [`Traversal::union`]: `union([out("a"),
+    /// in_("b")])`, with [`anon::identity`] for the traverser itself.
+    pub fn union<To>(self, all: impl IntoIterator<Item = Sub<To, At>>) -> Sub<To, Start, Steps> {
+        self.map(|t| {
+            let union = branches(all)?;
+            Ok(t.union(|_| union))
+        })
+    }
 }
 
 impl<Start, Kind> Sub<OnVertex, Start, Kind> {
@@ -912,7 +912,16 @@ impl<'g, At> Query<'g, At> {
         }
     }
 
-    any_steps!([Query<'g,] [>] Self);
+    any_steps!(Self);
+
+    /// The results of every branch together, as [`Traversal::union`]: `union([out("a"),
+    /// in_("b")])`, with [`anon::identity`] for the traverser itself.
+    pub fn union<To>(self, all: impl IntoIterator<Item = Sub<To, At>>) -> Query<'g, To> {
+        self.map(|t| {
+            let union = branches(all)?;
+            Ok(t.union(|_| union))
+        })
+    }
 
     /// Sorts the traversers by the property `key`, as [`Traversal::order`].
     pub fn order(self, key: impl Arg<PropertyKey>, order: Order) -> Self {
