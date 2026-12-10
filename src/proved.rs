@@ -1,6 +1,6 @@
 //! The byte and integer work of the key layout, kept free of strings, closures and floats so
 //! Charon and Aeneas translate it to Lean, where `proofs/` proves it. Uses nothing outside core
-//! and alloc: `proofs/extract.sh` translates this file alone.
+//! and alloc: `proofs/check.sh` translates this file alone.
 
 const ESCAPE: u8 = b'%';
 const SEP: u8 = b'#';
