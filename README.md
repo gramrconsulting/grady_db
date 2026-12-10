@@ -7,7 +7,7 @@ A Rust library that stores a property graph (vertices and edges with labels and 
 | You can | You cannot |
 |---|---|
 | Store vertices and edges with labels and properties (bool, integer, float, string, list, map) | Have two edges with the same source, label and target, or give an edge an id |
-| Update and delete safely under concurrency: a stale write fails as `Conflict` and writes nothing | Write a vertex with more than 99 index items in one go: it is refused (`TransactionTooLarge`, DynamoDB's 100-item transaction). With `Writes::Split` it is written in several steps instead; one that stops part way returns `WriteIncomplete`, fixed by `reindex_vertex` |
+| Update and delete safely under concurrency: a stale write fails as `Conflict` and writes nothing | Write a vertex that needs more than DynamoDB's 100-item transaction atomically: it is refused (`TransactionTooLarge`); `Writes::Split` writes it in steps, without atomicity ([split writes](docs/guide.md#split-writes)) |
 | Start a traversal from ids or from a declared property index (exact value or range) | Scan all vertices (`V()`) or edges (`E()`), or look up an undeclared property or an edge property |
 | Hop, filter, `union`, bounded `repeat`, `order`, `limit`, `dedup`, paths, counts, group counts ([Gremlin mapping](docs/gremlin.md)) | Write query text; repeat without a bound; sum, mean, max; `choose`, `coalesce`, `select`, side effects |
 | Declare hierarchies (trees): ancestors in one read, a subtree or the children in one query, move a subtree | Move a subtree atomically (it is one write per vertex; call again if it stops), or read a tree strongly consistent |
