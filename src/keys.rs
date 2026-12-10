@@ -21,6 +21,7 @@ use crate::domain::Float;
 use crate::domain::{
     Direction, Edge, Label, Predicate, PropertyKey, SEP, Shards, TreeName, Value, VertexId, whole,
 };
+use crate::proved;
 
 /// A full item key, or a partition key plus sort-key prefix for a query.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -339,24 +340,13 @@ impl VertexWrite {
 /// Escapes a vertex id for a key or the ancestor list: `%` becomes `%25` and `#` `%23`, so it
 /// holds no separator. Injective, and an id with neither character stays as it is.
 pub fn escape(id: &str) -> String {
-    id.replace('%', "%25").replace(SEP, "%23")
+    String::from_utf8(proved::escape(id.as_bytes())).expect("ASCII bytes replaced by ASCII")
 }
 
 /// The id [`escape`] made `text` from; `None` if no id escapes to it.
 pub fn unescape(text: &str) -> Option<String> {
-    let mut id = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find(['%', SEP]) {
-        id.push_str(&rest[..i]);
-        id.push(match rest.get(i..i + 3)? {
-            "%25" => '%',
-            "%23" => SEP,
-            _ => return None,
-        });
-        rest = &rest[i + 3..];
-    }
-    id.push_str(rest);
-    Some(id)
+    // Only ASCII escapes become ASCII bytes, so the text stays UTF-8.
+    String::from_utf8(proved::unescape(text.as_bytes())?).ok()
 }
 
 fn id_of(text: &str) -> Option<VertexId> {
@@ -413,13 +403,7 @@ fn index_partition(key: &str, value: &Value) -> Option<String> {
 /// The shard of `shards` that holds `vertex`'s index items: FNV-1a (64 bit) of its id's bytes.
 // The hash is part of the storage layout: changing it strands every sharded index item.
 pub fn shard_of(vertex: &VertexId, shards: Shards) -> u16 {
-    let hash = vertex
-        .as_str()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
-    (hash % u64::from(shards.get())) as u16
+    proved::shard(vertex.as_str().as_bytes(), shards.get())
 }
 
 /// The key of the item that makes `vertex` findable by `key = value`; `None` for a list or
@@ -490,14 +474,7 @@ fn ordered(value: &Value) -> Option<(char, String)> {
 
 /// The bits of `f` in an order that is its numeric order, for a float that is not -0.0.
 fn float_bits(f: f64) -> u64 {
-    // Negative floats' bits run against their order, so flip them all; for the others the
-    // sign bit alone, which maps two's complement order onto unsigned order.
-    let bits = f.to_bits();
-    if bits >> 63 == 1 {
-        !bits
-    } else {
-        bits ^ (1 << 63)
-    }
+    proved::float_order(f.to_bits())
 }
 
 /// The value index keys an earlier encoding gave `vertex` for `key = value`, with integers and
@@ -770,19 +747,7 @@ impl TreePath {
     /// The path of a child under a parent at `above`, or under a root, by the child's
     /// `ordinal` among its parent's children: its base-36 digits led by their count.
     pub fn below(above: Option<&TreePath>, ordinal: u64) -> Self {
-        let mut digits = Vec::new();
-        let mut n = ordinal;
-        loop {
-            digits.push(std::char::from_digit((n % 36) as u32, 36).expect("below 36"));
-            n /= 36;
-            if n == 0 {
-                break;
-            }
-        }
-        let count = std::char::from_digit(digits.len() as u32, 36).expect("at most 13 digits");
-        let component: String = std::iter::once(count)
-            .chain(digits.into_iter().rev())
-            .collect();
+        let component = String::from_utf8(proved::component(ordinal)).expect("ASCII digits");
         Self(format!("{}{component}", above.map_or("", TreePath::as_str)))
     }
 

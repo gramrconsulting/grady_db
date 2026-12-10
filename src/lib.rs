@@ -6,6 +6,7 @@ pub mod graph;
 pub mod keys;
 pub mod logic;
 pub mod memory;
+pub mod proved;
 pub mod traversal;
 
 // The examples of the guides compile and run as doctests.
