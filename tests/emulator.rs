@@ -5103,7 +5103,7 @@ async fn the_graph_handle_runs_over_the_table() {
     assert_eventually(sensors, vec![Value::from("S1"), Value::from("S2")]).await;
     let down = async || {
         let down = g.v([v("hub")]).repeat(out("has"));
-        let down = down.until(|c| c.has_label("sensor")).times(5).ids().await;
+        let down = down.until(has_label("sensor")).times(5).ids().await;
         sorted(down.unwrap())
     };
     assert_eventually(down, vec![v("s1"), v("s2")]).await;

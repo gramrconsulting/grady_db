@@ -365,7 +365,7 @@ let self_and_children = site().union([identity(), out(None)]);
 let two_down = site().repeat(out(None)).times(2);
 let every_round = site().repeat(out(None)).emit().times(3);
 let reachable = site().emit().repeat(out(None)).visit_once().times(50);
-let company = site().repeat(in_(None)).until(|c| c.has_label("company")).times(20);
+let company = site().repeat(in_(None)).until(has_label("company")).times(20);
 
 // Order, limit, dedup: the first three distinct children by name.
 let first = site().out(None).dedup().order("name", Order::Asc).limit(3);

@@ -59,7 +59,7 @@ A traversal starts from the graph handle `g` (`graph::Graph`), takes steps and e
 | `has(key, value)`, `has(key, p)` | both | property equals the value, or satisfies the predicate `p` (as `has_where`) | vertex: batch read; edge: none |
 | `has_where(key, predicate)` | both | property satisfies the predicate | vertex: batch read; edge: none |
 | `has_key(key)`, `has_not(key)` | both | property present / absent | vertex: batch read; edge: none |
-| `has_id(ids)` | vertex | id is one of `ids` (Gremlin's `hasId`); an unchecked id of no vertex passes if listed. Negative: `not(\|b\| b.has_id(ids))`; an edge's end: `where_(\|e\| e.out_v().has_id(ids))` | none |
+| `has_id(ids)` | vertex | id is one of `ids` (Gremlin's `hasId`); an unchecked id of no vertex passes if listed. Negative: `not(has_id(ids))`; an edge's end: `where_(out_v().has_id(ids))` | none |
 | `where_(sub)`, `not(sub)` | both | keep if the sub-traversal yields something / nothing from the element | the sub-traversal, run once per distinct element, all elements together |
 | `union([out("a"), in_("b")])` | both | concatenation of the branches' results | each branch on a copy of the frontier, one after another |
 | `simple_path()` | both | keep traversers whose path has no element twice | none (paths are tracked) |
@@ -101,9 +101,10 @@ Every repeat has a bound, so there is no unbounded walk. `repeat(body)` returns 
 | `repeat(body).times(n)` | `Repeat::times(n)` | `repeat().times(n)` | the traversers after exactly n rounds; 0 changes nothing |
 | `repeat(body).emit().times(n)` | `Repeat::emit(n)` | `repeat().emit().times(n)` | rounds 1..=n together, without the start |
 | `emit().repeat(body).times(n)` | `Repeat::emit_first(n)` | `emit().repeat().times(n)` | the start plus every round |
-| `repeat(body).until(\|c\| c.has(..)).times(max)` | `Repeat::until(cond, max)` | `repeat().until()` | after each round, traversers passing every filter leave as results; the start is not tested; traversers still looping at the bound are dropped |
+| `repeat(body).until(has(..)).times(max)` | `Repeat::until(cond, max)` | `repeat().until()` | after each round, traversers passing every filter leave as results; the start is not tested; traversers still looping at the bound are dropped |
 | `.visit_once()` before `times` | `.visit_once()` | | each vertex taken at most once in the whole run: a breadth-first search, one query per reachable vertex and direction |
 
+- `until` takes filters only (`has`, `has_label`, `has_key`, `has_not`, `has_where`, `has_id`, chained): `until(has_label("company").has("active", true))`. A condition with any other step does not compile; the same filter functions also serve as bodies, where they take the kind the context asks for.
 - `emit` and `until` exclude each other, as the core's forms do: after one of them only `visit_once` and `times` are offered.
 - The condition holds vertex filters only: `has_label`, `has`, `has_where`, `has_key`, `has_not`, `has_id`. Its reads go through the cache, one batch per round.
 - With `visit_once`, the kept traverser's path is a shortest one. With `times(n)`, a walk that runs out of new vertices returns nothing.

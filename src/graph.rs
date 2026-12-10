@@ -599,9 +599,21 @@ pub struct Query<'g, At = OnVertex> {
 /// `nearest` or `repeat`. It sits on `At` and starts on `Start`, so it attaches only where
 /// that kind is. It has no `order` and no `repeat`, as [`Body`] has none.
 #[must_use]
-pub struct Sub<At = OnVertex, Start = OnVertex>(Result<Body<At>, GraphError>, PhantomData<Start>);
+pub struct Sub<At = OnVertex, Start = OnVertex, Kind = Steps>(
+    Result<Body<At>, GraphError>,
+    PhantomData<(Start, Kind)>,
+);
 
-impl<S> Sub<S, S> {
+/// The kind of a [`Sub`] that holds only filters (`has`, `has_label`, `has_key`, `has_not`,
+/// `has_where`, `has_id`): a repeat's `until` condition. Filters keep the kind a context
+/// asks for, so `has(..)` is a condition in `until` and a branch beside `out(..)`.
+pub struct Filters;
+
+/// The kind of a [`Sub`] with any steps: the body of `where_`, `not`, `union`, `nearest`
+/// and `repeat`.
+pub struct Steps;
+
+impl<S, K> Sub<S, S, K> {
     /// An empty body: the traverser itself.
     fn start() -> Self {
         Sub(Ok(Body::empty()), PhantomData)
@@ -620,14 +632,14 @@ fn branches<At, To>(
 
 /// The steps on vertices and on edges alike; `$with` names the wrapper up to its kind.
 macro_rules! any_steps {
-    ([$($open:tt)*] [$($close:tt)*]) => {
+    ([$($open:tt)*] [$($close:tt)*] $same:ty) => {
         /// Keeps one traverser per element, as [`Traversal::dedup`].
-        pub fn dedup(self) -> Self {
+        pub fn dedup(self) -> $same {
             self.map(|t| Ok(t.dedup()))
         }
 
         /// Keeps `n` traversers, as [`Traversal::limit`].
-        pub fn limit(self, n: usize) -> Self {
+        pub fn limit(self, n: usize) -> $same {
             self.map(|t| Ok(t.limit(n)))
         }
 
@@ -665,7 +677,7 @@ macro_rules! any_steps {
 
         /// Keeps the traversers from whose element `body` yields something, as
         /// [`Traversal::where_`].
-        pub fn where_<To>(self, body: Sub<To, At>) -> Self {
+        pub fn where_<To>(self, body: Sub<To, At>) -> $same {
             self.map(|t| {
                 let body = body.0?;
                 Ok(t.where_(|_| body))
@@ -673,7 +685,7 @@ macro_rules! any_steps {
         }
 
         /// Keeps the traversers from whose element `body` yields nothing, as [`Traversal::not`].
-        pub fn not<To>(self, body: Sub<To, At>) -> Self {
+        pub fn not<To>(self, body: Sub<To, At>) -> $same {
             self.map(|t| {
                 let body = body.0?;
                 Ok(t.not(|_| body))
@@ -690,7 +702,7 @@ macro_rules! any_steps {
         }
 
         /// Keeps the traversers whose path visits no element twice.
-        pub fn simple_path(self) -> Self {
+        pub fn simple_path(self) -> $same {
             self.map(|t| Ok(t.simple_path()))
         }
     };
@@ -698,14 +710,14 @@ macro_rules! any_steps {
 
 /// The steps from vertices; `$edges` is the wrapper on edges.
 macro_rules! vertex_steps {
-    ($edges:ty) => {
+    ($same:ty, $edges:ty) => {
         /// Keeps the vertices with one of these ids, reading nothing, as [`Traversal::has_id`].
         pub fn has_id(self, ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Self {
             self.map(|t| Ok(t.has_id(args(ids)?)))
         }
 
         /// Moves along the edges of `labels` in `direction`: `out`, `in_` or `both`.
-        pub fn to(self, direction: Direction, labels: impl Arg<Labels>) -> Self {
+        pub fn to(self, direction: Direction, labels: impl Arg<Labels>) -> $same {
             self.map(|t| {
                 let labels = parsed(labels)?;
                 Ok(match direction {
@@ -717,17 +729,17 @@ macro_rules! vertex_steps {
         }
 
         /// Moves along outgoing edges of `labels`: a label, `None` for all, or [`Labels`].
-        pub fn out(self, labels: impl Arg<Labels>) -> Self {
+        pub fn out(self, labels: impl Arg<Labels>) -> $same {
             self.to(Direction::Out, labels)
         }
 
         /// Moves along incoming edges of `labels`.
-        pub fn in_(self, labels: impl Arg<Labels>) -> Self {
+        pub fn in_(self, labels: impl Arg<Labels>) -> $same {
             self.to(Direction::In, labels)
         }
 
         /// Moves along outgoing and incoming edges of `labels`.
-        pub fn both(self, labels: impl Arg<Labels>) -> Self {
+        pub fn both(self, labels: impl Arg<Labels>) -> $same {
             self.to(Direction::Both, labels)
         }
 
@@ -791,7 +803,7 @@ macro_rules! vertex_steps {
             self,
             labels: impl IntoIterator<Item = impl Arg<Label>>,
             targets: impl IntoIterator<Item = impl Arg<VertexId>>,
-        ) -> Self {
+        ) -> $same {
             self.map(|t| Ok(t.out_to(args(labels)?, args(targets)?)))
         }
 
@@ -800,7 +812,7 @@ macro_rules! vertex_steps {
             self,
             labels: impl IntoIterator<Item = impl Arg<Label>>,
             sources: impl IntoIterator<Item = impl Arg<VertexId>>,
-        ) -> Self {
+        ) -> $same {
             self.map(|t| Ok(t.in_from(args(labels)?, args(sources)?)))
         }
 
@@ -809,24 +821,28 @@ macro_rules! vertex_steps {
             self,
             labels: impl IntoIterator<Item = impl Arg<Label>>,
             others: impl IntoIterator<Item = impl Arg<VertexId>>,
-        ) -> Self {
+        ) -> $same {
             self.map(|t| Ok(t.both_with(args(labels)?, args(others)?)))
         }
 
         /// Moves to each ancestor in the declared tree, as [`Traversal::ancestors`].
-        pub fn ancestors(self, tree: impl Arg<TreeName>) -> Self {
+        pub fn ancestors(self, tree: impl Arg<TreeName>) -> $same {
             self.map(|t| Ok(t.ancestors(parsed(tree)?)))
         }
 
         /// Moves to each descendant in the declared tree, of one vertex label or of any
         /// (`None`), as [`Traversal::descendants`].
-        pub fn descendants(self, tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Self {
+        pub fn descendants(
+            self,
+            tree: impl Arg<TreeName>,
+            label: impl Arg<Option<Label>>,
+        ) -> $same {
             self.map(|t| Ok(t.descendants(parsed(tree)?, parsed(label)?)))
         }
 
         /// Moves to each child in the path-indexed tree, of one vertex label or of any
         /// (`None`), as [`Traversal::children`].
-        pub fn children(self, tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Self {
+        pub fn children(self, tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> $same {
             self.map(|t| Ok(t.children(parsed(tree)?, parsed(label)?)))
         }
 
@@ -838,7 +854,7 @@ macro_rules! vertex_steps {
 
         /// Moves to the nearest of the vertex and its ancestors from which `body` yields
         /// something, as [`Traversal::nearest`].
-        pub fn nearest<To>(self, tree: impl Arg<TreeName>, body: Sub<To>) -> Self {
+        pub fn nearest<To>(self, tree: impl Arg<TreeName>, body: Sub<To>) -> $same {
             self.map(|t| {
                 let tree = parsed(tree)?;
                 let body = body.0?;
@@ -873,23 +889,23 @@ macro_rules! edge_steps {
     };
 }
 
-impl<At, Start> Sub<At, Start> {
-    fn map<To>(
+impl<At, Start, Kind> Sub<At, Start, Kind> {
+    fn map<To, K>(
         self,
         step: impl FnOnce(Body<At>) -> Result<Body<To>, GraphError>,
-    ) -> Sub<To, Start> {
+    ) -> Sub<To, Start, K> {
         Sub(self.0.and_then(step), PhantomData)
     }
 
-    any_steps!([Sub<] [, Start>]);
+    any_steps!([Sub<] [, Start, Steps>] Sub<At, Start, Steps>);
 }
 
-impl<Start> Sub<OnVertex, Start> {
-    vertex_steps!(Sub<OnEdge, Start>);
+impl<Start, Kind> Sub<OnVertex, Start, Kind> {
+    vertex_steps!(Sub<OnVertex, Start, Steps>, Sub<OnEdge, Start, Steps>);
 }
 
-impl<Start> Sub<OnEdge, Start> {
-    edge_steps!(Sub<OnVertex, Start>);
+impl<Start, Kind> Sub<OnEdge, Start, Kind> {
+    edge_steps!(Sub<OnVertex, Start, Steps>);
 }
 
 impl<'g, At> Query<'g, At> {
@@ -903,7 +919,7 @@ impl<'g, At> Query<'g, At> {
         }
     }
 
-    any_steps!([Query<'g,] [>]);
+    any_steps!([Query<'g,] [>] Self);
 
     /// Sorts the traversers by the property `key`, as [`Traversal::order`].
     pub fn order(self, key: impl Arg<PropertyKey>, order: Order) -> Self {
@@ -912,57 +928,11 @@ impl<'g, At> Query<'g, At> {
 }
 
 impl<'g> Query<'g> {
-    vertex_steps!(Query<'g, OnEdge>);
+    vertex_steps!(Self, Query<'g, OnEdge>);
 }
 
 impl<'g> Query<'g, OnEdge> {
     edge_steps!(Query<'g>);
-}
-
-/// The condition of [`Repeating::until`]: vertex filters that must all hold, as [`Until`].
-#[must_use]
-pub struct Cond(Result<Until, GraphError>);
-
-impl Cond {
-    fn map(self, step: impl FnOnce(Until) -> Result<Until, GraphError>) -> Self {
-        Self(self.0.and_then(step))
-    }
-
-    /// Holds for a vertex with this label.
-    pub fn has_label(self, label: impl Arg<Label>) -> Self {
-        self.map(|c| Ok(c.has_label(parsed(label)?)))
-    }
-
-    /// Holds for a vertex whose property `key` equals a value or satisfies a predicate.
-    pub fn has(self, key: impl Arg<PropertyKey>, test: impl Arg<Has>) -> Self {
-        self.map(|c| {
-            let key = parsed(key)?;
-            Ok(match parsed(test)? {
-                Has::Value(value) => c.has(key, value),
-                Has::Predicate(predicate) => c.has_where(key, predicate),
-            })
-        })
-    }
-
-    /// Holds for a vertex whose property `key` satisfies `predicate`.
-    pub fn has_where(self, key: impl Arg<PropertyKey>, predicate: impl Arg<Predicate>) -> Self {
-        self.map(|c| Ok(c.has_where(parsed(key)?, parsed(predicate)?)))
-    }
-
-    /// Holds for a vertex that has the property `key`.
-    pub fn has_key(self, key: impl Arg<PropertyKey>) -> Self {
-        self.map(|c| Ok(c.has_key(parsed(key)?)))
-    }
-
-    /// Holds for a vertex that lacks the property `key`.
-    pub fn has_not(self, key: impl Arg<PropertyKey>) -> Self {
-        self.map(|c| Ok(c.has_not(parsed(key)?)))
-    }
-
-    /// Holds for a vertex whose id is one of `ids`; reads nothing.
-    pub fn has_id(self, ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Self {
-        self.map(|c| Ok(c.has_id(args(ids)?)))
-    }
 }
 
 /// A repeat that may still take `emit` or `until`.
@@ -1008,10 +978,10 @@ impl<'g> Repeating<'g, Open> {
     }
 
     /// Lets the traversers whose vertex passes `condition` leave after each round, as
-    /// [`Repeat::until`]; `times` stays the bound.
-    pub fn until(self, condition: impl FnOnce(Cond) -> Cond) -> Repeating<'g, Chosen> {
-        let condition = condition(Cond(Ok(Until::empty()))).0;
-        self.ending(Ending::Until(condition))
+    /// [`Repeat::until`]; `times` stays the bound. The condition holds filters only
+    /// (`until(has_label("company"))`): a body with another step does not compile.
+    pub fn until(self, condition: Sub<OnVertex, OnVertex, Filters>) -> Repeating<'g, Chosen> {
+        self.ending(Ending::Until(condition.0.map(Body::into_until)))
     }
 
     fn ending(self, ending: Ending) -> Repeating<'g, Chosen> {
@@ -1170,8 +1140,8 @@ impl<At> Query<'_, At> {
 }
 
 /// Gremlin's anonymous traversals (`__.out(..)`) as free functions, for the bodies of
-/// `where_`, `not`, `union`, `nearest` and `repeat`. A filter-first body takes its start from
-/// where it is attached:
+/// `where_`, `not`, `union`, `nearest` and `repeat`, and the filters of `until`. A filter-first
+/// body takes its start and its kind ([`Filters`] or [`Steps`]) from where it is attached:
 ///
 /// ```
 /// use grady_db::graph::{Graph, Sub, anon::*};
@@ -1184,6 +1154,17 @@ impl<At> Query<'_, At> {
 /// let _ = g.v(["alice"]).union([identity(), out("knows")]);
 /// let _ = g.v(["alice"]).union([has("age", 30), out_e("knows").in_v()]);
 /// let _ = g.v(["alice"]).union(Vec::<Sub>::new()); // no branch: yields nothing
+/// let _ = g.v(["alice"]).repeat(out("knows")).until(has_label("ceo").has("active", true)).times(5);
+/// ```
+///
+/// A repeat's `until` condition holds filters only:
+///
+/// ```compile_fail
+/// use grady_db::graph::{Graph, anon::*};
+/// use grady_db::memory::Memory;
+///
+/// let g = Graph::builder().storage(Memory::new().storage()).build();
+/// let _ = g.v(["alice"]).repeat(out("knows")).until(out("reports_to")).times(5);
 /// ```
 ///
 /// A body that starts on edges does not attach on vertices:
@@ -1199,108 +1180,118 @@ pub mod anon {
     use super::*;
 
     /// The traverser itself, as Gremlin's `identity()`.
-    pub fn identity<S>() -> Sub<S, S> {
+    pub fn identity<S, K>() -> Sub<S, S, K> {
+        Sub::start()
+    }
+
+    /// An empty body of any steps, to build the non-filter functions on.
+    fn steps<S>() -> Sub<S, S> {
         Sub::start()
     }
 
     /// As [`Sub::dedup`].
     pub fn dedup<S>() -> Sub<S, S> {
-        identity().dedup()
+        steps().dedup()
     }
 
     /// As [`Sub::limit`].
     pub fn limit<S>(n: usize) -> Sub<S, S> {
-        identity().limit(n)
+        steps().limit(n)
     }
 
     /// As [`Sub::has_label`].
-    pub fn has_label<S>(label: impl Arg<Label>) -> Sub<S, S> {
+    pub fn has_label<S, K>(label: impl Arg<Label>) -> Sub<S, S, K> {
         identity().has_label(label)
     }
 
     /// As [`Sub::has`].
-    pub fn has<S>(key: impl Arg<PropertyKey>, test: impl Arg<Has>) -> Sub<S, S> {
+    pub fn has<S, K>(key: impl Arg<PropertyKey>, test: impl Arg<Has>) -> Sub<S, S, K> {
         identity().has(key, test)
     }
 
     /// As [`Sub::has_where`].
-    pub fn has_where<S>(key: impl Arg<PropertyKey>, predicate: impl Arg<Predicate>) -> Sub<S, S> {
+    pub fn has_where<S, K>(
+        key: impl Arg<PropertyKey>,
+        predicate: impl Arg<Predicate>,
+    ) -> Sub<S, S, K> {
         identity().has_where(key, predicate)
     }
 
     /// As [`Sub::has_key`].
-    pub fn has_key<S>(key: impl Arg<PropertyKey>) -> Sub<S, S> {
+    pub fn has_key<S, K>(key: impl Arg<PropertyKey>) -> Sub<S, S, K> {
         identity().has_key(key)
     }
 
     /// As [`Sub::has_not`].
-    pub fn has_not<S>(key: impl Arg<PropertyKey>) -> Sub<S, S> {
+    pub fn has_not<S, K>(key: impl Arg<PropertyKey>) -> Sub<S, S, K> {
         identity().has_not(key)
     }
 
     /// As [`Sub::where_`].
     pub fn where_<S, To>(body: Sub<To, S>) -> Sub<S, S> {
-        identity().where_(body)
+        steps().where_(body)
     }
 
     /// As [`Sub::not`].
     pub fn not<S, To>(body: Sub<To, S>) -> Sub<S, S> {
-        identity().not(body)
+        steps().not(body)
     }
 
     /// As [`Sub::union`].
     pub fn union<S, To>(branches: impl IntoIterator<Item = Sub<To, S>>) -> Sub<To, S> {
-        identity().union(branches)
+        steps().union(branches)
     }
 
     /// As [`Sub::simple_path`].
     pub fn simple_path<S>() -> Sub<S, S> {
-        identity().simple_path()
+        steps().simple_path()
     }
 
     /// As [`Sub::has_id`].
-    pub fn has_id(ids: impl IntoIterator<Item = impl Arg<VertexId>>) -> Sub {
+    pub fn has_id<K>(
+        ids: impl IntoIterator<Item = impl Arg<VertexId>>,
+    ) -> Sub<OnVertex, OnVertex, K> {
         identity().has_id(ids)
     }
 
     /// As [`Sub::to`].
     pub fn to(direction: Direction, labels: impl Arg<Labels>) -> Sub {
-        identity().to(direction, labels)
+        steps().to(direction, labels)
     }
 
     /// As [`Sub::out`].
     pub fn out(labels: impl Arg<Labels>) -> Sub {
-        identity().out(labels)
+        steps().out(labels)
     }
 
     /// As [`Sub::in_`] (`in` is a Rust keyword).
     pub fn in_(labels: impl Arg<Labels>) -> Sub {
-        identity().in_(labels)
+        steps().in_(labels)
     }
 
     /// As [`Sub::both`].
     pub fn both(labels: impl Arg<Labels>) -> Sub {
-        identity().both(labels)
+        steps().both(labels)
     }
 
     /// As [`Sub::to_e`].
     pub fn to_e(direction: Direction, labels: impl Arg<Labels>) -> Sub<OnEdge> {
-        identity().to_e(direction, labels)
+        steps().to_e(direction, labels)
     }
 
     /// As [`Sub::out_e`].
     pub fn out_e(labels: impl Arg<Labels>) -> Sub<OnEdge> {
-        identity().out_e(labels)
+        steps().out_e(labels)
     }
 
     /// As [`Sub::in_e`].
     pub fn in_e(labels: impl Arg<Labels>) -> Sub<OnEdge> {
-        identity().in_e(labels)
+        steps().in_e(labels)
     }
 
     /// As [`Sub::both_e`].
     pub fn both_e(labels: impl Arg<Labels>) -> Sub<OnEdge> {
-        identity().both_e(labels)
+        steps().both_e(labels)
     }
 
     /// As [`Sub::out_e_to`].
@@ -1308,7 +1299,7 @@ pub mod anon {
         labels: impl IntoIterator<Item = impl Arg<Label>>,
         targets: impl IntoIterator<Item = impl Arg<VertexId>>,
     ) -> Sub<OnEdge> {
-        identity().out_e_to(labels, targets)
+        steps().out_e_to(labels, targets)
     }
 
     /// As [`Sub::in_e_from`].
@@ -1316,7 +1307,7 @@ pub mod anon {
         labels: impl IntoIterator<Item = impl Arg<Label>>,
         sources: impl IntoIterator<Item = impl Arg<VertexId>>,
     ) -> Sub<OnEdge> {
-        identity().in_e_from(labels, sources)
+        steps().in_e_from(labels, sources)
     }
 
     /// As [`Sub::both_e_with`].
@@ -1324,7 +1315,7 @@ pub mod anon {
         labels: impl IntoIterator<Item = impl Arg<Label>>,
         others: impl IntoIterator<Item = impl Arg<VertexId>>,
     ) -> Sub<OnEdge> {
-        identity().both_e_with(labels, others)
+        steps().both_e_with(labels, others)
     }
 
     /// As [`Sub::out_to`].
@@ -1332,7 +1323,7 @@ pub mod anon {
         labels: impl IntoIterator<Item = impl Arg<Label>>,
         targets: impl IntoIterator<Item = impl Arg<VertexId>>,
     ) -> Sub {
-        identity().out_to(labels, targets)
+        steps().out_to(labels, targets)
     }
 
     /// As [`Sub::in_from`].
@@ -1340,7 +1331,7 @@ pub mod anon {
         labels: impl IntoIterator<Item = impl Arg<Label>>,
         sources: impl IntoIterator<Item = impl Arg<VertexId>>,
     ) -> Sub {
-        identity().in_from(labels, sources)
+        steps().in_from(labels, sources)
     }
 
     /// As [`Sub::both_with`].
@@ -1348,52 +1339,52 @@ pub mod anon {
         labels: impl IntoIterator<Item = impl Arg<Label>>,
         others: impl IntoIterator<Item = impl Arg<VertexId>>,
     ) -> Sub {
-        identity().both_with(labels, others)
+        steps().both_with(labels, others)
     }
 
     /// As [`Sub::ancestors`].
     pub fn ancestors(tree: impl Arg<TreeName>) -> Sub {
-        identity().ancestors(tree)
+        steps().ancestors(tree)
     }
 
     /// As [`Sub::descendants`].
     pub fn descendants(tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Sub {
-        identity().descendants(tree, label)
+        steps().descendants(tree, label)
     }
 
     /// As [`Sub::children`].
     pub fn children(tree: impl Arg<TreeName>, label: impl Arg<Option<Label>>) -> Sub {
-        identity().children(tree, label)
+        steps().children(tree, label)
     }
 
     /// As [`Sub::subtree_out_e`].
     pub fn subtree_out_e(tree: impl Arg<TreeName>, label: impl Arg<Label>) -> Sub<OnEdge> {
-        identity().subtree_out_e(tree, label)
+        steps().subtree_out_e(tree, label)
     }
 
     /// As [`Sub::nearest`].
     pub fn nearest<To>(tree: impl Arg<TreeName>, body: Sub<To>) -> Sub {
-        identity().nearest(tree, body)
+        steps().nearest(tree, body)
     }
 
     /// As [`Sub::in_v`].
     pub fn in_v() -> Sub<OnVertex, OnEdge> {
-        identity().in_v()
+        steps().in_v()
     }
 
     /// As [`Sub::out_v`].
     pub fn out_v() -> Sub<OnVertex, OnEdge> {
-        identity().out_v()
+        steps().out_v()
     }
 
     /// As [`Sub::other_v`].
     pub fn other_v() -> Sub<OnVertex, OnEdge> {
-        identity().other_v()
+        steps().other_v()
     }
 
     /// As [`Sub::both_v`].
     pub fn both_v() -> Sub<OnVertex, OnEdge> {
-        identity().both_v()
+        steps().both_v()
     }
 }
 
@@ -5604,10 +5595,7 @@ mod tests {
                 vec!["alice", "bob", "carol", "dave"],
             ),
             (
-                hub()
-                    .repeat(out("has"))
-                    .until(|c| c.has_label("sensor"))
-                    .times(9),
+                hub().repeat(out("has")).until(has_label("sensor")).times(9),
                 core_hub().repeat_with(
                     |b| b.out(label("has")),
                     Repeat::until(|c| c.has_label(label("sensor")), 9),
@@ -5617,7 +5605,7 @@ mod tests {
             (
                 hub()
                     .repeat(out("has"))
-                    .until(|c| c.has("name", gt("S-b")))
+                    .until(has("name", gt("S-b")))
                     .visit_once()
                     .times(9),
                 core_hub().repeat_with(
@@ -5644,11 +5632,7 @@ mod tests {
         let g = fixture(&calls).await;
         let body = g.v(["alice"]).repeat(out("")).emit().times(2).count().await;
         assert_eq!(body, Err(GraphError::Invalid(ParseError::Empty("label"))));
-        let until = g
-            .v(["hub"])
-            .repeat(out(None))
-            .until(|c| c.has_key("#"))
-            .times(2);
+        let until = g.v(["hub"]).repeat(out(None)).until(has_key("#")).times(2);
         let until = until.count().await;
         let separator = ParseError::ContainsSeparator("property key", "#".into());
         assert_eq!(until, Err(GraphError::Invalid(separator)));

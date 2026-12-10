@@ -23,12 +23,12 @@ Three differences to keep in mind:
 | `has('age', gt(30))` | `has("age", gt(30))` | Keeps elements whose property matches a predicate: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `between` |
 | `has('age')`, `hasNot('age')` | `has_key("age")`, `has_not("age")` | Keeps elements with, or without, the property |
 | `hasId('bob')` | `has_id(["bob"])` | Keeps vertices by id, without reading them |
-| `where(out('knows'))` | `where_(\|b\| b.out("knows"))` | Keeps traversers for which the sub-traversal finds something |
-| `not(out('knows'))` | `not(\|b\| b.out("knows"))` | Keeps traversers for which it finds nothing |
-| `union(out('a'), in('b'))` | `union(\|u\| u.branch(\|b\| b.out("a")).branch(\|b\| b.in_("b")))` | All results of every branch |
-| `repeat(out()).times(2)` | `repeat(\|b\| b.out(None)).times(2)` | Applies the body twice; `times` is mandatory, so every repeat is bounded |
-| `repeat(out()).emit().times(3)` | `repeat(\|b\| b.out(None)).emit().times(3)` | Also keeps what each round reaches |
-| `repeat(in()).until(hasLabel('company'))` | `repeat(\|b\| b.in_(None)).until(\|c\| c.has_label("company")).times(20)` | Stops each traverser once it matches (still bounded by `times`) |
+| `where(out('knows'))` | `where_(out("knows"))` | Keeps traversers for which the sub-traversal finds something |
+| `not(out('knows'))` | `not(out("knows"))` | Keeps traversers for which it finds nothing |
+| `union(out('a'), in('b'))` | `union([out("a"), in_("b")])` | All results of every branch |
+| `repeat(out()).times(2)` | `repeat(out(None)).times(2)` | Applies the body twice; `times` is mandatory, so every repeat is bounded |
+| `repeat(out()).emit().times(3)` | `repeat(out(None)).emit().times(3)` | Also keeps what each round reaches |
+| `repeat(in()).until(hasLabel('company'))` | `repeat(in_(None)).until(has_label("company")).times(20)` | Stops each traverser once it matches (still bounded by `times`) |
 | `simplePath()` | `simple_path()` | Drops traversers whose path visits a vertex twice |
 | `dedup()`, `limit(3)` | `dedup()`, `limit(3)` | Removes repeats; keeps the first n |
 | `order().by('name', asc)` | `order("name", Order::Asc)` | Sorts by one property; results are otherwise unordered |
@@ -146,7 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(sorted(people().has_id(["bob"]).ids().await?), ["bob"]);
     assert_eq!(people().limit(2).count().await?, 2);
     // repeat(out('knows')).until(has('city', 'Paris')): carol, reached two ways
-    let paris = g.v(["alice"]).repeat(out("knows")).until(|c| c.has("city", "Paris")).times(5);
+    let paris = g.v(["alice"]).repeat(out("knows")).until(has("city", "Paris")).times(5);
     assert_eq!(sorted(paris.dedup().ids().await?), ["carol"]);
     // both('knows').both('knows').simplePath(): alice-bob-carol and alice-carol-bob
     assert_eq!(g.v(["alice"]).both("knows").both("knows").simple_path().count().await?, 2);
