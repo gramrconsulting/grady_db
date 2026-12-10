@@ -613,13 +613,6 @@ pub struct Filters;
 /// and `repeat`.
 pub struct Steps;
 
-impl<S, K> Sub<S, S, K> {
-    /// An empty body: the traverser itself.
-    fn start() -> Self {
-        Sub(Ok(Body::empty()), PhantomData)
-    }
-}
-
 /// The union of `branches`, or the first branch's argument error.
 fn branches<At, To>(
     branches: impl IntoIterator<Item = Sub<To, At>>,
@@ -1181,12 +1174,12 @@ pub mod anon {
 
     /// The traverser itself, as Gremlin's `identity()`.
     pub fn identity<S, K>() -> Sub<S, S, K> {
-        Sub::start()
+        Sub(Ok(Body::empty()), PhantomData)
     }
 
     /// An empty body of any steps, to build the non-filter functions on.
     fn steps<S>() -> Sub<S, S> {
-        Sub::start()
+        identity()
     }
 
     /// As [`Sub::dedup`].
