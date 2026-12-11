@@ -1161,7 +1161,7 @@ impl<At> Query<'_, At> {
 ///
 /// A repeat's `until` condition holds filters only:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use grady_db::graph::{Graph, anon::*};
 /// use grady_db::memory::Memory;
 ///
@@ -1171,7 +1171,7 @@ impl<At> Query<'_, At> {
 ///
 /// A body that starts on edges does not attach on vertices:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0308
 /// use grady_db::graph::{Graph, anon::*};
 /// use grady_db::memory::Memory;
 ///
